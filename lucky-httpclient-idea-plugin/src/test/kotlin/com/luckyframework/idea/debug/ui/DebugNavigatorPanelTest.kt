@@ -12,13 +12,17 @@ import com.intellij.platform.backend.documentation.DocumentationTarget
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.JBSplitter
+import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
+import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentationTargetProvider
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugTarget
+import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
+import java.awt.Color
 import java.io.File
 import java.util.Base64
 
@@ -107,11 +111,31 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             val scheme = EditorColorsManager.getInstance().globalScheme
-            // 参数名、输入控件与 Args 标题都跟随 Result/Logs 的编辑器字体
-            assertEquals(scheme.editorFontName, panel.parameterFontFamilyForTest())
+            // 输入值可能包含中文：控件用带中文回退的 UI 字体，字号仍与编辑器一致
+            assertEquals(UIUtil.getLabelFont().family, panel.parameterFontFamilyForTest())
+            assertEquals(
+                scheme.editorFontSize.toFloat(),
+                panel.parameterInputFontForTest()?.size2D ?: -1f
+            )
+            // Args 标题仍用编辑器等宽字体
             assertEquals(scheme.editorFontName, panel.argsTabFontFamilyForTest())
             assertTrue("Args tab should sit above the argument cards", panel.argsTabAboveArgumentsForTest())
             assertEquals(listOf("token"), panel.groupLabelsForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test form inputs use a chinese capable font`() {
+        val panel = panel(parameter("origin", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            val font = panel.parameterInputFontForTest()
+            assertNotNull(font)
+            // 编辑器等宽字体（JetBrains Mono 等）不含中文字形，输入中文会变方块
+            assertFalse(
+                "form inputs must not reuse the editor font: ${font!!.family}",
+                font.family == EditorColorsManager.getInstance().globalScheme.editorFontName
+            )
         } finally {
             Disposer.dispose(panel)
         }
@@ -314,11 +338,42 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     1,
                     2
                   ]
-                }
-                // 行尾注释
+                } // 行尾注释
                 """.trimIndent(),
                 panel.jsonTemplateForTest()
             )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json mode keeps block comments`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.setJsonTextForTest("""{"a":1 /* x */,"b":2}""")
+            panel.formatJsonForTest()
+
+            // 平台格式化器保留块注释，只调整它周围的空白
+            val text = panel.jsonTemplateForTest()
+            assertTrue(text, text.contains("/* x */"))
+            assertTrue(text, text.contains("\"a\": 1"))
+            assertTrue(text, text.contains("\"b\": 2"))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json mode formats incomplete text without throwing`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.setJsonTextForTest("""{"a":"未闭合""")
+            panel.formatJsonForTest()
+
+            // 未闭合字符串原样保留，已识别的键值仍按平台缩进排版
+            val text = panel.jsonTemplateForTest()
+            assertTrue(text, text.contains("\"a\""))
+            assertTrue(text, text.contains("未闭合"))
+            assertTrue(text, text.lines().size > 1)
         } finally {
             Disposer.dispose(panel)
         }
@@ -447,14 +502,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val actions = panel.jsonToolbarActionsForTest()
             assertEquals(
                 listOf(
-                    "Format JSON",
                     "Show Field Comments",
-                    "Collapse All",
-                    "Expand All",
-                    "Wrap Lines",
+                    "Format JSON",
                     "Copy JSON",
                     "Insert File Path",
-                    "Insert File as Base64"
+                    "Insert File as Base64",
+                    "Collapse All",
+                    "Expand All",
+                    "Wrap Lines"
                 ),
                 actions.map { it.templatePresentation.text }
             )
@@ -561,17 +616,139 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test result json key hover provides field documentation`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            returnType = parameter(
+                "result",
+                "demo.PageResult",
+                DebugParameterKind.OBJECT,
+                fields = listOf(
+                    parameter("total", "long", DebugParameterKind.LONG, description = "总数"),
+                    parameter(
+                        "items",
+                        "java.util.List",
+                        DebugParameterKind.LIST,
+                        description = "条目列表",
+                        element = parameter(
+                            "element",
+                            "demo.Item",
+                            DebugParameterKind.OBJECT,
+                            fields = listOf(
+                                parameter(
+                                    "name",
+                                    "java.lang.String",
+                                    DebugParameterKind.STRING,
+                                    description = "名称"
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "demo.PageResult",
+                        kind = "json",
+                        body = """
+                            {
+                              "total": 1,
+                              "items": [
+                                {
+                                  "name": "a"
+                                }
+                              ]
+                            }
+                        """.trimIndent(),
+                        elapsedMs = 3
+                    )
+                )
+                // 提交 PSI，悬停文档链看到的是最新 JSON 树
+                panel.resultViewForTest().ensureEditorForTest()
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val file = view.jsonPsiFileForTest()
+                val text = view.textForTest()
+                // 顶层 key 与 lists 元素 key 都能按路径找到字段文档
+                val hints = listOf("\"total\"", "\"name\"").map { key ->
+                    val offset = text.indexOf(key) + 2
+                    var targets: List<DocumentationTarget> = emptyList()
+                    ApplicationManager.getApplication().runReadAction(
+                        Computable {
+                            targets = DebugJsonDocumentationTargetProvider()
+                                .documentationTargets(file, offset)
+                        }
+                    )
+                    assertEquals(1, targets.size)
+                    targets[0].computeDocumentationHint()
+                }
+                assertNotNull(hints[0])
+                assertTrue(hints[0]!!, hints[0]!!.contains("long"))
+                assertTrue(hints[0]!!, hints[0]!!.contains("总数"))
+                assertNotNull(hints[1])
+                assertTrue(hints[1]!!, hints[1]!!.contains("名称"))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test text result drops stale field documentation`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            returnType = parameter(
+                "result",
+                "demo.PageResult",
+                DebugParameterKind.OBJECT,
+                fields = listOf(parameter("total", "long", DebugParameterKind.LONG, description = "总数"))
+            )
+        )
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "demo.PageResult",
+                        kind = "json",
+                        body = """{"total": 1}""",
+                        elapsedMs = 3
+                    )
+                )
+                panel.resultViewForTest().ensureEditorForTest()
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "hello",
+                        elapsedMs = 1
+                    )
+                )
+                val view = panel.resultViewForTest()
+                val offset = view.jsonPsiFileForTest().text.indexOf("\"total\"") + 2
+                assertNull(DebugJsonDocumentation.parameterAt(view.jsonPsiFileForTest(), offset))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     fun `test json toolbar sits vertically on the right of the json editor`() {
         val panel = panel(requestParameter())
         try {
             assertTrue("JSON toolbar should sit on the editor's right edge", panel.jsonToolbarOnRightForTest())
-            assertTrue("JSON mode should show the toolbar", panel.jsonToolbarVisibleForTest())
+            // 图标条直接显示，不做悬停显隐
+            assertTrue("JSON mode shows the toolbar directly", panel.jsonToolbarVisibleForTest())
 
             panel.switchJsonModeForTest(false)
-            assertFalse("form mode should hide the JSON toolbar", panel.jsonToolbarVisibleForTest())
+            assertFalse("form mode hides the toolbar", panel.jsonToolbarVisibleForTest())
 
             panel.switchJsonModeForTest(true)
-            assertTrue("switching back to JSON should show the toolbar", panel.jsonToolbarVisibleForTest())
+            assertTrue("switching back to JSON shows the toolbar", panel.jsonToolbarVisibleForTest())
         } finally {
             Disposer.dispose(panel)
         }
@@ -584,6 +761,17 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 "result toolbar should sit on the editor's right edge",
                 panel.resultViewForTest().toolbarOnRightForTest()
             )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test result toolbar is shown directly without hovering`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            val view = panel.resultViewForTest()
+            // 图标条不依赖悬停，组件本身始终可见；无结果时只是动作被隐藏
+            assertTrue("result toolbar should be shown directly", view.toolbarVisibleForTest())
         } finally {
             Disposer.dispose(panel)
         }
@@ -610,6 +798,24 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             assertFalse("result view should default to single line", panel.resultViewForTest().wrapLinesEnabled)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test start hint is one line and starts plus runs the method`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            assertTrue("start hint should be laid out in one row", panel.startHintSingleRowForTest())
+            assertEquals(
+                "Container is not running. Click ▶ to start it and run this method.",
+                panel.startHintTextForTest()
+            )
+            assertEquals(
+                "the hint icon should start the container and run the method",
+                "Start the container and run this method",
+                panel.startHintButtonTooltipForTest()
+            )
         } finally {
             Disposer.dispose(panel)
         }
@@ -861,6 +1067,581 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 assertFalse("text body should not use the json editor", panel.resultJsonModeForTest())
                 assertEquals("hello", panel.resultTextForTest())
             }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test text result normalizes line separators and trailing spaces`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "东北 2003米  \r\n东南 448米\t\r\n\r\n尾行\r\n",
+                        elapsedMs = 1
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                // \r 与行尾空格在软换行下会被折成空续行，展示前必须清掉
+                assertEquals(
+                    "东北 2003米\n东南 448米\n\n尾行\n",
+                    panel.resultTextForTest()
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test html text result offers embedded preview`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "  <!DOCTYPE html>\n<html><body><h1>lucky</h1></body></html>",
+                        elapsedMs = 7
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("html body should enable the preview action", view.htmlPreviewAvailableForTest())
+                // 结果默认仍展示源码，预览由工具栏按钮主动切换
+                assertFalse("preview should be off by default", view.htmlPreviewShownForTest())
+                assertFalse(panel.resultJsonModeForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test non html text result has no preview`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "hello <b>world</b>",
+                        elapsedMs = 1
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                // 只有以 doctype/html 开头的正文才当作页面
+                assertFalse(panel.resultViewForTest().htmlPreviewAvailableForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test xml result uses xml highlighting and folds tags`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = """
+                            <?xml version="1.0" encoding="UTF-8"?>
+                            <root>
+                              <item>
+                                <name>lucky</name>
+                              </item>
+                            </root>
+                        """.trimIndent(),
+                        elapsedMs = 4
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // XML 正文走 XML 文件类型编辑器：语法高亮 + 标签折叠
+                assertTrue("xml body should use the xml editor", view.xmlModeForTest())
+                assertEquals("xml", view.currentFileTypeForTest()?.defaultExtension)
+                assertEquals("XML", view.kindTextForTest())
+                // XML 不是 HTML：不提供页面预览
+                assertFalse(view.htmlPreviewAvailableForTest())
+
+                view.ensureEditorForTest()
+                // root 与 item 的内容跨行，各生成一个折叠区；name 单行不折叠
+                assertTrue("xml result should install fold regions", view.foldRegionCountForTest() >= 2)
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test html result uses html highlighting and folds tags`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = """
+                            <!DOCTYPE html>
+                            <html>
+                            <head><title>lucky</title></head>
+                            <body>
+                              <h1>Hello</h1>
+                              <p>world</p>
+                            </body>
+                            </html>
+                        """.trimIndent(),
+                        elapsedMs = 6
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // HTML 默认展示带高亮的源码，预览由工具栏按钮切换
+                assertTrue("html body should use the html editor", view.htmlSourceModeForTest())
+                assertEquals("html", view.currentFileTypeForTest()?.defaultExtension)
+                assertEquals("HTML", view.kindTextForTest())
+                assertTrue(view.htmlPreviewAvailableForTest())
+                assertFalse(view.htmlPreviewShownForTest())
+
+                view.ensureEditorForTest()
+                // html 与 body 的内容跨行，各生成一个折叠区
+                assertTrue("html result should install fold regions", view.foldRegionCountForTest() >= 2)
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json result formats with the platform formatter`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        body = """{"a":1,"tags":[1,2]}""",
+                        elapsedMs = 2
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("json body should be formattable", view.formatAvailableForTest())
+                assertTrue(view.jsonModeForTest())
+                view.formatForTest()
+                val formatted = view.textForTest()
+                assertEquals(
+                    """
+                    {
+                      "a": 1,
+                      "tags": [
+                        1,
+                        2
+                      ]
+                    }
+                    """.trimIndent(),
+                    formatted
+                )
+                // 幂等：再次格式化不应再改变文本
+                view.formatForTest()
+                assertEquals(formatted, view.textForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json result with comments formats with the platform formatter`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        body = """{"a":1,"tags":[1,2]} // 行尾注释""",
+                        elapsedMs = 2
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // 带注释的 JSON 仍按 JSON 展示：严格解析会把它误判成纯文本
+                assertTrue("commented json should use the json editor", view.jsonModeForTest())
+                assertTrue("commented json should be formattable", view.formatAvailableForTest())
+                view.formatForTest()
+                assertEquals(
+                    """
+                    {
+                      "a": 1,
+                      "tags": [
+                        1,
+                        2
+                      ]
+                    } // 行尾注释
+                    """.trimIndent(),
+                    view.textForTest()
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test incomplete json result formats with the platform formatter`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        body = """{"a":"未闭合""",
+                        elapsedMs = 2
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("incomplete json should use the json editor", view.jsonModeForTest())
+                assertTrue("incomplete json should be formattable", view.formatAvailableForTest())
+                view.formatForTest()
+                val formatted = view.textForTest()
+                // 未闭合字符串原样保留，已识别的键值按平台缩进排版
+                assertTrue(formatted, formatted.contains("\"a\""))
+                assertTrue(formatted, formatted.contains("未闭合"))
+                assertTrue(formatted, formatted.lines().size > 1)
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test xml result formats with the platform formatter`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "<root><item><name>lucky</name></item></root>",
+                        elapsedMs = 3
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("xml body should be formattable", view.formatAvailableForTest())
+                view.formatForTest()
+                val formatted = view.textForTest()
+                // 平台格式化器把每个标签拆到独立缩进行
+                assertTrue("formatted xml should span several lines: $formatted", formatted.lines().size >= 4)
+                assertTrue(formatted.contains("<name>lucky</name>"))
+                // 幂等：再次格式化不应再改变文本
+                view.formatForTest()
+                assertEquals(formatted, view.textForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test html result formats with the platform formatter`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "<!DOCTYPE html><html><head><title>lucky</title></head>" +
+                            "<body><h1>Hello</h1></body></html>",
+                        elapsedMs = 3
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("html body should be formattable", view.formatAvailableForTest())
+                view.formatForTest()
+                val formatted = view.textForTest()
+                assertTrue("formatted html should span several lines: $formatted", formatted.lines().size >= 4)
+                assertTrue(formatted.contains("<title>lucky</title>"))
+                // 幂等：再次格式化不应再改变文本
+                view.formatForTest()
+                assertEquals(formatted, view.textForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test text result is not formattable`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "hello",
+                        elapsedMs = 1
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertFalse("plain text has no structure to reformat", view.formatAvailableForTest())
+                view.formatForTest()
+                assertEquals("hello", view.textForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test next result resets html preview state`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "<html><body>page</body></html>",
+                        elapsedMs = 2
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "demo.PageResult",
+                        kind = "json",
+                        body = "{\"items\":[]}",
+                        elapsedMs = 3
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                // 新结果不是 HTML：预览按钮消失，正文回到 JSON 源码
+                val view = panel.resultViewForTest()
+                assertFalse(view.htmlPreviewAvailableForTest())
+                assertFalse(view.htmlPreviewShownForTest())
+                assertTrue(panel.resultJsonModeForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test result meta shows a short return type link with full path tooltip`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.util.List<demo.PageResult>",
+                        kind = "json",
+                        body = """{"items":[]}""",
+                        elapsedMs = 12
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // 正文只显示简单类型，容器类与泛型参数各自带自己的全路径
+                assertEquals("List<PageResult>", view.returnTypeLinkTextForTest())
+                assertEquals(
+                    listOf("java.util.List", "demo.PageResult"),
+                    view.returnTypeSegmentTooltipsForTest()
+                )
+                // 两个类名片段用不同颜色区分
+                assertEquals(
+                    "container class and type argument should use different colors",
+                    2,
+                    view.returnTypeSegmentColorsForTest().distinct().size
+                )
+                // 三个胶囊按「状态、执行时间、返回值类型」排一行；数据类型图标单独贴最右
+                assertTrue("meta pills should be laid out in order", view.metaPillsInOrderForTest())
+                assertEquals(
+                    listOf("SUCCESS", "12 ms", "List<PageResult>"),
+                    view.metaPillTextsForTest()
+                )
+                assertTrue("kind label should sit on the far right", view.kindLabelOnRightForTest())
+                assertEquals("JSON", view.kindTextForTest())
+                // 三个胶囊字体完全一致（含类型胶囊内的类名片段）
+                val fonts = view.metaPillFontsForTest()
+                assertTrue(
+                    "pills should share one font: $fonts",
+                    fonts.all {
+                        it.name == fonts.first().name &&
+                            it.size == fonts.first().size &&
+                            it.isBold
+                    }
+                )
+                // 成功状态用绿色
+                val statusColor = view.statusPillForegroundForTest()
+                assertTrue("success status should be green: $statusColor", statusColor.green > statusColor.red)
+                val elapsedColor = view.elapsedForegroundForTest()
+                assertTrue(
+                    "elapsed time should use a warm accent color: $elapsedColor",
+                    elapsedColor.red > elapsedColor.blue
+                )
+                // 类型胶囊不再用中性灰底
+                val pillColor = view.typePillBackgroundForTest()
+                assertTrue(
+                    "return type pill should not be neutral gray: $pillColor",
+                    pillColor.red != pillColor.green || pillColor.green != pillColor.blue
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test failure pills show red status and text kind`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Failure(
+                        code = DebugErrorCode.TIMEOUT,
+                        message = "执行超时",
+                        elapsedMs = 5
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // 状态红、耗时、错误标题；数据类型文字贴最右并显示 TXT
+                assertEquals(
+                    listOf("ERROR", "5 ms", "[TIMEOUT] 执行超时"),
+                    view.metaPillTextsForTest()
+                )
+                assertEquals("TXT", view.kindTextForTest())
+                assertTrue("kind label should sit on the far right", view.kindLabelOnRightForTest())
+                val statusColor = view.statusPillForegroundForTest()
+                assertTrue("failure status should be red: $statusColor", statusColor.red > statusColor.green)
+                assertTrue(view.metaPillsInOrderForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test kind label maps json txt html xml and image results`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            fun render(kind: String, body: String) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    panel.renderOutcomeForTest(
+                        DebugCallOutcome.Success(
+                            returnType = "java.lang.String",
+                            kind = kind,
+                            body = body,
+                            elapsedMs = 1
+                        )
+                    )
+                }
+            }
+
+            fun assertKind(expectedText: String) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    val view = panel.resultViewForTest()
+                    assertEquals(expectedText, view.kindTextForTest())
+                    assertTrue("kind label should sit on the far right", view.kindLabelOnRightForTest())
+                }
+            }
+
+            render("text", "hello")
+            assertKind("TXT")
+
+            render("text", "<?xml version=\"1.0\"?><root/>")
+            assertKind("XML")
+
+            render("text", "<!DOCTYPE html><html><body>x</body></html>")
+            assertKind("HTML")
+
+            // 二进制结果按 Base64 头部魔数区分图片与普通字节
+            render("bytes", "Base64 长度：8\n\niVBORw0KGgo")
+            assertKind("IMAGE")
+
+            render("bytes", "Base64 长度：4\n\nAAAA")
+            assertKind("BYTES")
+
+            render("json", "{}")
+            assertKind("JSON")
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test kind label keeps file type colors`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            fun colorOf(kind: String, body: String): Color {
+                ApplicationManager.getApplication().invokeAndWait {
+                    panel.renderOutcomeForTest(
+                        DebugCallOutcome.Success(
+                            returnType = "java.lang.String",
+                            kind = kind,
+                            body = body,
+                            elapsedMs = 1
+                        )
+                    )
+                }
+                var color: Color? = null
+                ApplicationManager.getApplication().invokeAndWait {
+                    color = panel.resultViewForTest().kindColorForTest()
+                }
+                return color!!
+            }
+
+            // 文字颜色沿用平台文件类型图标主色：JSON 紫、XML 橙、HTML 绿
+            val json = colorOf("json", "{}")
+            assertTrue("json label should stay purple: $json", json.blue > json.red && json.blue > json.green)
+            val xml = colorOf("text", "<root><item>1</item></root>")
+            assertTrue("xml label should stay orange: $xml", xml.red > xml.green && xml.red > xml.blue)
+            val html = colorOf("text", "<!DOCTYPE html><html><body>x</body></html>")
+            assertTrue("html label should stay green: $html", html.green > html.red && html.green > html.blue)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test return type segments resolve to their own classes`() {
+        myFixture.addFileToProject("demo/PageResult.java", "package demo; public class PageResult { }")
+        myFixture.addFileToProject("demo/PageItem.java", "package demo; public class PageItem { }")
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "demo.PageResult<demo.PageItem>",
+                        kind = "json",
+                        body = "[]",
+                        elapsedMs = 1
+                    )
+                )
+            }
+            // 容器类与泛型参数各自解析到自己的类，点击分别跳转
+            assertEquals(
+                listOf("demo.PageResult", "demo.PageItem"),
+                panel.resultViewForTest().resolvedReturnTypeSegmentsForTest()
+            )
         } finally {
             Disposer.dispose(panel)
         }

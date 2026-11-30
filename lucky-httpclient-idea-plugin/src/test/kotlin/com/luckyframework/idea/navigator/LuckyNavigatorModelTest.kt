@@ -218,7 +218,8 @@ public final class LegacyFunctions {
         assertEquals(listOf("hello"), component.items.map { it.name })
     }
 
-    fun testFilterKeepsMatchedMethodsOnly() {
+    /** 方法命中时组件保留全部方法，并默认展开；折叠与展开由视图层按命中集合决定。 */
+    fun testFilterKeepsAllMethodsWhenMethodMatches() {
         val model = demoClientModel()
 
         val filtered = LuckyNavigatorFilter.filter(model, "getUser")
@@ -227,29 +228,82 @@ public final class LegacyFunctions {
             .components
             .single()
 
-        assertEquals(listOf("getUser"), client.items.map { it.name })
+        assertEquals(setOf("getUser", "createUser", "plain"), client.items.map { it.name }.toSet())
+        assertEquals(
+            setOf("demo.DemoClient"),
+            LuckyNavigatorFilter.autoExpandedComponents(filtered, "getUser")
+        )
     }
 
-    fun testFilterByComponentNameKeepsAllMethods() {
+    /** 只有组件名命中时保留方法清单供展开，但组件默认保持折叠。 */
+    fun testFilterByComponentNameKeepsComponentCollapsed() {
         val filtered = LuckyNavigatorFilter.filter(demoClientModel(), "democlient")
         val client = filtered.projects.flatMap { it.groups }
             .single { it.kind == LuckyGroupKind.STD_CLIENT }
             .components
             .single()
 
+        assertEquals("DemoClient", client.title)
         assertEquals(3, client.items.size)
+        assertTrue(LuckyNavigatorFilter.autoExpandedComponents(filtered, "democlient").isEmpty())
     }
 
-    fun testFilterByHttpMethodMatchesApis() {
-        val filtered = LuckyNavigatorFilter.filter(demoClientModel(), "post")
-        val names = filtered.projects.flatMap { it.groups }
+    /** 搜索分组标题时保留分组下的组件行与方法清单，但组件不默认展开。 */
+    fun testFilterByGroupTitleKeepsComponentsCollapsed() {
+        val filtered = LuckyNavigatorFilter.filter(demoClientModel(), "std")
+        val group = filtered.projects.flatMap { it.groups }
+            .single { it.kind == LuckyGroupKind.STD_CLIENT }
+
+        assertEquals(listOf("DemoClient"), group.components.map { it.title })
+        assertEquals(3, group.components.single().items.size)
+        assertTrue(LuckyNavigatorFilter.autoExpandedComponents(filtered, "std").isEmpty())
+    }
+
+    /** 搜索 baseUrl 片段命中组件时保留方法清单供展开，但组件不默认展开。 */
+    fun testFilterByBaseUrlKeepsComponentCollapsed() {
+        addClass(
+            "TdiPathClient",
+            """
+import io.github.lucklike.httpclient.std.StdHttpClient;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+@StdHttpClient
+@HttpRequest("http://localhost:8106/tdi/api")
+public interface TdiPathClient {
+
+    @Get("/purchase")
+    String purchase();
+}
+"""
+        )
+        val filtered = LuckyNavigatorFilter.filter(
+            LuckyNavigatorModelBuilder().build(project),
+            "tdi"
+        )
+        val client = filtered.projects.flatMap { it.groups }
             .single { it.kind == LuckyGroupKind.STD_CLIENT }
             .components
             .single()
-            .items
-            .map { it.name }
 
-        assertEquals(setOf("createUser", "plain"), names.toSet())
+        assertEquals("TdiPathClient", client.title)
+        assertEquals(listOf("purchase"), client.items.map { it.name })
+        assertTrue(LuckyNavigatorFilter.autoExpandedComponents(filtered, "tdi").isEmpty())
+    }
+
+    /** 请求方法命中时保留全部方法，并默认展开该组件。 */
+    fun testFilterByHttpMethodMatchesApis() {
+        val filtered = LuckyNavigatorFilter.filter(demoClientModel(), "post")
+        val client = filtered.projects.flatMap { it.groups }
+            .single { it.kind == LuckyGroupKind.STD_CLIENT }
+            .components
+            .single()
+
+        assertEquals(setOf("getUser", "createUser", "plain"), client.items.map { it.name }.toSet())
+        assertEquals(
+            setOf("demo.DemoClient"),
+            LuckyNavigatorFilter.autoExpandedComponents(filtered, "post")
+        )
     }
 
     fun testFilterWithoutMatchReturnsEmptyModel() {

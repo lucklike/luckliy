@@ -318,6 +318,83 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertNull(parameter.unsupportedReason)
     }
 
+    fun testReturnTypeIncludesGetterOnlyProperties() {
+        configure(
+            """
+            package p;
+
+            class Page {
+                /** 每页记录数。 */
+                private long pageSize;
+
+                /** 获取起始偏移量。 */
+                public long getOffset() {
+                    return 0;
+                }
+
+                /** 是否第一页。 */
+                public boolean isFirst() {
+                    return true;
+                }
+
+                /** 与字段同名的 getter 不重复。 */
+                public long getPageSize() {
+                    return pageSize;
+                }
+
+                /** has 前缀不是 JavaBeans 属性。 */
+                public boolean hasNext() {
+                    return false;
+                }
+            }
+
+            class Api {
+                Page query() {
+                    return null;
+                }
+            }
+            """
+        )
+
+        val returnType = collectReturnType("query")
+
+        // 字段在前，没有同名字段的 getXxx/isXxx 计算属性在后
+        assertEquals(listOf("pageSize", "offset", "first"), returnType.fields.map { it.name })
+        assertEquals(DebugParameterKind.LONG, returnType.fields[1].kind)
+        assertEquals(DebugParameterKind.BOOLEAN, returnType.fields[2].kind)
+        val comments = DebugJsonDocumentation.fieldCommentsOf(returnType)
+        assertEquals("获取起始偏移量。", comments["offset"])
+        assertEquals("是否第一页。", comments["first"])
+    }
+
+    fun testParameterObjectExcludesGetterOnlyProperties() {
+        configure(
+            """
+            package p;
+
+            class Page {
+                /** 每页记录数。 */
+                private long pageSize;
+
+                /** 获取起始偏移量。 */
+                public long getOffset() {
+                    return 0;
+                }
+            }
+
+            class Api {
+                void query(Page page) {
+                }
+            }
+            """
+        )
+
+        val parameter = collect("query").single()
+
+        // 参数表单不能出现 getter 计算属性，否则用户会填一个不可反序列化的键
+        assertEquals(listOf("pageSize"), parameter.fields.map { it.name })
+    }
+
     private fun configure(text: String) {
         myFixture.configureByText("Api.java", text.trimIndent())
     }
@@ -326,5 +403,12 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
             .first { it.name == methodName }
         return collector.collect(method)
+    }
+
+    private fun collectReturnType(methodName: String): DebugParameter {
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { it.name == methodName }
+        return collector.collectReturnType(method)
+            ?: error("collectReturnType returned null")
     }
 }

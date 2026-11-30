@@ -20,6 +20,30 @@ class SpelEvaluatorTest : TestCase() {
         assertEquals(EvaluatorResult.Success("\"abc!\"", "String"), result)
     }
 
+    /** 结果表达式：`#root` 是当前 JSON，Map 字段按属性读取。 */
+    fun testRootObjectFieldsAreReadable() {
+        val root = mapOf(
+            "records" to listOf(
+                mapOf("id" to 5, "projectName" to "a"),
+                mapOf("id" to 15, "projectName" to "b")
+            )
+        )
+
+        val filtered = SpringTestSupport.engine()
+            .evaluate("#root.records.?[#this.id > 10]", emptyMap(), root)
+        val projected = SpringTestSupport.engine()
+            .evaluate("#root.records.![{id: #this.id, name: #this.projectName}]", emptyMap(), root)
+
+        assertEquals(listOf(mapOf("id" to 15, "projectName" to "b")), filtered)
+        assertEquals(
+            listOf(
+                mapOf("id" to 5, "name" to "a"),
+                mapOf("id" to 15, "name" to "b")
+            ),
+            projected
+        )
+    }
+
     fun testMissingVariableStopsEvaluation() {
         val result = evaluator().evaluate("#{#missing + 1}")
 

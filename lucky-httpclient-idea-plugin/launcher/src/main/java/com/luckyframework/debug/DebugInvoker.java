@@ -142,14 +142,31 @@ final class DebugInvoker {
                 fallback = method;
             }
             if (matches(method.getParameterTypes(), types)) {
-                return method;
+                return accessible(method);
             }
         }
         if (fallback != null) {
-            return fallback;
+            return accessible(fallback);
         }
         throw new DebugException(DebugProtocol.ERROR_METHOD_NOT_FOUND,
                 "方法不存在: " + apiClass.getName() + "#" + name, null);
+    }
+
+    /**
+     * 打开方法访问权限。
+     *
+     * 示例项目中的接口可以是包私有的（例如 org.example.api.std.StdSecondaryFilterApi），
+     * getMethods() 仍能拿到 public abstract 方法，但声明类对外不可见，
+     * 直接 invoke 会抛 IllegalAccessException。这里先尝试放开访问；
+     * 受限环境（模块封闭/SecurityManager）下保持原状态，由 invoke 返回原始错误。
+     */
+    private Method accessible(Method method) {
+        try {
+            method.setAccessible(true);
+        } catch (Throwable ignored) {
+            // 无法开放访问时保留原状态
+        }
+        return method;
     }
 
     private boolean matches(Class<?>[] actual, JsonNode types) {
@@ -185,7 +202,7 @@ final class DebugInvoker {
     private Object proxyOf(Object factory, Class<?> apiClass) throws DebugException {
         try {
             Method method = factory.getClass().getMethod("getProxyObject", Class.class);
-            return method.invoke(factory, apiClass);
+            return accessible(method).invoke(factory, apiClass);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             throw new DebugException(DebugProtocol.ERROR_INVOCATION_TARGET,

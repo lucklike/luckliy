@@ -25,6 +25,9 @@ class SpringEvaluatorEngine(private val loader: ClassLoader) : EvaluatorEngine {
     private val methodResolverClass = loadClass("org.springframework.expression.MethodResolver")
     private val methodExecutorClass = loadClass("org.springframework.expression.MethodExecutor")
     private val typedValueClass = loadClass("org.springframework.expression.TypedValue")
+    private val propertyAccessorClass = loadClass("org.springframework.expression.PropertyAccessor")
+    private val reflectivePropertyAccessorClass =
+        loadClass("org.springframework.expression.spel.support.ReflectivePropertyAccessor")
 
     private val parseExpression = parserClass.getMethod("parseExpression", String::class.java)
     private val expressionGetValue = expressionClass.getMethod("getValue", evaluationContextClass)
@@ -32,8 +35,28 @@ class SpringEvaluatorEngine(private val loader: ClassLoader) : EvaluatorEngine {
     private val contextSetTypeLocator = contextClass.getMethod("setTypeLocator", typeLocatorClass)
     private val contextSetMethodResolvers =
         contextClass.getMethod("setMethodResolvers", java.util.List::class.java)
+    private val contextSetRootObject = contextClass.getMethod("setRootObject", Any::class.java)
+    private val contextSetPropertyAccessors =
+        contextClass.getMethod("setPropertyAccessors", java.util.List::class.java)
 
-    override fun evaluate(expression: String, variables: Map<String, Any?>): Any? {
+    override fun evaluate(expression: String, variables: Map<String, Any?>): Any? =
+        doEvaluate(expression, variables, root = null, withRoot = false)
+
+    /**
+     * 以 [root] 作为 `#root` 求值，供结果表达式的 `#root.xxx` 使用。
+     *
+     * 额外注册 Map 属性访问器：JSON 对象解析后是 Gson 的 Map，
+     * 默认反射访问器读不到 key；反射访问器保留，普通 Java Bean 的 getter 仍可用。
+     */
+    fun evaluate(expression: String, variables: Map<String, Any?>, root: Any?): Any? =
+        doEvaluate(expression, variables, root, withRoot = true)
+
+    private fun doEvaluate(
+        expression: String,
+        variables: Map<String, Any?>,
+        root: Any?,
+        withRoot: Boolean
+    ): Any? {
         val parser = parserClass.getConstructor().newInstance()
         val parsed = parseExpression.invoke(parser, expression)
         val context = contextClass.getConstructor().newInstance()
@@ -43,9 +66,51 @@ class SpringEvaluatorEngine(private val loader: ClassLoader) : EvaluatorEngine {
         }
         contextSetTypeLocator.invoke(context, newTypeLocator())
         contextSetMethodResolvers.invoke(context, listOf(newMethodResolver()))
+        if (withRoot) {
+            contextSetRootObject.invoke(context, root)
+            contextSetPropertyAccessors.invoke(
+                context,
+                listOf(newMapPropertyAccessor(), newReflectivePropertyAccessor())
+            )
+        }
 
         return expressionGetValue.invoke(parsed, context)
     }
+
+    private fun newReflectivePropertyAccessor(): Any =
+        reflectivePropertyAccessorClass.getConstructor().newInstance()
+
+    /** `Map` 属性访问代理：JSON 对象的 key 按属性读取，不支持写入与嵌套路径。 */
+    private fun newMapPropertyAccessor(): Any = Proxy.newProxyInstance(
+        loader,
+        arrayOf(propertyAccessorClass)
+    ) { proxy, method, args ->
+        when (method.name) {
+            "getSpecificTargetClasses" -> arrayOf<Class<*>>(Map::class.java)
+            "canRead" -> canReadMap(args?.getOrNull(1), args?.getOrNull(2) as? String)
+            "read" -> readMap(args?.getOrNull(1), args?.getOrNull(2) as? String)
+            "canWrite" -> false
+            "write" -> null
+            else -> proxyDefault(proxy, method, args)
+        }
+    }
+
+    private fun canReadMap(target: Any?, name: String?): Boolean {
+        val map = jsonMap(target) ?: return false
+        return name != null && map.containsKey(name)
+    }
+
+    private fun readMap(target: Any?, name: String?): Any {
+        val map = jsonMap(target)
+        if (map == null || name == null || !map.containsKey(name)) {
+            throw IllegalStateException("无法读取属性 $name")
+        }
+        val value: Any? = map[name]
+        return typedValueClass.getConstructor(Any::class.java).newInstance(value)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun jsonMap(target: Any?): Map<Any?, Any?>? = target as? Map<Any?, Any?>
 
     /** `T(...)` 类型引用的白名单代理。 */
     private fun newTypeLocator(): Any = Proxy.newProxyInstance(

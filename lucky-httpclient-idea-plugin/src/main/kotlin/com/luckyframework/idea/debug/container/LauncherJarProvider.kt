@@ -9,13 +9,16 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 
 /**
  * 把随插件分发的 launcher jar 解压到临时目录。
  *
  * 子进程的 classpath 不能直接引用插件 jar 内的资源，必须先落盘。
- * 目录按插件版本隔离，升级插件后不会复用旧字节码；解压采用
- * 「临时文件 + 原子改名」，多个模块并发启动时不会读到半个 jar。
+ * 目录按插件版本隔离，文件名再带资源内容指纹：仅按版本号隔离时，
+ * 同版本重新构建插件会命中旧缓存，继续运行旧字节码。
+ * 解压采用「临时文件 + 原子改名」，多个模块并发启动时不会读到半个 jar；
+ * 也不用覆盖写，避免 Windows 下正在运行的 JVM 锁住旧 jar 导致失败。
  */
 object LauncherJarProvider {
 
@@ -46,23 +49,36 @@ object LauncherJarProvider {
     private fun extract(version: String): Path {
         val directory = Path.of(PathManager.getTempPath()).resolve(ROOT_DIRECTORY).resolve(version)
         Files.createDirectories(directory)
-        val target = directory.resolve(FILE_NAME)
-        if (Files.isRegularFile(target) && Files.size(target) > 0L) {
+        val bytes = readResource()
+        val target = directory.resolve("lucky-debug-launcher-${fingerprint(bytes)}.jar")
+        if (Files.isRegularFile(target) && Files.size(target) == bytes.size.toLong()) {
             return target
         }
-        val stream = LauncherJarProvider::class.java.getResourceAsStream(RESOURCE)
-            ?: throw IllegalStateException("插件资源缺失：$RESOURCE")
-        stream.use { input ->
-            val temp = Files.createTempFile(directory, FILE_NAME, ".tmp")
-            try {
-                Files.copy(input, temp, StandardCopyOption.REPLACE_EXISTING)
-                moveInto(temp, target)
-            } finally {
-                Files.deleteIfExists(temp)
-            }
+        val temp = Files.createTempFile(directory, FILE_NAME, ".tmp")
+        try {
+            Files.write(temp, bytes)
+            moveInto(temp, target)
+        } finally {
+            Files.deleteIfExists(temp)
         }
         LOG.info("调试 launcher 已解压到 $target")
         return target
+    }
+
+    private fun readResource(): ByteArray {
+        val stream = LauncherJarProvider::class.java.getResourceAsStream(RESOURCE)
+            ?: throw IllegalStateException("插件资源缺失：$RESOURCE")
+        return stream.use { it.readBytes() }
+    }
+
+    /** 资源内容指纹（SHA-256 前 8 字节），内容变化即换文件名，避开旧缓存。 */
+    private fun fingerprint(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val result = StringBuilder(16)
+        for (i in 0 until 8) {
+            result.append(String.format("%02x", digest[i]))
+        }
+        return result.toString()
     }
 
     private fun moveInto(temp: Path, target: Path) {

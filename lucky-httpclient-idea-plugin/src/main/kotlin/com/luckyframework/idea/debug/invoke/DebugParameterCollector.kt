@@ -1,5 +1,11 @@
 package com.luckyframework.idea.debug.invoke
 
+import com.intellij.openapi.roots.LibraryOrderEntry
+import com.intellij.openapi.roots.OrderRootType
+import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.vfs.JarFileSystem
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
@@ -7,17 +13,22 @@ import com.intellij.psi.PsiDocCommentOwner
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiEllipsisType
 import com.intellij.psi.PsiEnumConstant
+import com.intellij.psi.PsiField
 import com.intellij.psi.PsiLiteralExpression
+import com.intellij.psi.PsiManager
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiModifier
 import com.intellij.psi.PsiModifierListOwner
 import com.intellij.psi.PsiPrimitiveType
+import com.intellij.psi.PsiSubstitutor
 import com.intellij.psi.PsiType
 import com.intellij.psi.PsiTypeParameter
 import com.intellij.psi.PsiWildcardType
 import com.intellij.psi.javadoc.PsiDocComment
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.TypeConversionUtil
 import com.luckyframework.idea.spel.metadata.ParamNameResolver
+import java.beans.Introspector
 
 /**
  * 把 PsiMethod 的参数转换成调试侧的类型模型。
@@ -33,17 +44,29 @@ class DebugParameterCollector(
     private val names: ParamNameResolver = ParamNameResolver()
 ) {
 
+    /** class 类 → sources 源码类的缓存；同一个类的多个字段只查一次。 */
+    private val sourceClassCache = HashMap<PsiClass, PsiClass?>()
+
     fun collect(method: PsiMethod): List<DebugParameter> {
-        val methodDoc = method.docComment
+        // 依赖库里的接口方法只有 class PSI，Javadoc 要从 sources 取
+        val docMethod = javadocOwnerOf(method) as? PsiMethod
+        val methodDoc = docMethod?.docComment ?: method.docComment
+        val docParameters = docMethod?.parameterList?.parameters.orEmpty()
         return method.parameterList.parameters.mapIndexed { index, parameter ->
             buildParameter(
                 index = index,
                 name = names.resolve(parameter) ?: parameter.name,
                 type = parameter.type,
-                description = paramDescription(methodDoc, parameter.name),
+                // @param 按源码参数名匹配；class PSI 里的参数名可能是 arg0
+                description = paramDescription(
+                    methodDoc,
+                    docParameters.getOrNull(index)?.name ?: parameter.name
+                ),
                 visited = emptySet(),
                 depth = 0,
-                required = true
+                required = true,
+                // 参数表单只展开可反序列化的字段，getter 计算属性不能填
+                includeGetters = false
             )
         }
     }
@@ -66,7 +89,9 @@ class DebugParameterCollector(
             description = null,
             visited = emptySet(),
             depth = 0,
-            required = false
+            required = false,
+            // 返回值 JSON 会包含没有字段的 getXxx/isXxx 属性，注释也要覆盖
+            includeGetters = true
         )
     }
 
@@ -77,7 +102,8 @@ class DebugParameterCollector(
         description: String?,
         visited: Set<String>,
         depth: Int,
-        required: Boolean
+        required: Boolean,
+        includeGetters: Boolean
     ): DebugParameter {
         val enumClass = enumClassOf(type)
         val unsupported = unsupportedReasonOf(type)
@@ -91,8 +117,16 @@ class DebugParameterCollector(
             required = required,
             unsupportedReason = unsupported,
             description = description,
-            fields = if (kind == DebugParameterKind.OBJECT) fieldsOf(type, visited, depth) else emptyList(),
-            element = if (kind == DebugParameterKind.LIST) elementOf(type, visited, depth) else null
+            fields = if (kind == DebugParameterKind.OBJECT) {
+                fieldsOf(type, visited, depth, includeGetters)
+            } else {
+                emptyList()
+            },
+            element = if (kind == DebugParameterKind.LIST) {
+                elementOf(type, visited, depth, includeGetters)
+            } else {
+                null
+            }
         )
     }
 
@@ -102,7 +136,12 @@ class DebugParameterCollector(
      * 静态字段与 serialVersionUID 不参与反序列化，直接跳过；
      * 同名的泛型嵌套类型通过 [visited] 断开环，避免无限展开。
      */
-    private fun fieldsOf(type: PsiType, visited: Set<String>, depth: Int): List<DebugParameter> {
+    private fun fieldsOf(
+        type: PsiType,
+        visited: Set<String>,
+        depth: Int,
+        includeGetters: Boolean
+    ): List<DebugParameter> {
         val classType = type as? PsiClassType ?: return emptyList()
         // 带泛型的字段要按实际类型实参替换 T，否则 PageResult<T>.records 只能看到 Object
         val resolved = classType.resolveGenerics()
@@ -116,7 +155,7 @@ class DebugParameterCollector(
         }
         val nestedVisited = visited + qualified
         val substitutor = resolved.substitutor
-        val recordDoc = psiClass.docComment
+        val recordDoc = javadocOwnerOf(psiClass).docComment
         val components = psiClass.recordComponents
         if (components.isNotEmpty()) {
             return components.mapIndexed { index, component ->
@@ -126,11 +165,12 @@ class DebugParameterCollector(
                     type = substitutor.substitute(component.type) ?: component.type,
                     description = descriptionOf(component, paramDescription(recordDoc, component.name)),
                     visited = nestedVisited,
-                    depth = depth + 1
+                    depth = depth + 1,
+                    includeGetters = includeGetters
                 )
             }
         }
-        return psiClass.allFields
+        val fields = psiClass.allFields
             .filter { field ->
                 !field.hasModifierProperty(PsiModifier.STATIC) &&
                     field.name != "serialVersionUID" &&
@@ -150,9 +190,86 @@ class DebugParameterCollector(
                     type = fieldSubstitutor.substitute(field.type) ?: field.type,
                     description = descriptionOf(field, null),
                     visited = nestedVisited,
-                    depth = depth + 1
+                    depth = depth + 1,
+                    includeGetters = includeGetters
                 )
             }
+        if (!includeGetters) {
+            return fields
+        }
+        // 返回值 JSON 还会带上 getXxx/isXxx 计算属性，它们没有字段，注释取 getter 的 Javadoc
+        val names = fields.mapTo(HashSet()) { it.name }
+        return fields + getterPropertiesOf(psiClass, substitutor, nestedVisited, depth, names)
+    }
+
+    /**
+     * getter 派生属性：JSON 里会出现没有对应字段的 `getXxx`/`isXxx` 属性。
+     *
+     * 属性名按 JavaBeans 规则去掉 get/is 前缀，与 Jackson 的序列化名一致；
+     * 已有同名字段的 getter 不重复添加，`is` 只接受布尔返回类型。
+     */
+    private fun getterPropertiesOf(
+        psiClass: PsiClass,
+        substitutor: PsiSubstitutor,
+        visited: Set<String>,
+        depth: Int,
+        names: MutableSet<String>
+    ): List<DebugParameter> {
+        val properties = ArrayList<DebugParameter>()
+        for (method in psiClass.allMethods) {
+            val declaring = method.containingClass ?: continue
+            // Object#getClass 之类的 JDK 方法不是业务属性
+            if (!isUserType(declaring)) {
+                continue
+            }
+            val name = propertyNameOf(method) ?: continue
+            if (name in names) {
+                continue
+            }
+            names.add(name)
+            val returnType = method.returnType ?: continue
+            val methodSubstitutor = if (declaring != psiClass) {
+                TypeConversionUtil.getSuperClassSubstitutor(declaring, psiClass, substitutor)
+            } else {
+                substitutor
+            }
+            properties += buildField(
+                index = -1,
+                name = name,
+                type = methodSubstitutor.substitute(returnType) ?: returnType,
+                description = descriptionOf(method, null),
+                visited = visited,
+                depth = depth + 1,
+                includeGetters = true
+            )
+        }
+        return properties
+    }
+
+    /** JavaBeans 属性名：`getFoo`/`isFoo` → `foo`；不符合 getter 形状时返回 null。 */
+    private fun propertyNameOf(method: PsiMethod): String? {
+        if (method.isConstructor || method.hasModifierProperty(PsiModifier.STATIC)) {
+            return null
+        }
+        if (method.parameterList.parameters.isNotEmpty()) {
+            return null
+        }
+        val returnType = method.returnType ?: return null
+        if (returnType.canonicalText == "void") {
+            return null
+        }
+        val name = method.name
+        val raw = when {
+            name.length > 3 && name.startsWith("get") -> name.substring(3)
+            name.length > 2 && name.startsWith("is") && isBooleanType(returnType) -> name.substring(2)
+            else -> return null
+        }
+        return Introspector.decapitalize(raw)
+    }
+
+    private fun isBooleanType(type: PsiType): Boolean = when (erasedName(type)) {
+        "boolean", "java.lang.Boolean" -> true
+        else -> false
     }
 
     private fun buildField(
@@ -161,7 +278,8 @@ class DebugParameterCollector(
         type: PsiType,
         description: String?,
         visited: Set<String>,
-        depth: Int
+        depth: Int,
+        includeGetters: Boolean
     ): DebugParameter = buildParameter(
         index = index,
         name = name,
@@ -169,11 +287,17 @@ class DebugParameterCollector(
         description = description,
         visited = visited,
         depth = depth,
-        required = false
+        required = false,
+        includeGetters = includeGetters
     )
 
     /** 列表元素结构；数组/可变参数取组件类型，容器取首个类型参数。 */
-    private fun elementOf(type: PsiType, visited: Set<String>, depth: Int): DebugParameter? {
+    private fun elementOf(
+        type: PsiType,
+        visited: Set<String>,
+        depth: Int,
+        includeGetters: Boolean
+    ): DebugParameter? {
         val elementType = when (type) {
             is PsiEllipsisType -> type.componentType
             is PsiArrayType -> type.componentType
@@ -187,7 +311,8 @@ class DebugParameterCollector(
             description = null,
             visited = visited,
             depth = depth + 1,
-            required = false
+            required = false,
+            includeGetters = includeGetters
         )
     }
 
@@ -202,11 +327,13 @@ class DebugParameterCollector(
         if (!doc.isNullOrBlank()) {
             return doc
         }
-        val docText = docTextOf((member as? PsiDocCommentOwner)?.docComment)
+        // 依赖库的 class PSI 没有 Javadoc，改用能读到源码注释的同名声明
+        val docOwner = (member as? PsiDocCommentOwner)?.let { javadocOwnerOf(it) } ?: member
+        val docText = docTextOf((docOwner as? PsiDocCommentOwner)?.docComment)
         if (!docText.isNullOrBlank()) {
             return docText
         }
-        val annotations = (member as? PsiModifierListOwner)?.modifierList?.annotations
+        val annotations = (docOwner as? PsiModifierListOwner)?.modifierList?.annotations
         for (annotation in annotations.orEmpty()) {
             val attribute = DOC_ANNOTATIONS[annotation.qualifiedName] ?: continue
             val literal = annotation.findAttributeValue(attribute) as? PsiLiteralExpression
@@ -216,6 +343,108 @@ class DebugParameterCollector(
             }
         }
         return null
+    }
+
+    /**
+     * 找到能提供 Javadoc 的声明。
+     *
+     * 依赖库的 PSI 由 class 文件提供，成员上没有 Javadoc；先沿平台的源码导航
+     * 找对应声明，再从同版本的 sources 里按类限定名取源码 PSI。
+     * 找不到源码时原样返回，调用方按「没有说明」处理。
+     */
+    private fun javadocOwnerOf(owner: PsiDocCommentOwner): PsiDocCommentOwner {
+        if (owner.docComment != null) {
+            return owner
+        }
+        val navigation = owner.navigationElement
+        if (navigation is PsiDocCommentOwner && navigation !== owner && navigation.docComment != null) {
+            return navigation
+        }
+        return sourceOwnerOf(owner) ?: owner
+    }
+
+    /** 库声明对应的源码声明；源码 PSI 与非字段/类/方法声明直接返回 null。 */
+    private fun sourceOwnerOf(owner: PsiDocCommentOwner): PsiDocCommentOwner? {
+        val sourceClass = when (owner) {
+            is PsiField -> owner.containingClass
+            is PsiClass -> owner
+            is PsiMethod -> owner.containingClass
+            else -> null
+        }?.let { sourceClassOf(it) } ?: return null
+        return when (owner) {
+            is PsiField -> sourceClass.findFieldByName(owner.name, false)
+            is PsiMethod -> sourceClass.findMethodsByName(owner.name, false)
+                .firstOrNull { hasSameSignature(it, owner) }
+            else -> sourceClass
+        }
+    }
+
+    /** 同名方法的重载匹配：参数个数与擦除后的类型文本一致。 */
+    private fun hasSameSignature(source: PsiMethod, compiled: PsiMethod): Boolean {
+        val sourceParameters = source.parameterList.parameters
+        val compiledParameters = compiled.parameterList.parameters
+        return sourceParameters.size == compiledParameters.size &&
+            sourceParameters.indices.all {
+                sourceParameters[it].type.canonicalText == compiledParameters[it].type.canonicalText
+            }
+    }
+
+    /** 库类 → sources 中的源码类；同一类只查一次。 */
+    private fun sourceClassOf(psiClass: PsiClass): PsiClass? {
+        if (sourceClassCache.containsKey(psiClass)) {
+            return sourceClassCache[psiClass]
+        }
+        val resolved = doSourceClassOf(psiClass)
+        sourceClassCache[psiClass] = resolved
+        return resolved
+    }
+
+    private fun doSourceClassOf(psiClass: PsiClass): PsiClass? {
+        val qualifiedName = psiClass.qualifiedName ?: return null
+        val classFile = psiClass.containingFile?.virtualFile ?: return null
+        if (classFile.extension != "class") {
+            return null
+        }
+        val fileIndex = ProjectFileIndex.getInstance(psiClass.project)
+        if (!fileIndex.isInLibrary(classFile)) {
+            return null
+        }
+        val relative = classFile.path.substringAfter("!/", "")
+        if (!relative.endsWith(".class")) {
+            return null
+        }
+        val sourceRelative = relative.removeSuffix(".class") + ".java"
+        for (root in sourceRootsOf(classFile, fileIndex)) {
+            val sourceFile = root.findFileByRelativePath(sourceRelative) ?: continue
+            val psiFile = PsiManager.getInstance(psiClass.project).findFile(sourceFile) ?: continue
+            val sourceClass = PsiTreeUtil.findChildrenOfType(psiFile, PsiClass::class.java)
+                .firstOrNull { it.qualifiedName == qualifiedName }
+            if (sourceClass != null) {
+                return sourceClass
+            }
+        }
+        return null
+    }
+
+    /**
+     * 候选 sources 根：library 已 attach 的 sources，以及 jar 同目录的 `*-sources.jar`。
+     *
+     * Maven 仓库常备 sources jar，但 IDE 不一定把它挂进 library；按主编译 jar
+     * 名字推导 sources jar 能覆盖这种未 attach 的情况。
+     */
+    private fun sourceRootsOf(classFile: VirtualFile, fileIndex: ProjectFileIndex): List<VirtualFile> {
+        val roots = ArrayList<VirtualFile>()
+        for (entry in fileIndex.getOrderEntriesForFile(classFile)) {
+            val library = entry as? LibraryOrderEntry ?: continue
+            roots += library.getRootFiles(OrderRootType.SOURCES)
+        }
+        val jarPath = classFile.path.removePrefix("jar://").substringBefore("!/")
+        val jarFile = LocalFileSystem.getInstance().findFileByPath(jarPath)
+        val sourcesJar = jarFile?.parent?.findChild(jarFile.name.removeSuffix(".jar") + "-sources.jar")
+        if (sourcesJar != null) {
+            JarFileSystem.getInstance().getJarRootForLocalFile(sourcesJar)?.let { roots += it }
+        }
+        return roots
     }
 
     private fun docTextOf(doc: PsiDocComment?): String? =

@@ -62,19 +62,40 @@ class SpelCompletionAnalyzer {
             return null
         }
         val expressionStart = unclosedExpressionStart(literalText, offsetInLiteral) ?: return null
-        if (insideString(literalText, expressionStart, offsetInLiteral)) {
+        return analyzeAt(literalText, expressionStart, offsetInLiteral)
+    }
+
+    /**
+     * 裸表达式（不含 `#{` 定界符）的补全位置：从文本起点直接分析。
+     *
+     * 结果表达式编辑器里整段文本就是 SpEL，`{...}` 是内联 Map/集合，
+     * 不能按 `#{` 的花括号配对判断，否则内联 Map 会被误认为片段已闭合。
+     */
+    fun analyzeBare(text: String, offset: Int): SpelCompletionSite? {
+        if (offset < 0 || offset > text.length) {
+            return null
+        }
+        return analyzeAt(text, 0, offset)
+    }
+
+    /** 共用分析：原文从 [expressionStart] 开始的表达式区域，光标位于 [offset]。 */
+    private fun analyzeAt(text: String, expressionStart: Int, offset: Int): SpelCompletionSite? {
+        if (offset < expressionStart || offset > text.length) {
+            return null
+        }
+        if (insideString(text, expressionStart, offset)) {
             return null
         }
 
-        var wordOffset = offsetInLiteral
-        while (wordOffset > expressionStart && isWordPart(literalText[wordOffset - 1])) {
+        var wordOffset = offset
+        while (wordOffset > expressionStart && isWordPart(text[wordOffset - 1])) {
             wordOffset--
         }
-        val word = literalText.substring(wordOffset, offsetInLiteral)
-        val rawHead = literalText.substring(expressionStart, wordOffset)
+        val word = text.substring(wordOffset, offset)
+        val rawHead = text.substring(expressionStart, wordOffset)
         val head = rawHead.trimEnd()
         // 光标所在的选择/投影方括号：`members.?[<caret>]` 内的裸标识符按元素类型补全
-        val elementScopes = SpelElementScopes.enclosing(literalText, expressionStart, offsetInLiteral)
+        val elementScopes = SpelElementScopes.enclosing(text, expressionStart, offset)
 
         // 类型位置：`T(`、`new`、`instanceof` 之后；支持已输入的包限定前缀
         typePositionAt(rawHead)?.let { position ->

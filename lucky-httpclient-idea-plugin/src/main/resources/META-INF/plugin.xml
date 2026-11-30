@@ -11,6 +11,12 @@
     ]]></description>
 
     <depends>com.intellij.modules.java</depends>
+    <!-- 结果面板的 XML/HTML 语法高亮与折叠：2026.3 起 XML/HTML 支持位于独立插件，
+         直接引用 XmlFoldingBuilder/XmlFile 需要声明该模块依赖 -->
+    <depends>com.intellij.modules.xml</depends>
+    <!-- JCEF 自 2025.x 起拆成独立插件：可选依赖让 HTML 预览类在新平台可见，
+         旧平台（JCEF 在平台核心里）没有该插件也能正常加载 -->
+    <depends optional="true">com.intellij.modules.jcef</depends>
     <!-- Properties 支持为可选能力：未安装 Properties 插件时不加载 properties-spel-support.xml -->
     <depends optional="true" config-file="properties-spel-support.xml">com.intellij.properties</depends>
     <!-- YAML 支持为可选能力：未安装 YAML 插件时不加载 yaml-spel-support.xml -->
@@ -60,6 +66,11 @@
                                 implementationClass="com.luckyframework.idea.spel.environment.SpringPlaceholderCompletionContributor"/>
         <typedHandler implementation="com.luckyframework.idea.spel.completion.SpelAutoPopupHandler"/>
         <typedHandler implementation="com.luckyframework.idea.spel.environment.SpringPlaceholderAutoPopupHandler"/>
+        <!-- Result 页 SpEL 表达式输入框：纯文本编辑器，按虚拟文件名过滤，
+             只对结果表达式栏生效 -->
+        <completion.contributor language="TEXT"
+                                implementationClass="com.luckyframework.idea.debug.expr.ResultExpressionCompletionContributor"/>
+        <typedHandler implementation="com.luckyframework.idea.debug.expr.ResultExpressionAutoPopupHandler"/>
         <!-- 输入分隔/终结字符时关闭 SpEL 补全列表，避免平台把高亮候选当成补全结果插入 -->
         <lookup.charFilter implementation="com.luckyframework.idea.spel.completion.SpelCharFilter" order="first"/>
         <psi.referenceContributor language="JAVA"

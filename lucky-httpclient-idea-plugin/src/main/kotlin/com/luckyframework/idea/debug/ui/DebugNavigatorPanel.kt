@@ -39,6 +39,7 @@ import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiErrorElement
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiFileFactory
+import com.intellij.psi.codeStyle.CodeStyleManager
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
@@ -58,7 +59,6 @@ import com.luckyframework.idea.debug.invoke.DebugArgumentCodec
 import com.luckyframework.idea.debug.invoke.DebugCallExecutor
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
-import com.luckyframework.idea.debug.invoke.DebugJsonFormatter
 import com.luckyframework.idea.debug.invoke.DebugJsonPsiCopySupport
 import com.luckyframework.idea.debug.invoke.DebugJsonSyntax
 import com.luckyframework.idea.debug.invoke.DebugParameter
@@ -116,8 +116,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 获取，用于展示进度与失败原因。
  *
  * `start` 会阻塞（编译 + ReadAction + 进程启动），因此按钮触发的所有服务调用都在
- * [AppExecutorUtil] 的后台线程执行，EDT 只负责渲染。[execute] 在容器
- * 未就绪时先启动容器，再发送 invoke 请求。
+ * [AppExecutorUtil] 的后台线程执行，EDT 只负责渲染。[execute] 要求容器已就绪；
+ * 未就绪时由 Result 页提示条上的图标先启动容器，再自动触发一次 [execute]。
  *
  * 面板不注册到 plugin.xml；由导航栏作为 Debug 页内的子标签按需创建，
  * 关闭时通过 [onClose] 收起，不弹出独立对话框。
@@ -628,11 +628,13 @@ class DebugNavigatorPanel(
         override fun actionPerformed(e: AnActionEvent) = formatJson()
 
         override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = jsonEditor.document.textLength > 0
+            val available = jsonEditor.document.textLength > 0
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
         }
     }
 
-    /** 字段注释开关：工具栏第二个图标，默认关闭。 */
+    /** 字段注释开关：工具栏第一个图标，默认关闭。 */
     private val jsonCommentAction = object : ToggleAction(
         "Show Field Comments",
         "Show Javadoc comments after JSON fields",
@@ -645,7 +647,9 @@ class DebugNavigatorPanel(
         override fun setSelected(e: AnActionEvent, state: Boolean) = setJsonShowComments(state)
 
         override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = jsonEditor.document.textLength > 0
+            val available = jsonEditor.document.textLength > 0
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
             e.presentation.icon = JsonFieldComments.icon()
         }
     }
@@ -660,7 +664,9 @@ class DebugNavigatorPanel(
         override fun actionPerformed(e: AnActionEvent) = setJsonRegionsExpanded(false)
 
         override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = jsonFoldRegionCount() > 0
+            val available = jsonFoldRegionCount() > 0
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
         }
     }
 
@@ -674,7 +680,9 @@ class DebugNavigatorPanel(
         override fun actionPerformed(e: AnActionEvent) = setJsonRegionsExpanded(true)
 
         override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = jsonFoldRegionCount() > 0
+            val available = jsonFoldRegionCount() > 0
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
         }
     }
 
@@ -701,7 +709,9 @@ class DebugNavigatorPanel(
         override fun actionPerformed(e: AnActionEvent) = copyJson()
 
         override fun update(e: AnActionEvent) {
-            e.presentation.isEnabled = jsonEditor.text.isNotEmpty()
+            val available = jsonEditor.text.isNotEmpty()
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
         }
     }
 
@@ -732,14 +742,14 @@ class DebugNavigatorPanel(
         .createActionToolbar(
             "LuckyHttpClient.DebugArgumentsJson",
             DefaultActionGroup().apply {
-                add(jsonFormatAction)
                 add(jsonCommentAction)
-                add(jsonCollapseAction)
-                add(jsonExpandAction)
-                add(jsonWrapAction)
+                add(jsonFormatAction)
                 add(jsonCopyAction)
                 add(jsonInsertPathAction)
                 add(jsonInsertBase64Action)
+                add(jsonCollapseAction)
+                add(jsonExpandAction)
+                add(jsonWrapAction)
             },
             false
         )
@@ -754,49 +764,35 @@ class DebugNavigatorPanel(
     private val argumentCards = JPanel(CardLayout())
 
     /** Result 正文：只读编辑器（与 Logs 同字体），JSON 带行号、高亮与折叠。 */
-    private val resultView = DebugResultView(project)
+    private val resultView = DebugResultView(project, moduleProvider = { module })
 
     /** Result 页顶部的容器未启动提示；执行前容器未就绪时显示。 */
-    private val startHintLabel = JBLabel("Container is not running, unable to invoke this method.").apply {
+    private val startHintLabel = JBLabel("Container is not running. Click").apply {
         foreground = UIUtil.getLabelForeground()
     }
 
-    /** 提示条中的启动图标（平台运行图标），点击后启动当前模块容器。 */
-    private val startHintButton = iconButton(AllIcons.Actions.Execute, "Start the container").apply {
-        accessibleContext.accessibleName = "Start container"
+    /** 提示条中的启动图标（平台运行图标），点击后启动当前模块容器并运行当前方法。 */
+    private val startHintButton = iconButton(AllIcons.Actions.Execute, "Start the container and run this method").apply {
+        accessibleContext.accessibleName = "Start container and run this method"
         addActionListener { startContainerFromHint() }
     }
 
-    /** 启动图标前的引导词：与图标、后置说明同处第二行。 */
-    private val startHintActionLabel = JBLabel("Click").apply {
-        foreground = UIUtil.getLabelForeground()
-    }
-
-    /** 启动图标后的说明：与图标、前置引导词拼成完整的一句话。 */
-    private val startHintSuffixLabel = JBLabel("to start the container.").apply {
+    /** 启动图标后的说明：与前置说明、图标拼成完整的一句话。 */
+    private val startHintSuffixLabel = JBLabel("to start it and run this method.").apply {
         foreground = UIUtil.getLabelForeground()
     }
 
     /**
-     * Result 页顶部的容器未启动提示。
-     *
-     * 第一行说明无法执行的原因，第二行为「Click ▶ to start the container.」，
+     * Result 页顶部的容器未启动提示：单行展示
+     * 「Container is not running. Click ▶ to start it and run this method.」，
      * 启动图标夹在文字中间；提示只在提示条展示一次，Result 文本区不再重复。
      */
-    private val startHintPanel = JPanel().apply {
-        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+    private val startHintPanel = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
         isOpaque = false
         border = JBUI.Borders.empty(4, 6, 4, 6)
-        startHintLabel.alignmentX = Component.LEFT_ALIGNMENT
         add(startHintLabel)
-        add(
-            JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
-                isOpaque = false
-                add(startHintActionLabel)
-                add(startHintButton)
-                add(startHintSuffixLabel)
-            }.apply { alignmentX = Component.LEFT_ALIGNMENT }
-        )
+        add(startHintButton)
+        add(startHintSuffixLabel)
         isVisible = false
     }
 
@@ -856,6 +852,7 @@ class DebugNavigatorPanel(
 
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = logActionsEnabled
+            e.presentation.isVisible = logActionsEnabled
         }
     }
 
@@ -870,6 +867,7 @@ class DebugNavigatorPanel(
 
         override fun update(e: AnActionEvent) {
             e.presentation.isEnabled = logActionsEnabled
+            e.presentation.isVisible = logActionsEnabled
         }
     }
 
@@ -1050,14 +1048,14 @@ class DebugNavigatorPanel(
 
     /** JSON 工具栏动作；验证与 Result 一致的图标动作齐全。 */
     internal fun jsonToolbarActionsForTest(): List<AnAction> = listOf(
-        jsonFormatAction,
         jsonCommentAction,
-        jsonCollapseAction,
-        jsonExpandAction,
-        jsonWrapAction,
+        jsonFormatAction,
         jsonCopyAction,
         jsonInsertPathAction,
-        jsonInsertBase64Action
+        jsonInsertBase64Action,
+        jsonCollapseAction,
+        jsonExpandAction,
+        jsonWrapAction
     )
 
     /** JSON 字段注释开关的当前状态；默认关闭。 */
@@ -1201,9 +1199,13 @@ class DebugNavigatorPanel(
     /** 参数区上下不展示内容的高度（Args 标题行 + 滚动面板边框）；验证不靠固定行高。 */
     internal fun argumentsChromeHeightForTest(): Int = argumentsChromeHeight()
 
-    /** 参数行字体族：验证与 Result/Logs 的编辑器字体一致。 */
+    /** 参数行字体族：输入值可能含中文，应为带中文回退的 UI 字体。 */
     internal fun parameterFontFamilyForTest(): String? =
         inputFields.values.firstOrNull()?.component?.font?.family
+
+    /** 参数行输入控件字体对象；用于验证字号与中文字形。 */
+    internal fun parameterInputFontForTest(): Font? =
+        inputFields.values.firstOrNull()?.component?.font
 
     /** Args 标题字体族：与参数行同一编辑器字体。 */
     internal fun argsTabFontFamilyForTest(): String = argsTab.font.family
@@ -1290,6 +1292,18 @@ class DebugNavigatorPanel(
     internal fun renderOutcomeForTest(outcome: DebugCallOutcome) = renderOutcome(outcome)
 
     internal fun resultViewForTest(): DebugResultView = resultView
+
+    /** Result 提示条是否单行：一行文字 + 启动图标 + 后置说明。 */
+    internal fun startHintSingleRowForTest(): Boolean =
+        (startHintPanel.layout as? FlowLayout)?.alignment == FlowLayout.LEFT &&
+            startHintPanel.componentCount == 3 &&
+            startHintPanel.getComponent(1) === startHintButton
+
+    /** Result 提示条完整文案；启动图标以 ▶ 占位。 */
+    internal fun startHintTextForTest(): String = "${startHintLabel.text} ▶ ${startHintSuffixLabel.text}"
+
+    /** 提示条启动图标的 tooltip：说明点击后启动容器并运行当前方法。 */
+    internal fun startHintButtonTooltipForTest(): String? = startHintButton.toolTipText
 
     internal fun resultFontFamilyForTest(): String? = resultView.fontFamilyForTest()
 
@@ -1694,7 +1708,7 @@ class DebugNavigatorPanel(
         rows: MutableList<Component>?
     ) {
         val input = inputFor(parameter)
-        applyEditorFont(input.component)
+        applyInputFont(input.component)
         inputFields[key] = input
         if (parameter.kind == DebugParameterKind.FILE || parameter.kind == DebugParameterKind.BYTES) {
             filePickerPaths.add(key)
@@ -1947,18 +1961,22 @@ class DebugNavigatorPanel(
     }
 
     /**
-     * 格式化 JSON：只重排空白与缩进，注释原样保留。
+     * 格式化 JSON：交给平台格式化器，与编辑器里的 Reformat Code 同一套实现。
      *
-     * 模板本身就是标准缩进，格式化后保持不变；粘贴的单行 JSON 会被展开。
+     * 平台对带注释与不完整的 JSON 同样有效：已识别的对象/数组按标准缩进重排，
+     * 未闭合的字符串、数组或对象保持原样，不抛异常打断编辑。
      */
     private fun formatJson() {
         val document = jsonEditor.document
-        val formatted = DebugJsonFormatter.format(document.text)
-        if (formatted.isEmpty() || formatted == document.text) {
+        if (document.textLength == 0) {
             return
         }
         WriteCommandAction.runWriteCommandAction(project) {
-            document.setText(formatted)
+            val psiManager = PsiDocumentManager.getInstance(project)
+            psiManager.commitDocument(document)
+            CodeStyleManager.getInstance(project)
+                .reformatText(jsonPsiFile, 0, document.textLength)
+            psiManager.commitDocument(document)
         }
         // 重排会改写偏移，光标回到开头，避免落在错位的位置
         jsonEditor.editor?.caretModel?.moveToOffset(0)
@@ -2067,7 +2085,7 @@ class DebugNavigatorPanel(
             return
         }
         if (containerState() != DebugContainerService.State.READY) {
-            // 容器未启动：不自动拉起，提示用户用提示条上的图标启动
+            // 容器未启动：不自动拉起，提示用户用提示条上的图标启动并运行当前方法
             showContainerNotRunning()
             return
         }
@@ -2112,7 +2130,7 @@ class DebugNavigatorPanel(
     private fun containerState(): DebugContainerService.State? =
         service.statuses().firstOrNull { it.moduleName == target.moduleName }?.state
 
-    /** 非启动状态下点击执行：Result 页顶部提示先启动容器，并提供启动图标。 */
+    /** 容器未就绪时点击执行：Result 页顶部提示先启动，并提供一键启动并运行的图标。 */
     private fun showContainerNotRunning() {
         startHintPanel.isVisible = true
         startHintPanel.revalidate()
@@ -2121,7 +2139,7 @@ class DebugNavigatorPanel(
         resultView.clear()
     }
 
-    /** Result 页提示条上的启动图标：后台启动当前模块容器，完成后提示再次执行。 */
+    /** Result 页提示条上的启动图标：容器未就绪时先启动，随后直接运行当前方法。 */
     private fun startContainerFromHint() {
         val current = module ?: return
         if (busy) {
@@ -2132,6 +2150,11 @@ class DebugNavigatorPanel(
             state == DebugContainerService.State.RESTARTING ||
             state == DebugContainerService.State.STOPPING
         ) {
+            return
+        }
+        // 容器已在运行：直接运行当前方法，避免 service.start 先停后启带来的重启与重新编译
+        if (state == DebugContainerService.State.READY) {
+            execute()
             return
         }
         val webServer = webServerCheckBox.isSelected
@@ -2148,13 +2171,12 @@ class DebugNavigatorPanel(
                 setBusy(false, "")
                 refreshSnapshot()
                 tabs.selectedIndex = 0
-                resultView.showMessage(
-                    if (result is DebugContainerService.StartResult.Ready) {
-                        "Container started. Run the method again."
-                    } else {
-                        describeStartFailure(result)
-                    }
-                )
+                if (result is DebugContainerService.StartResult.Ready) {
+                    // 启动成功后直接运行当前方法，无需用户再点一次执行
+                    execute()
+                } else {
+                    resultView.showMessage(describeStartFailure(result))
+                }
             }
         }
     }
@@ -2198,7 +2220,12 @@ class DebugNavigatorPanel(
                 kind = outcome.kind,
                 body = outcome.body,
                 elapsedMs = outcome.elapsedMs,
-                comments = resultFieldComments
+                comments = resultFieldComments,
+                // 悬停字段 key 时的文档索引，与行尾注释同源
+                fields = target.returnType,
+                // HTML 预览用完整请求地址解析相对资源
+                baseUrl = joinRequestUrl(target.baseUrl.orEmpty(), target.requestPath.orEmpty())
+                    .first.takeIf { it.isNotBlank() }
             )
 
             is DebugCallOutcome.Failure -> resultView.showFailure(
@@ -2539,7 +2566,7 @@ class DebugNavigatorPanel(
         val jsonMode = jsonCheckBox.isSelected
         val layout = argumentCards.layout as CardLayout
         layout.show(argumentCards, if (jsonMode) CARD_JSON else CARD_FORM)
-        // 图标工具栏只服务 JSON 编辑；表单模式隐藏右侧图标条
+        // 图标工具栏只服务 JSON 编辑，表单模式下不显示
         jsonToolbar.component.isVisible = jsonMode
         jsonPanel.revalidate()
         jsonPanel.repaint()
@@ -2600,14 +2627,25 @@ class DebugNavigatorPanel(
     }
 
     /**
-     * 参数区字体：与 Result/Logs 的编辑器字体一致（等宽，参数名与输入值对齐）。
+     * 参数名/类型/标题字体：与 Result/Logs 的编辑器字体一致（等宽标识）。
      *
-     * 字段说明仍用界面字体：编辑器字体在部分主题下不含中文字形，说明文案
-     * 可能出现方块；参数名、类型与输入值都是代码标识，跟随编辑器即可。
+     * 只用于代码标识；输入值与说明文案可能包含中文，改用 [inputFont]。
      */
     private fun editorFont(): Font = runCatching {
         val scheme = EditorColorsManager.getInstance().globalScheme
         Font(scheme.editorFontName, Font.PLAIN, scheme.editorFontSize)
+    }.getOrDefault(UIUtil.getLabelFont())
+
+    /**
+     * 表单输入控件字体：UI 字体 + 编辑器字号。
+     *
+     * 编辑器等宽字体（如 JetBrains Mono）通常不含中文字形，在输入框里输入中文
+     * 会显示成方块；输入值允许中文，必须用带中文回退的 UI 字体，
+     * 字号跟随编辑器，行高与参数名保持一致。
+     */
+    private fun inputFont(): Font = runCatching {
+        val scheme = EditorColorsManager.getInstance().globalScheme
+        UIUtil.getLabelFont().deriveFont(Font.PLAIN, scheme.editorFontSize.toFloat())
     }.getOrDefault(UIUtil.getLabelFont())
 
     /** 参数区背景：与 Result/Logs 编辑器同一 scheme 背景。 */
@@ -2615,11 +2653,11 @@ class DebugNavigatorPanel(
         EditorColorsManager.getInstance().globalScheme.defaultBackground
     }.getOrDefault(UIUtil.getPanelBackground())
 
-    /** 输入控件统一用编辑器字体；容器向下递归，文件选择按钮等一并生效。 */
-    private fun applyEditorFont(component: Component) {
-        component.font = editorFont()
+    /** 输入控件统一用中文安全的 UI 字体；容器向下递归，文件选择按钮等一并生效。 */
+    private fun applyInputFont(component: Component) {
+        component.font = inputFont()
         if (component is Container) {
-            component.components.forEach { applyEditorFont(it) }
+            component.components.forEach { applyInputFont(it) }
         }
     }
 

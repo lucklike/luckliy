@@ -123,8 +123,10 @@ import kotlin.math.sin
  * 打开独立调试页。
  * PSI 版本变化后重建，
  * 展开状态按节点 key 恢复。首次渲染只展开项目模块，分组与包保持折叠；
- * 顶部搜索框按关键字过滤当前树，输入时自动展开命中节点并高亮命中文本，
- * 清空后还原完整树。标题栏齿轮菜单可关闭包名展示。
+ * 顶部搜索框只保留命中关键字的组件并高亮命中文本：组件的方法也命中时
+ * 默认展开组件，只有组件自身命中时保持折叠但仍可手动展开查看全部方法，
+ * 清空搜索后还原完整树。
+ * 标题栏齿轮菜单可关闭包名展示。
  */
 class LuckyNavigatorPanel(
     private val project: Project,
@@ -545,7 +547,12 @@ class LuckyNavigatorPanel(
         renderFiltered()
     }
 
-    /** 按当前搜索词过滤 [lastModel] 并重建树；搜索时自动展开全部命中节点。 */
+    /**
+     * 按当前搜索词过滤 [lastModel] 并重建树。
+     *
+     * 命中的组件保留全部方法：方法也命中时默认展开组件，只有组件自身命中
+     * 时保持折叠，但组件行仍带展开箭头，可以手动展开查看全部方法。
+     */
     private fun renderFiltered() {
         val query = searchField.text.trim()
         // 普通渲染先读取用户当前的展开状态；搜索渲染不覆盖它，清空搜索后再还原
@@ -555,6 +562,11 @@ class LuckyNavigatorPanel(
             expandedKeys
         }
         val visible = if (query.isEmpty()) lastModel else LuckyNavigatorFilter.filter(lastModel, query)
+        val autoExpanded = if (query.isEmpty()) {
+            emptySet()
+        } else {
+            LuckyNavigatorFilter.autoExpandedComponents(visible, query)
+        }
         root.removeAllChildren()
         when {
             lastModel.projects.isEmpty() && refreshing ->
@@ -570,7 +582,7 @@ class LuckyNavigatorPanel(
         }
         treeModel.reload()
         val firstRender = !defaultExpansionApplied && visible.projects.isNotEmpty()
-        restoreExpanded(expanded, expandAll = query.isNotEmpty(), firstRender = firstRender)
+        restoreExpanded(expanded, autoExpanded, searching = query.isNotEmpty(), firstRender = firstRender)
         // 默认展开发生在本次渲染中，需要立即记住；搜索渲染不记录，清空后再应用默认展开
         if (query.isEmpty() && visible.projects.isNotEmpty()) {
             defaultExpansionApplied = true
@@ -660,7 +672,8 @@ class LuckyNavigatorPanel(
 
     private fun restoreExpanded(
         expanded: Set<String>,
-        expandAll: Boolean,
+        autoExpanded: Set<String>,
+        searching: Boolean,
         firstRender: Boolean
     ) {
         var row = 0
@@ -670,7 +683,7 @@ class LuckyNavigatorPanel(
             val key = keyOf(node)
             val shouldExpand = when {
                 key == null -> false
-                expandAll -> (node?.childCount ?: 0) > 0
+                searching -> isExpandedBySearch(node, autoExpanded)
                 // 首次渲染只展开项目模块，分组与包保持折叠；外部库节点也保持折叠
                 firstRender -> isModuleNode(node)
                 else -> key in expanded
@@ -681,6 +694,16 @@ class LuckyNavigatorPanel(
             row++
         }
     }
+
+    /**
+     * 搜索渲染的默认展开：模块/分组/包全部展开；组件只在自身方法命中时展开，
+     * 只有组件命中时保持折叠，但保留展开箭头供手动查看全部方法。
+     */
+    private fun isExpandedBySearch(node: DefaultMutableTreeNode?, autoExpanded: Set<String>): Boolean =
+        when (val data = node?.userObject) {
+            is NodeData.Component -> data.node.qualifiedName in autoExpanded
+            else -> (node?.childCount ?: 0) > 0
+        }
 
     private fun isModuleNode(node: DefaultMutableTreeNode?): Boolean =
         (node?.userObject as? NodeData.Project)?.node?.kind == LuckyProjectKind.MODULE

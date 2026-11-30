@@ -188,4 +188,31 @@ class SpelCompletionAnalyzerTest : TestCase() {
         val text = "\"#{a matches 'x'\""
         assertNull(analyzer.analyze(text, text.indexOf('x')))
     }
+
+    /** 结果表达式允许省略 `#root`：裸标识符按根对象成员补全。 */
+    fun testBareIdentifierIsRootPosition() {
+        val site = analyzer.analyzeBare("records", 7)
+        assertNotNull(site)
+        assertEquals(SpelCompletionMode.ROOT, site!!.mode)
+        assertEquals("records", site.word)
+    }
+
+    /** 裸选择表达式内：按接收者的元素结构补全。 */
+    fun testBareSelectionElementPosition() {
+        val site = analyzer.analyzeBare("records.?[id", 12)
+        assertNotNull(site)
+        assertEquals(SpelCompletionMode.ELEMENT, site!!.mode)
+        assertEquals("id", site.word)
+        assertEquals("records", site.elementScopes.single().base)
+    }
+
+    /** 裸投影表达式的内联 Map 内：同样识别为元素位置。 */
+    fun testBareProjectionElementPosition() {
+        val text = "records.![{id: id}]"
+        // 光标在内联 Map 的第二个 id 之后，而不是闭合的 }] 之后
+        val site = analyzer.analyzeBare(text, text.length - 2)
+        assertNotNull(site)
+        assertEquals(SpelCompletionMode.ELEMENT, site!!.mode)
+        assertEquals("records", site.elementScopes.single().base)
+    }
 }

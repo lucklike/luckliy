@@ -545,9 +545,10 @@ internal fun isAncestorPath(ancestor: String, path: String): Boolean {
  * 导航树的搜索过滤。
  *
  * 大小写不敏感的包含匹配，匹配范围包括模块/依赖库名、包名、分组标题、
- * 组件名/全限定名/副标题，以及方法名/路径/请求方法。组件自身命中时保留
- * 它的全部方法，否则只保留命中的方法；没有任何命中的模块、依赖库、分组
- * 不展示，但保留通往命中子节点的父级层级。
+ * 组件名/全限定名/副标题，以及方法名/路径/请求方法。没有任何命中的模块、
+ * 依赖库、分组不展示；命中的组件保留它的全部方法，默认展开与否由视图层
+ * 按 [autoExpandedComponents] 决定——组件保留方法清单是为了让折叠的组件行
+ * 仍有展开箭头，展开后能看到完整方法。
  */
 object LuckyNavigatorFilter {
 
@@ -557,28 +558,63 @@ object LuckyNavigatorFilter {
             return model
         }
         return LuckyNavigatorModel(
-            model.projects.mapNotNull { project -> filterContainer(project, needle) }
+            model.projects.mapNotNull { project -> filterContainer(project, needle, false) }
         )
     }
 
-    private fun filterContainer(container: LuckyProjectNode, needle: String): LuckyProjectNode? {
-        if (container.name.lowercase().contains(needle)) {
-            return container
+    /**
+     * 搜索时默认展开的组件：自身有方法命中关键字的组件全限定名。
+     *
+     * 组件行保留全部方法后需要有选择地展开：方法命中的组件默认展开，
+     * 只有组件名/路径/上层节点命中时保持折叠，用户仍可手动展开查看全部方法。
+     */
+    fun autoExpandedComponents(model: LuckyNavigatorModel, query: String): Set<String> {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) {
+            return emptySet()
         }
-        val groups = container.groups.mapNotNull { group -> filterGroup(group, needle) }
-        val children = container.children.mapNotNull { child -> filterContainer(child, needle) }
+        val result = HashSet<String>()
+        fun collect(container: LuckyProjectNode) {
+            for (group in container.groups) {
+                for (component in group.components) {
+                    if (component.items.any { matches(it, needle) }) {
+                        result += component.qualifiedName
+                    }
+                }
+            }
+            for (child in container.children) {
+                collect(child)
+            }
+        }
+        model.projects.forEach { collect(it) }
+        return result
+    }
+
+    private fun filterContainer(
+        container: LuckyProjectNode,
+        needle: String,
+        inherited: Boolean
+    ): LuckyProjectNode? {
+        val matched = inherited || container.name.lowercase().contains(needle)
+        val groups = container.groups.mapNotNull { group -> filterGroup(group, needle, matched) }
+        val children = container.children.mapNotNull { child -> filterContainer(child, needle, matched) }
         if (groups.isEmpty() && children.isEmpty()) {
             return null
         }
         return container.copy(groups = groups, children = children)
     }
 
-    private fun filterGroup(group: LuckyGroupNode, needle: String): LuckyGroupNode? {
-        if (group.title.lowercase().contains(needle)) {
-            return group
-        }
+    private fun filterGroup(
+        group: LuckyGroupNode,
+        needle: String,
+        inherited: Boolean
+    ): LuckyGroupNode? {
+        val matched = inherited || group.title.lowercase().contains(needle)
         val packages = group.packages.mapNotNull { pkg ->
-            val components = pkg.components.mapNotNull { filterComponent(it, needle, pkg.name) }
+            val packageMatched = matched || pkg.name.lowercase().contains(needle)
+            val components = pkg.components.mapNotNull { component ->
+                filterComponent(component, needle, packageMatched)
+            }
             if (components.isEmpty()) null else pkg.copy(components = components)
         }
         return if (packages.isEmpty()) null else group.copy(packages = packages)
@@ -587,19 +623,18 @@ object LuckyNavigatorFilter {
     private fun filterComponent(
         component: LuckyComponentNode,
         needle: String,
-        packageName: String
+        inherited: Boolean
     ): LuckyComponentNode? {
-        val componentMatched = listOfNotNull(
+        val componentMatched = inherited || listOfNotNull(
             component.title,
             component.qualifiedName,
-            component.subtitle,
-            packageName
+            component.subtitle
         ).any { it.lowercase().contains(needle) }
-        if (componentMatched) {
+        // 命中组件保留全部方法：折叠时只展示组件行，展开后能看到完整方法清单
+        if (componentMatched || component.items.any { matches(it, needle) }) {
             return component
         }
-        val items = component.items.filter { matches(it, needle) }
-        return if (items.isEmpty()) null else component.copy(items = items)
+        return null
     }
 
     private fun matches(item: LuckyItemNode, needle: String): Boolean {

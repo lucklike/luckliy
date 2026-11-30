@@ -8,12 +8,12 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.util.PsiTreeUtil
 
 /**
- * JSON 参数编辑器的字段文档索引。
+ * JSON 编辑器的字段文档索引。
  *
- * 模板保持纯 JSON，不再写入 `//` 注释：字段类型与文档说明改由平台 Quick Doc
- * 在悬停 key 时展示。索引按 JSON 属性路径挂在虚拟文件上，路径规则与
- * [DebugArgumentCodec.sampleJson] 生成的骨架一致（顶层参数名 + 嵌套字段名，
- * 列表元素按「列表名.字段名」索引，数组下标不参与路径）。
+ * Args 的参数模板与 Result 的结果正文都保持纯 JSON，不再写入 `//` 注释：
+ * 字段类型与文档说明改由平台 Quick Doc 在悬停 key 时展示。索引按 JSON 属性路径
+ * 挂在虚拟文件上，路径规则与 [DebugArgumentCodec.sampleJson] 生成的骨架一致
+ * （顶层参数名 + 嵌套字段名，列表元素按「列表名.字段名」索引，数组下标不参与路径）。
  */
 object DebugJsonDocumentation {
 
@@ -26,6 +26,17 @@ object DebugJsonDocumentation {
         if (docs.isNotEmpty()) {
             file.putUserData(FIELD_DOCS, docs)
         }
+    }
+
+    /**
+     * 把返回值字段索引挂到 Result 的 JSON 虚拟文件上。
+     *
+     * 每次展示结果都覆盖一次：索引为空时清掉用户数据，
+     * 避免上一个结果的字段文档残留到新结果上。
+     */
+    fun attachFields(file: PsiFile, root: DebugParameter?) {
+        val docs = indexFields(root)
+        file.putUserData(FIELD_DOCS, docs.takeIf { it.isNotEmpty() })
     }
 
     /** 按 JSON 属性路径索引字段文档；路径与模板里的 key 一一对应。 */

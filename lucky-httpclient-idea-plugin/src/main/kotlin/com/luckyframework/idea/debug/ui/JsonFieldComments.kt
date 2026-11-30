@@ -37,7 +37,7 @@ import javax.swing.Icon
  */
 internal object JsonFieldComments {
 
-    /** 工具栏图标 `[#]`：颜色与平台图标一致，选中背景交给 ActionButton 绘制。 */
+    /** 工具栏图标 `[//]`：颜色与平台图标一致，选中背景交给 ActionButton 绘制。 */
     fun icon(): Icon = CommentToggleIcon
 
     /**
@@ -182,15 +182,15 @@ internal object JsonFieldComments {
     /** 编辑器上是否已挂着本功能的注释 inlay，用于关闭态快速跳过。 */
     private val COMMENTS_INSTALLED = Key.create<Boolean>("lucky.json.fieldComments.installed")
 
-    /** `[#]` 图标：颜色与平台工具栏图标一致，选中态背景由平台 ActionButton 提供。 */
+    /** `[//]` 图标：颜色与平台工具栏图标一致，选中态背景由平台 ActionButton 提供。 */
     private object CommentToggleIcon : Icon {
 
-        /** 深色主题纯白、浅色主题深灰，与工具栏图标前景一致。 */
-        private val FOREGROUND = JBColor(Color(0x333333), Color(0xFFFFFF))
+        /** 深色主题中灰、浅色主题中灰，整体比平台图标更柔和（图三取值）。 */
+        private val FOREGROUND = JBColor(Color(0x8A8A8A), Color(0xA8A8A8))
 
-        override fun getIconWidth(): Int = JBUI.scale(16)
+        override fun getIconWidth(): Int = JBUI.scale(18)
 
-        override fun getIconHeight(): Int = JBUI.scale(16)
+        override fun getIconHeight(): Int = JBUI.scale(18)
 
         override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
             val g2 = g.create() as Graphics2D
@@ -199,9 +199,9 @@ internal object JsonFieldComments {
                     RenderingHints.KEY_TEXT_ANTIALIASING,
                     RenderingHints.VALUE_TEXT_ANTIALIAS_ON
                 )
-                g2.font = Font(Font.SANS_SERIF, Font.BOLD, JBUI.scale(9))
+                g2.font = Font(Font.SANS_SERIF, Font.BOLD, JBUI.scale(10))
                 g2.color = FOREGROUND
-                val text = "[#]"
+                val text = "[//]"
                 val metrics = g2.fontMetrics
                 val tx = x + (iconWidth - metrics.stringWidth(text)) / 2
                 val ty = y + (iconHeight - metrics.height) / 2 + metrics.ascent
