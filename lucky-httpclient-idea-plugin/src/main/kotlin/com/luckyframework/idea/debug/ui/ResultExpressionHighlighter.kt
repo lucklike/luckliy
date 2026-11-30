@@ -43,14 +43,17 @@ internal class ResultExpressionHighlighter(private val editor: Editor) {
     }
 
     fun dispose() {
-        if (!editor.isDisposed) {
-            editor.document.removeDocumentListener(documentListener)
-            clear()
-        }
+        // 编辑器可能已被平台重建/释放，但文档仍由 PSI 文件持有：
+        // 监听器必须尽可能摘掉，避免高亮器随文档变化继续执行
+        runCatching { editor.document.removeDocumentListener(documentListener) }
+        clear()
         highlighters.clear()
     }
 
     private fun rebuild() {
+        if (editor.isDisposed) {
+            return
+        }
         clear()
         val text = editor.document.text
         if (text.isEmpty()) {
@@ -82,4 +85,10 @@ internal class ResultExpressionHighlighter(private val editor: Editor) {
         }
         highlighters.clear()
     }
+
+    /** 当前挂载的编辑器；测试断言编辑器重建后高亮器跟随重建。 */
+    internal fun editorForTest(): Editor = editor
+
+    /** 当前已绘制的高亮片段数。 */
+    internal fun highlightCountForTest(): Int = highlighters.size
 }

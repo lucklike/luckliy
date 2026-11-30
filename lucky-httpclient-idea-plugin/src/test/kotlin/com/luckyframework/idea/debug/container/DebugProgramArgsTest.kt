@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /** 调试容器启动参数：默认不启动 Web 容器，开关打开后使用随机端口。 */
 class DebugProgramArgsTest {
@@ -22,6 +23,24 @@ class DebugProgramArgsTest {
         val args = DebugContainerService.programArgsFor(webServer = true)
         assertEquals(listOf("--server.port=0"), args)
         assertFalse(args.any { it.startsWith("--spring.main.web-application-type") })
+    }
+
+    @Test
+    fun `launcher command keeps the application classpath`() {
+        val command = ContainerLauncher.Spec(
+            javaExecutable = "java",
+            classpath = listOf("classes", "libs/demo.jar"),
+            mainClass = "com.example.App",
+            launcherJar = File("build/launcher/lucky-debug-launcher.jar").toPath()
+        ).command()
+
+        assertFalse("no agent expected in $command", command.any { it.startsWith("-javaagent:") })
+        val classpathIndex = command.indexOf("-cp")
+        assertTrue("expected -cp in $command", classpathIndex >= 0)
+        assertEquals(
+            "classes${File.pathSeparator}libs/demo.jar",
+            command[classpathIndex + 1]
+        )
     }
 
     @Test

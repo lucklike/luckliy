@@ -319,6 +319,7 @@ internal class DebugResultView(
         project,
         onApply = { applyExpression(it) },
         onRemoveLast = { removeLastExpression() },
+        onEditLast = { editLastExpression() },
         onError = { expressionErrorReporter(it) }
     ).also { it.registerModels(null, null) }
 
@@ -557,14 +558,15 @@ internal class DebugResultView(
         elapsedMs: Long,
         comments: Map<String, String> = emptyMap(),
         fields: DebugParameter? = null,
-        baseUrl: String? = null
+        baseUrl: String? = null,
+        truncated: Boolean = false
     ) {
         metaPanel.isVisible = true
         statusBadge.text = SUCCESS_BADGE_TEXT
         statusBadge.style(SUCCESS_PALETTE.background, SUCCESS_PALETTE.foreground)
         // JSON/XML/HTML 各自使用带语法高亮的编辑器；普通文本保持纯净
         val language = resultLanguage(kind, body)
-        showKind(kindVisual(kind, body, language))
+        showKind(kindVisual(kind, body, language), truncated)
         renderReturnType(returnType?.takeIf { it.isNotBlank() } ?: "?")
         updateElapsed(elapsedMs)
         fieldComments = comments
@@ -613,6 +615,7 @@ internal class DebugResultView(
         DebugJsonDocumentation.attachFields(jsonPsiFile, null)
         metaPanel.isVisible = false
         kindLabel.text = ""
+        kindLabel.toolTipText = null
         showBody(text, ResultLanguage.TEXT)
         refreshMeta()
     }
@@ -677,11 +680,15 @@ internal class DebugResultView(
                     val json = outcome.json
                     if (!outcome.isSuccess || json == null) {
                         expressionErrorReporter(outcome.error ?: "表达式求值失败")
+                        // 弹窗关闭后回到输入框，方便直接修改失败表达式
+                        expressionBar.requestInputFocus()
                         return@invokeLater
                     }
                     appliedExpressions += AppliedExpression(expression, json)
                     expressionBar.setApplied(appliedExpressions.map { it.expression })
                     expressionBar.clearInput()
+                    // 回车提交会重建编辑器（setBusy），求值完成主动交回焦点
+                    expressionBar.requestInputFocus()
                     showExpressionResult(json)
                 }
             }
@@ -704,6 +711,21 @@ internal class DebugResultView(
         expressionBar.setApplied(appliedExpressions.map { it.expression })
         val body = appliedExpressions.lastOrNull()?.json ?: originalJsonBody ?: return
         showExpressionResult(body)
+    }
+
+    /**
+     * 双击最后一条胶囊：取回输入框继续编辑。
+     *
+     * 表达式按顺序叠加，只有栈顶能取回；取回同时回退结果，
+     * 修改后回车会重新求值并追加到栈顶。
+     */
+    private fun editLastExpression() {
+        if (appliedExpressions.isEmpty() || expressionBusy) {
+            return
+        }
+        val expression = appliedExpressions.last().expression
+        removeLastExpression()
+        expressionBar.beginEdit(expression)
     }
 
     /** 展示表达式结果：JSON 编辑器 + 折叠/注释/补全模型与正文保持同步。 */
@@ -739,9 +761,10 @@ internal class DebugResultView(
         )
     }
 
-    /** 右上角数据类型文字：只换文案与颜色，不参与胶囊行布局。 */
-    private fun showKind(visual: KindVisual) {
-        kindLabel.text = visual.text
+    /** 右上角数据类型文字：只换文案与颜色，不参与胶囊行布局；超限正文追加截断标记。 */
+    private fun showKind(visual: KindVisual, truncated: Boolean = false) {
+        kindLabel.text = if (truncated) "${visual.text}（已截断）" else visual.text
+        kindLabel.toolTipText = if (truncated) TRUNCATED_HINT else null
         kindLabel.foreground = visual.color
     }
 
@@ -1502,6 +1525,26 @@ internal class DebugResultView(
 
     internal fun removeLastExpressionForTest() = removeLastExpression()
 
+    internal fun expressionPillCountForTest(): Int = expressionBar.pillCountForTest()
+
+    /** 点击 `+N` 时展示的被折叠表达式；只读列表。 */
+    internal fun hiddenExpressionPillsForTest(): List<String> = expressionBar.hiddenPillsForTest()
+
+    /** 双击第 [index] 个胶囊；只有最后一个挂了编辑监听。 */
+    internal fun doubleClickExpressionPillForTest(index: Int) =
+        expressionBar.doubleClickPillForTest(index)
+
+    /** 当前表达式输入框的内部编辑器；编辑器可能因 setBusy/setText 被重建。 */
+    internal fun expressionEditorForTest(): Editor? = expressionBar.currentEditorForTest()
+
+    internal fun ensureExpressionEditorForTest(): Editor? = expressionBar.ensureEditorForTest()
+
+    /** 当前高亮器挂载的编辑器；应与 [expressionEditorForTest] 是同一个实例。 */
+    internal fun expressionHighlighterEditorForTest(): Editor? =
+        expressionBar.highlighterEditorForTest()
+
+    internal fun expressionHighlightCountForTest(): Int = expressionBar.highlightCountForTest()
+
     /** 胶囊与输入框是否同处一个输入框外框。 */
     internal fun expressionPillsInsideInputForTest(): Boolean {
         val pillsParent = expressionBar.pillsParentForTest()
@@ -1813,6 +1856,9 @@ internal class DebugResultView(
 
         /** HTML 嗅探只看开头这么多字符，足够覆盖 doctype 与首个标签。 */
         private const val HTML_SNIFF_CHARS = 256
+
+        /** 正文被 launcher 截断时数据类型文字的悬停提示。 */
+        private const val TRUNCATED_HINT = "响应体过大，仅展示开头部分，HTML 预览可能不完整"
 
         private val SUCCESS_PALETTE = BadgePalette(
             JBColor(Color(0xE6F4EA), Color(0x1E3A24)),

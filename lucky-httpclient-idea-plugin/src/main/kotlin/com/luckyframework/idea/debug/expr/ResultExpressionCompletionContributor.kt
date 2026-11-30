@@ -161,7 +161,7 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
                 ordered(
                     LookupElementBuilder.create(method.name)
                         .withPresentableText("${method.name}(${method.parameters})")
-                        .withTypeText(typeText(method.returns))
+                        .withTypeText(method.displayType ?: typeText(method.returns))
                         .withIcon(AllIcons.Nodes.Method)
                         .withInsertHandler(functionCallHandler),
                     method.name,

@@ -34,7 +34,13 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
     enum class ScalarKind { STRING, NUMBER, BOOLEAN, NULL }
 
     /** 补全候选中一个 JDK 方法的展示信息与返回结构。 */
-    data class MethodMember(val name: String, val parameters: String, val returns: Node?)
+    data class MethodMember(
+        val name: String,
+        val parameters: String,
+        val returns: Node?,
+        /** 返回结构无法映射为 JSON 节点时的展示类型，如 `Stream`、`void`。 */
+        val displayType: String? = null
+    )
 
     /** 根节点；`#root` 的类型提示使用。 */
     val root: Node
@@ -495,14 +501,24 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             )
         }
 
+        /**
+         * 数组在求值时是 Gson 解析出的 ArrayList，因此除 List 操作外，
+         * Collection 的 stream/forEach/iterator 等方法也能直接调用；
+         * 它们的返回值无法映射回 JSON 结构，只用于补全方法名与展示类型。
+         */
         private fun arrayMethods(node: ArrayNode): List<MethodMember> = listOf(
             MethodMember("size", "", NUMBER_NODE),
             MethodMember("isEmpty", "", BOOLEAN_NODE),
             MethodMember("get", "int index", node.element),
             MethodMember("contains", "Object element", BOOLEAN_NODE),
+            MethodMember("containsAll", "Collection coll", BOOLEAN_NODE),
             MethodMember("indexOf", "Object element", NUMBER_NODE),
             MethodMember("lastIndexOf", "Object element", NUMBER_NODE),
             MethodMember("subList", "int fromIndex, int toIndex", node),
+            MethodMember("stream", "", null, "Stream"),
+            MethodMember("parallelStream", "", null, "Stream"),
+            MethodMember("forEach", "Consumer action", null, "void"),
+            MethodMember("iterator", "", null, "Iterator"),
             MethodMember("toString", "", STRING_NODE),
             MethodMember("hashCode", "", NUMBER_NODE)
         )

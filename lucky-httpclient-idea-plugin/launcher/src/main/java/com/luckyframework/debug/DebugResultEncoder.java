@@ -19,7 +19,15 @@ import java.util.Map;
 final class DebugResultEncoder {
 
     private static final int MAX_BYTES = 1024 * 1024;
-    private static final int MAX_TEXT = 256 * 1024;
+    /**
+     * 文本结果上限。
+     *
+     * HTML 页面动辄数百 KB，256KB 的旧上限会把正文截在 <head> 里，
+     * 导致 HTML 预览整页空白；这里放宽到能覆盖常见网页的大小。
+     */
+    private static final int MAX_TEXT = 8 * 1024 * 1024;
+    /** JSON 结果要重新缩进并做结构化展示，保持较小上限，避免面板卡顿。 */
+    private static final int MAX_JSON = 2 * 1024 * 1024;
 
     ObjectNode encode(Method method, Object result) {
         ObjectNode payload = DebugJson.object();
@@ -50,16 +58,16 @@ final class DebugResultEncoder {
         }
         if (result instanceof CharSequence) {
             payload.put("resultKind", "text");
-            payload.put("result", truncate(result.toString()));
+            putText(payload, result.toString(), MAX_TEXT);
             return payload;
         }
         try {
             String json = DebugJson.MAPPER.writeValueAsString(result);
             payload.put("resultKind", "json");
-            payload.put("result", truncate(json));
+            putText(payload, json, MAX_JSON);
         } catch (Exception e) {
             payload.put("resultKind", "text");
-            payload.put("result", truncate(String.valueOf(result)));
+            putText(payload, String.valueOf(result), MAX_TEXT);
         }
         return payload;
     }
@@ -160,10 +168,18 @@ final class DebugResultEncoder {
         }
     }
 
-    private String truncate(String text) {
-        if (text == null || text.length() <= MAX_TEXT) {
-            return text;
+    /**
+     * 写入文本结果，超限时截断并打上 truncated 标记。
+     *
+     * 插件端据此在元信息行提示内容不完整：被截断的 HTML 往往渲染成白板，
+     * 用户需要知道预览缺失是体积上限造成的。
+     */
+    private void putText(ObjectNode payload, String text, int maxLength) {
+        if (text.length() <= maxLength) {
+            payload.put("result", text);
+            return;
         }
-        return text.substring(0, MAX_TEXT);
+        payload.put("result", text.substring(0, maxLength));
+        payload.put("truncated", true);
     }
 }

@@ -7,15 +7,20 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.psi.PsiFileFactory
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
+import com.intellij.ui.ScreenUtil
 import com.intellij.ui.SimpleColoredComponent
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBList
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionRegistry
@@ -23,29 +28,37 @@ import com.luckyframework.idea.debug.expr.ResultJsonModel
 import com.luckyframework.idea.debug.invoke.DebugJsonPsiCopySupport
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.awt.RenderingHints
 import java.awt.event.ActionEvent
-import java.awt.event.FocusAdapter
-import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.AbstractAction
+import javax.swing.JComponent
+import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.JScrollPane
 import javax.swing.KeyStroke
+import javax.swing.ListCellRenderer
+import javax.swing.ListSelectionModel
+import javax.swing.ScrollPaneConstants
 
 /**
  * Result 页的 SpEL 表达式栏：已应用表达式的胶囊 + 单行输入框（回车提交）。
  *
  * 表达式全部以当前结果为 `#root`，求值失败时保留输入便于修改；胶囊只允许
- * 关闭最后一条（表达式按顺序叠加，取消也必须按顺序）。输入框是纯文本编辑器，
+ * 关闭最后一条（表达式按顺序叠加，取消也必须按顺序），最后一条还可以双击
+ * 取回输入框继续编辑。输入框是纯文本编辑器，
  * SpEL 高亮由 [ResultExpressionHighlighter] 直接画在标记模型上，补全上下文
  * 按虚拟文件名登记到 [ResultExpressionRegistry]。
  *
@@ -56,6 +69,8 @@ internal class ResultExpressionBar(
     private val project: Project,
     private val onApply: (String) -> Unit,
     private val onRemoveLast: () -> Unit,
+    /** 双击最后一条胶囊：取回输入框编辑，调用方负责同时取消该条表达式。 */
+    private val onEditLast: () -> Unit = {},
     private val onError: (String) -> Unit = {}
 ) : JPanel(BorderLayout(JBUI.scale(4), 0)), Disposable {
 
@@ -79,9 +94,6 @@ internal class ResultExpressionBar(
     /** 输入结构检查的最新结果；null 表示没有错误。 */
     private var syntaxError: String? = null
 
-    /** 输入框当前是否持有焦点，用于切换容器边框。 */
-    private var shellFocused = false
-
     /** 求值进行中：忽略重复提交。 */
     private var busy = false
 
@@ -98,14 +110,9 @@ internal class ResultExpressionBar(
         project,
         PlainTextFileType.INSTANCE
     ) {
-        override fun onEditorAdded(editor: Editor) {
-            super.onEditorAdded(editor)
-            installHighlighter(editor)
-        }
-
         /**
-         * 输入框与外层容器共用一个边框：平台默认会把聚焦蓝框画在编辑器上，
-         * 导致胶囊看起来在输入框外，这里交给 [inputShell] 统一绘制。
+         * 编辑器不画自己的边框：整个表达式行由 [inputShell] 画圆角背景，
+         * 平台默认边框会在圆角里切出直角。
          */
         override fun shouldHaveBorder(): Boolean = false
     }.apply {
@@ -129,29 +136,68 @@ internal class ResultExpressionBar(
             }
             editor.setVerticalScrollbarVisible(false)
             editor.setHorizontalScrollbarVisible(true)
+            // 编辑器自带的边框/焦点框会在圆角背景里切出直角，统一清掉
+            (editor as? EditorEx)?.setBorder(null)
+            editor.contentComponent.border = JBUI.Borders.empty()
+            (editor.component as? JScrollPane)?.apply {
+                border = JBUI.Borders.empty()
+                viewportBorder = null
+            }
+            // 高亮必须挂在 settings provider 上：setEnabled/setViewer 触发的
+            // resetEditor 会直接重建编辑器且不再回调 onEditorAdded，
+            // 而 provider 在每次 createEditor 时都会执行（首次创建与每次重建）
+            installHighlighter(editor)
             installEnterHandler(editor)
-            editor.contentComponent.addFocusListener(object : FocusAdapter() {
-                override fun focusGained(event: FocusEvent) = updateShellBorder(true)
-
-                override fun focusLost(event: FocusEvent) = updateShellBorder(false)
-            })
         }
     }
 
     /**
-     * 输入框整体：胶囊与输入区共用一个边框。
+     * 输入框整体：胶囊与输入区共用一个圆角背景。
      *
-     * 胶囊放在边框内部左侧，视觉上与输入文字同属一个输入框；
-     * 点击胶囊区域时把焦点交回输入框。
+     * 背景与描边由面板自己绘制：圆角取面板高度（两端半圆），与胶囊的圆角一致；
+     * 编辑器不再画自己的边框与背景框，两者之间只靠留白分隔。
+     * 点击空白区域时把焦点交回输入框。
      */
-    private val inputShell = object : JPanel(BorderLayout(JBUI.scale(4), 0)) {
+    private val inputShell = object : JPanel(GridBagLayout()) {
+
+        /** 描边色：常态为中性细线，语法错误时变红。 */
+        var lineColor: Color = SHELL_LINE
+            set(value) {
+                field = value
+                repaint()
+            }
+
         init {
-            isOpaque = true
+            isOpaque = false
             background = editorBackground()
-            border = defaultShellBorder
+            border = shellPadding
             addMouseListener(object : MouseAdapter() {
                 override fun mousePressed(event: MouseEvent) = requestInputFocus()
             })
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.color = background
+                val arc = height
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
+        }
+
+        override fun paintBorder(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.color = lineColor
+                val arc = height
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
         }
     }
 
@@ -169,8 +215,25 @@ internal class ResultExpressionBar(
         background = editorBackground()
         border = JBUI.Borders.empty(2, 8, 2, 6)
         isVisible = false
-        inputShell.add(pillsPanel, BorderLayout.WEST)
-        inputShell.add(inputField, BorderLayout.CENTER)
+        inputShell.add(
+            pillsPanel,
+            GridBagConstraints().apply {
+                gridx = 0
+                gridy = 0
+                anchor = GridBagConstraints.WEST
+                insets = JBUI.insets(0, 0, 0, 4)
+            }
+        )
+        inputShell.add(
+            inputField,
+            GridBagConstraints().apply {
+                gridx = 1
+                gridy = 0
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+                anchor = GridBagConstraints.WEST
+            }
+        )
         add(inputShell, BorderLayout.CENTER)
         add(syntaxLabel, BorderLayout.SOUTH)
         inputField.addDocumentListener(object : DocumentListener {
@@ -187,6 +250,7 @@ internal class ResultExpressionBar(
 
     fun setBusy(value: Boolean) {
         busy = value
+        // isEnabled 切换会重建内部编辑器；高亮器由 settings provider 随之重装
         inputField.isEnabled = !value
     }
 
@@ -195,6 +259,13 @@ internal class ResultExpressionBar(
         if (inputField.text.isNotEmpty()) {
             inputField.text = ""
         }
+    }
+
+    /** 双击胶囊编辑：表达式回填到输入框，光标放到末尾等待修改。 */
+    fun beginEdit(expression: String) {
+        // 赋值会触发文档监听，语法错误提示随新内容即时刷新
+        inputField.text = expression
+        requestInputFocus()
     }
 
     fun requestInputFocus() {
@@ -235,6 +306,15 @@ internal class ResultExpressionBar(
 
     internal fun inputTextForTest(): String = inputField.text
 
+    /** 强制创建当前编辑器，测试用来观察重建前后的高亮器归属。 */
+    internal fun ensureEditorForTest(): Editor? = inputField.getEditor(true)
+
+    internal fun currentEditorForTest(): Editor? = inputField.getEditor(false)
+
+    internal fun highlighterEditorForTest(): Editor? = highlighter?.editorForTest()
+
+    internal fun highlightCountForTest(): Int = highlighter?.highlightCountForTest() ?: 0
+
     internal fun syntaxErrorForTest(): String? = syntaxError
 
     internal fun setInputForTest(text: String) {
@@ -244,6 +324,35 @@ internal class ResultExpressionBar(
     internal fun submitForTest() = submit()
 
     internal fun closeLastForTest() = onRemoveLast()
+
+    internal fun pillCountForTest(): Int = pillsPanel.componentCount
+
+    /** 点击 `+N` 会弹出的表达式；与 [showHiddenPills] 使用同一份数据。 */
+    internal fun hiddenPillsForTest(): List<String> = hiddenExpressions()
+
+    /**
+     * 模拟双击胶囊：向文字组件派发真实鼠标事件，连事件绑定一起覆盖。
+     *
+     * 文字组件盖在胶囊上层，Swing 不会把点击冒泡给父容器，
+     * 因此监听必须挂在文字组件上；测试也直接打这个目标。
+     */
+    internal fun doubleClickPillForTest(index: Int) {
+        val pill = pillsPanel.components.getOrNull(index) ?: return
+        val target = (pill as? JPanel)?.components?.firstOrNull() ?: pill
+        target.dispatchEvent(
+            MouseEvent(
+                target,
+                MouseEvent.MOUSE_CLICKED,
+                System.currentTimeMillis(),
+                0,
+                1,
+                1,
+                2,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+    }
 
     override fun dispose() {
         highlighter?.dispose()
@@ -289,19 +398,9 @@ internal class ResultExpressionBar(
         repaint()
     }
 
-    /** 聚焦时由外层容器画蓝框，让胶囊与输入区看起来是同一个输入框；语法错误优先显示红框。 */
-    private fun updateShellBorder(focused: Boolean) {
-        shellFocused = focused
-        applyShellBorder()
-    }
-
+    /** 语法错误时描边变红；其余状态保持中性色，不再随焦点变蓝。 */
     private fun applyShellBorder() {
-        inputShell.border = when {
-            syntaxError != null -> syntaxErrorBorder
-            shellFocused -> focusedShellBorder
-            else -> defaultShellBorder
-        }
-        inputShell.repaint()
+        inputShell.lineColor = if (syntaxError != null) SYNTAX_ERROR_LINE else SHELL_LINE
     }
 
     private fun rebuildPills() {
@@ -310,18 +409,20 @@ internal class ResultExpressionBar(
             pillsPanel.isVisible = false
         } else {
             pillsPanel.isVisible = true
-            val hidden = applied.size - MAX_PILLS
+            val hidden = hiddenExpressions().size
             if (hidden > 0) {
                 pillsPanel.add(summaryPill(hidden))
             }
             val shown = if (hidden > 0) applied.takeLast(MAX_PILLS) else applied
             shown.forEachIndexed { index, expression ->
+                // 只有最后一条能编辑：前面的结果被后续表达式依赖，单独取回会让栈错位
                 pillsPanel.add(
                     ExpressionPill(
                         expression = expression,
                         font = pillFont,
                         closable = index == shown.lastIndex,
-                        onClose = onRemoveLast
+                        onClose = onRemoveLast,
+                        onEdit = if (index == shown.lastIndex) onEditLast else null
                     )
                 )
             }
@@ -330,12 +431,92 @@ internal class ResultExpressionBar(
         pillsPanel.repaint()
     }
 
-    private fun summaryPill(hidden: Int): JBLabel = JBLabel("+$hidden").apply {
-        isOpaque = false
-        font = pillFont
-        foreground = EXPRESSION_PILL_FOREGROUND
-        border = JBUI.Borders.empty(2, 6)
-        toolTipText = "还有 $hidden 条更早的表达式"
+    /** 被 `+N` 折叠的表达式：按应用顺序排列，只用于回看。 */
+    private fun hiddenExpressions(): List<String> = applied.dropLast(MAX_PILLS)
+
+    /**
+     * 折叠提示胶囊：点击弹出被折叠的表达式列表。
+     *
+     * 这些表达式的结果已被后续表达式消费，不能单独关闭，
+     * 也不能回填输入框（会让表达式栈错位），因此列表只读。
+     */
+    private fun summaryPill(hidden: Int): JBLabel {
+        val pill = JBLabel("+$hidden").apply {
+            isOpaque = false
+            font = pillFont
+            foreground = EXPRESSION_PILL_FOREGROUND
+            border = JBUI.Borders.empty(2, 6)
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+            toolTipText = "查看 $hidden 条更早的表达式"
+        }
+        pill.addMouseListener(object : MouseAdapter() {
+            override fun mouseClicked(event: MouseEvent) {
+                if (event.button == MouseEvent.BUTTON1) {
+                    showHiddenPills(pill)
+                }
+            }
+        })
+        return pill
+    }
+
+    /**
+     * 弹出折叠表达式的只读胶囊列表：点击条目只用于查看，不关闭弹窗；
+     * 点击弹窗外部或按 Esc 关闭。
+     */
+    private fun showHiddenPills(anchor: JComponent) {
+        val expressions = hiddenExpressions()
+        if (expressions.isEmpty()) {
+            return
+        }
+        val list = JBList(expressions).apply {
+            cellRenderer = FoldedExpressionPillRenderer(pillFont)
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+        }
+        val scrollPane = JBScrollPane(list).apply {
+            border = JBUI.Borders.empty(4, 6)
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
+        }
+        fitScrollPaneToScreen(scrollPane, list, anchor)
+        JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(scrollPane, list)
+            .setRequestFocus(true)
+            .setCancelOnClickOutside(true)
+            .setResizable(false)
+            .setMovable(false)
+            .createPopup()
+            .showUnderneathOf(anchor)
+    }
+
+    /** 按屏幕可用高度压缩滚动视口；宽度保持内容自适应。 */
+    private fun fitScrollPaneToScreen(scrollPane: JScrollPane, list: JList<*>, anchor: Component) {
+        val content = list.preferredSize
+        val insets = scrollPane.insets
+        val maxHeight = availablePopupHeight(anchor)
+        val fullHeight = content.height + insets.top + insets.bottom
+        val needsScroll = fullHeight > maxHeight
+        // 压缩高度后会出现纵向滚动条，宽度补回滚动条占位，避免多出横向滚动条
+        val extraWidth = insets.left + insets.right +
+            if (needsScroll) scrollPane.verticalScrollBar.preferredSize.width else 0
+        scrollPane.preferredSize = Dimension(
+            content.width + extraWidth,
+            fullHeight.coerceAtMost(maxHeight)
+        )
+    }
+
+    /**
+     * 弹窗最大高度：anchor 下方到屏幕底部的可用空间（扣除边距）。
+     *
+     * 按屏幕实际尺寸计算，小屏幕同样不会让弹窗越过屏幕底部。
+     */
+    private fun availablePopupHeight(anchor: Component): Int {
+        val margin = JBUI.scale(16)
+        val screen = runCatching { ScreenUtil.getScreenRectangle(anchor) }.getOrNull()
+            ?: return JBUI.scale(480)
+        val anchorBottom = runCatching { anchor.locationOnScreen.y + anchor.height }
+            .getOrDefault(screen.y + screen.height / 2)
+        val below = screen.y + screen.height - anchorBottom - margin
+        return below.coerceAtLeast(JBUI.scale(80))
     }
 
     private fun installHighlighter(editor: Editor) {
@@ -380,14 +561,31 @@ private class ExpressionPill(
     expression: String,
     font: Font,
     closable: Boolean,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onEdit: (() -> Unit)? = null
 ) : JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)) {
 
     init {
         isOpaque = false
-        border = JBUI.Borders.empty(2, 8, 2, 8)
-        toolTipText = expression
-        add(highlightedExpression(expression, font))
+        border = JBUI.Borders.empty(3, 8, 3, 8)
+        toolTipText = if (onEdit == null) expression else "双击编辑：$expression"
+        val textLabel = highlightedExpression(expression, font).apply {
+            toolTipText = this@ExpressionPill.toolTipText
+        }
+        add(textLabel)
+        if (onEdit != null) {
+            // 文字组件在胶囊上层，Swing 的鼠标事件不会冒泡到父容器，
+            // 两处都挂监听才能保证双击整个胶囊都生效
+            val listener = object : MouseAdapter() {
+                override fun mouseClicked(event: MouseEvent) {
+                    if (event.clickCount == 2 && event.button == MouseEvent.BUTTON1) {
+                        onEdit()
+                    }
+                }
+            }
+            addMouseListener(listener)
+            textLabel.addMouseListener(listener)
+        }
         if (closable) {
             add(
                 JBLabel(AllIcons.Actions.Close).apply {
@@ -422,15 +620,232 @@ private class ExpressionPill(
 private fun highlightedExpression(expression: String, font: Font): SimpleColoredComponent =
     SimpleColoredComponent().apply {
         isOpaque = false
-        this.font = font
-        val display = StringUtil.shortenTextWithEllipsis(expression, EXPRESSION_MAX_CHARS, 0)
-        for (span in ResultExpressionTokens.spansOf(display)) {
-            append(
-                display.substring(span.range.startOffset, span.range.endOffset),
-                expressionAttributes(span.key)
-            )
+        updateHighlightedExpression(this, expression, font, EXPRESSION_MAX_CHARS)
+    }
+
+/**
+ * 刷新表达式富文本：清空旧分段后按 token 重新着色。
+ *
+ * 胶囊与折叠列表共用同一套分段逻辑，[prefix] 是列表项的序号前缀。
+ */
+private fun updateHighlightedExpression(
+    text: SimpleColoredComponent,
+    expression: String,
+    font: Font,
+    maxChars: Int,
+    prefix: String? = null
+) {
+    text.clear()
+    text.font = font
+    if (prefix != null) {
+        text.append(prefix, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+    }
+    val display = StringUtil.shortenTextWithEllipsis(expression, maxChars, 0)
+    for (span in ResultExpressionTokens.spansOf(display)) {
+        text.append(
+            display.substring(span.range.startOffset, span.range.endOffset),
+            expressionAttributes(span.key)
+        )
+    }
+}
+
+/**
+ * 折叠列表里的可换行表达式：按 token 着色，超过弹窗宽度时自动折行。
+ *
+ * SimpleColoredComponent 只支持单行；这里按字符累计宽度自行断行，
+ * 宽度取内容自然宽度与 [MAX_POPUP_TEXT_WIDTH] 的较小值，
+ * 超长表达式在胶囊内换行，列表不会出现横向滚动条。
+ */
+internal class WrappedExpressionText(private val baseFont: Font) : JComponent() {
+
+    private data class Piece(val text: String, val attributes: SimpleTextAttributes)
+
+    private class Run(val font: Font, val color: Color) {
+        val text = StringBuilder()
+        var width = 0
+    }
+
+    private class Line(val runs: List<Run>)
+
+    private var pieces: List<Piece> = emptyList()
+
+    init {
+        font = baseFont
+        isOpaque = false
+    }
+
+    /** 更新表达式；[prefix] 是列表项的灰色序号。 */
+    fun setExpression(expression: String, prefix: String? = null) {
+        pieces = buildList {
+            if (prefix != null) {
+                add(Piece(prefix, SimpleTextAttributes.GRAYED_ATTRIBUTES))
+            }
+            for (span in ResultExpressionTokens.spansOf(expression)) {
+                val text = expression.substring(span.range.startOffset, span.range.endOffset)
+                if (text.isNotEmpty()) {
+                    add(Piece(text, expressionAttributes(span.key)))
+                }
+            }
+        }
+        revalidate()
+        repaint()
+    }
+
+    override fun getPreferredSize(): Dimension {
+        val lineHeight = getFontMetrics(baseFont).height
+        if (pieces.isEmpty()) {
+            return Dimension(0, lineHeight)
+        }
+        val width = naturalWidth().coerceAtMost(MAX_POPUP_TEXT_WIDTH)
+        return Dimension(width, layout(width).size * lineHeight)
+    }
+
+    override fun paintComponent(g: Graphics) {
+        if (pieces.isEmpty() || width <= 0) {
+            return
+        }
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            val metrics = getFontMetrics(baseFont)
+            var baseline = metrics.ascent
+            for (line in layout(width)) {
+                var x = 0
+                for (run in line.runs) {
+                    g2.font = run.font
+                    g2.color = run.color
+                    g2.drawString(run.text.toString(), x, baseline)
+                    x += run.width
+                }
+                baseline += metrics.height
+            }
+        } finally {
+            g2.dispose()
         }
     }
+
+    /** 单行完整宽度；弹窗宽度以此为上限。 */
+    private fun naturalWidth(): Int {
+        var width = 0
+        for (piece in pieces) {
+            val metrics = getFontMetrics(fontFor(piece.attributes))
+            for (char in piece.text) {
+                width += metrics.charWidth(char)
+            }
+        }
+        return width
+    }
+
+    /** 按 [availableWidth] 断行；同色同字体的连续字符合并成一个 run。 */
+    private fun layout(availableWidth: Int): List<Line> {
+        val lines = ArrayList<Line>()
+        var runs = ArrayList<Run>()
+        var lineWidth = 0
+
+        fun flush() {
+            lines += Line(runs)
+            runs = ArrayList()
+            lineWidth = 0
+        }
+
+        for (piece in pieces) {
+            val runFont = fontFor(piece.attributes)
+            val metrics = getFontMetrics(runFont)
+            val color = piece.attributes.fgColor ?: EXPRESSION_PILL_FOREGROUND
+            for (char in piece.text) {
+                val charWidth = metrics.charWidth(char)
+                if (lineWidth > 0 && lineWidth + charWidth > availableWidth) {
+                    flush()
+                }
+                val last = runs.lastOrNull()
+                val run = if (last != null && last.font == runFont && last.color == color) {
+                    last
+                } else {
+                    Run(runFont, color).also { runs += it }
+                }
+                run.text.append(char)
+                run.width += charWidth
+                lineWidth += charWidth
+            }
+        }
+        if (lineWidth > 0 || lines.isEmpty()) {
+            flush()
+        }
+        return lines
+    }
+
+    /** 只保留字重与斜体：颜色在绘制时单独设置。 */
+    private fun fontFor(attributes: SimpleTextAttributes): Font {
+        val style = attributes.style
+        if (style <= 0) {
+            return baseFont
+        }
+        var fontStyle = Font.PLAIN
+        if (style and SimpleTextAttributes.STYLE_BOLD != 0) {
+            fontStyle = fontStyle or Font.BOLD
+        }
+        if (style and SimpleTextAttributes.STYLE_ITALIC != 0) {
+            fontStyle = fontStyle or Font.ITALIC
+        }
+        return if (fontStyle == Font.PLAIN) baseFont else baseFont.deriveFont(fontStyle)
+    }
+
+    /** 测试用：着色片段数（包含灰色序号）。 */
+    internal fun pieceCountForTest(): Int = pieces.size
+
+    /** 测试用：给定宽度下的折行数。 */
+    internal fun lineCountForTest(width: Int): Int = layout(width).size
+}
+
+/**
+ * 折叠列表的列表项：与行内胶囊同样的圆角底色和 SpEL 着色。
+ *
+ * 列表只用于回看，不响应选中态：胶囊始终使用同一底色，弹窗背景保持透出。
+ */
+internal class FoldedExpressionPillRenderer(private val font: Font) : ListCellRenderer<String> {
+
+    private val text = WrappedExpressionText(font)
+
+    private val pill = object : JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)) {
+        init {
+            isOpaque = false
+            border = JBUI.Borders.empty(3, 8, 3, 8)
+            add(text)
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.color = EXPRESSION_PILL_BACKGROUND
+                // 单行时取整个高度得到药丸形；折行后固定圆角，避免文字越过弧形背景
+                val arc = height.coerceAtMost(JBUI.scale(24))
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }
+
+    private val cell = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        border = JBUI.Borders.empty(1, 4, 1, 4)
+        add(pill, BorderLayout.WEST)
+    }
+
+    override fun getListCellRendererComponent(
+        list: JList<out String>,
+        value: String,
+        index: Int,
+        isSelected: Boolean,
+        cellHasFocus: Boolean
+    ): Component {
+        val prefix = if (index >= 0) "${index + 1}. " else null
+        text.setExpression(value, prefix)
+        return cell
+    }
+}
 
 /** 词法属性 → 胶囊富文本属性：只取前景色与字体样式，不采样编辑器背景。 */
 private fun expressionAttributes(key: com.intellij.openapi.editor.colors.TextAttributesKey?): SimpleTextAttributes {
@@ -449,13 +864,18 @@ private fun expressionAttributes(key: com.intellij.openapi.editor.colors.TextAtt
 
 private const val EXPRESSION_MAX_CHARS = 40
 
+/** 弹窗内胶囊的宽度上限：超过后换行，不再出现横向滚动条。 */
+private val MAX_POPUP_TEXT_WIDTH = JBUI.scale(360)
+
 private val EXPRESSION_PILL_BACKGROUND = JBColor(Color(0xEAF1FE), Color(0x2B3A4F))
 private val EXPRESSION_PILL_FOREGROUND = JBColor(Color(0x2C5FA8), Color(0x9CC3FF))
 
-/** 输入框容器的默认/聚焦/语法错误边框。 */
-private val defaultShellBorder = JBUI.Borders.customLine(JBColor.border(), 1, 1, 1, 1)
-private val focusedShellBorder = JBUI.Borders.customLine(JBColor(Color(0x4B6EAF), Color(0x6A8FD8)), 1, 1, 1, 1)
-private val syntaxErrorBorder = JBUI.Borders.customLine(JBColor(Color(0xC94F46), Color(0xFF8A80)), 1, 1, 1, 1)
+/** 圆角背景框的内边距：胶囊与文字都与描边留出呼吸空间。 */
+private val shellPadding = JBUI.Borders.empty(3, 8, 3, 8)
+
+/** 圆角背景框的描边色：常态中性，语法错误时变红。 */
+private val SHELL_LINE = JBColor.border()
+private val SYNTAX_ERROR_LINE = JBColor(Color(0xC94F46), Color(0xFF8A80))
 
 /** 输入结构错误的提示色。 */
 private val SYNTAX_ERROR_COLOR = JBColor(Color(0xC94F46), Color(0xFF8A80))

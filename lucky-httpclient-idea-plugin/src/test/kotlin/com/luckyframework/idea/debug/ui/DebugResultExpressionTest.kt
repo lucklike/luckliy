@@ -10,9 +10,12 @@ import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultJsonModel
+import javax.swing.JComponent
+import javax.swing.JList
 
 /**
  * Result 页 SpEL 表达式栏：入口图标、叠加/LIFO 取消与 JSON 结构补全模型。
@@ -125,6 +128,108 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test last expression pill can be edited by double click`() {
+        val filtered = """[{"id": 15, "projectName": "b"}]"""
+        val evaluator = FakeEvaluator(
+            mapOf(
+                "#root.records.?[#this.id > 10]" to ResultExpressionOutcome.success(filtered),
+                "#root.![#this.id]" to ResultExpressionOutcome.success("[15]")
+            )
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            submit(view, "#root.records.?[#this.id > 10]")
+            submit(view, "#root.![#this.id]")
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(2, view.expressionPillCountForTest())
+                // 非栈顶胶囊不可编辑：前面表达式的结果被后续表达式依赖
+                view.doubleClickExpressionPillForTest(0)
+                assertEquals("双击前面的胶囊不改变表达式栈", 2, view.appliedExpressionsForTest().size)
+                assertEquals("双击前面的胶囊不回填输入", "", view.expressionInputForTest())
+            }
+
+            ApplicationManager.getApplication().invokeAndWait {
+                view.doubleClickExpressionPillForTest(1)
+                assertEquals(
+                    "取回最后一条后栈里只剩前一条",
+                    listOf("#root.records.?[#this.id > 10]"),
+                    view.appliedExpressionsForTest()
+                )
+                assertEquals(
+                    "被取回的表达式回填输入框等待修改",
+                    "#root.![#this.id]",
+                    view.expressionInputForTest()
+                )
+                assertJsonEquals("编辑期间结果回退到上一条表达式", filtered, view.textForTest())
+            }
+
+            // 修改后重新提交：取回只是编辑入口，成功求值后重新回到栈顶
+            submit(view, "#root.![#this.id]")
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(2, view.appliedExpressionsForTest().size)
+                assertEquals("重新提交后清空输入", "", view.expressionInputForTest())
+                assertJsonEquals("[15]", view.textForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test folded pills list earlier expressions for viewing`() {
+        val expressions = listOf("#root.one", "#root.two", "#root.three", "#root.four", "#root.five")
+        val evaluator = FakeEvaluator(
+            expressions.mapIndexed { index, expression ->
+                expression to ResultExpressionOutcome.success("${index + 1}")
+            }.toMap()
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            expressions.forEach { submit(view, it) }
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(5, view.appliedExpressionsForTest().size)
+                // `+2` 折叠提示 + 最后 3 条胶囊
+                assertEquals(4, view.expressionPillCountForTest())
+                assertEquals(
+                    "只列出被折叠的前两条，顺序与应用顺序一致",
+                    listOf("#root.one", "#root.two"),
+                    view.hiddenExpressionPillsForTest()
+                )
+
+                // 下拉项与行内胶囊一致：圆角胶囊 + 语法着色 + 超长自动换行
+                val renderer = FoldedExpressionPillRenderer(UIUtil.getLabelFont())
+                val expression = "#root.split('\\n')"
+                val cell = renderer.getListCellRendererComponent(JList(arrayOf(expression)), expression, 0, false, false)
+                val text = UIUtil.findComponentOfType(cell as JComponent, WrappedExpressionText::class.java)
+                assertNotNull("下拉项应是可换行的高亮文字组件", text)
+                assertTrue("下拉项表达式应按 token 着色", text!!.pieceCountForTest() > 1)
+
+                // 超长表达式宽度受弹窗上限约束，在胶囊内折行
+                val longExpression =
+                    "data.translated_text.?[#this.value.length() > 10].![#this.value.toUpperCase()]"
+                val longCell = renderer.getListCellRendererComponent(
+                    JList(arrayOf(longExpression)), longExpression, 0, false, false
+                )
+                val longText = UIUtil.findComponentOfType(longCell as JComponent, WrappedExpressionText::class.java)
+                assertNotNull(longText)
+                assertTrue(
+                    "超长表达式应在胶囊内折行",
+                    longText!!.lineCountForTest(longText.preferredSize.width) > 1
+                )
+
+                // 列表行高随换行增长，弹窗不再是固定单行高度
+                val list = JList(arrayOf("#root", longExpression)).apply { cellRenderer = renderer }
+                list.setSize(list.preferredSize)
+                val shortHeight = list.getCellBounds(0, 0)!!.height
+                val longHeight = list.getCellBounds(1, 1)!!.height
+                assertTrue("超长列表项应换行并增高", longHeight > shortHeight)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test highlighter survives continuous typing`() {
         // 直接构造编辑器与高亮器：不依赖 EditorTextField 挂到窗口后的延迟初始化
         var created: Editor? = null
@@ -153,6 +258,69 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
                 highlighter.dispose()
                 EditorFactory.getInstance().releaseEditor(editor)
             }
+        }
+    }
+
+    fun `test input highlighter survives the editor rebuilt by submit`() {
+        val evaluator = FakeEvaluator(
+            mapOf("records" to ResultExpressionOutcome.success("[]"))
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                view.toggleExpressionBarForTest()
+                view.ensureExpressionEditorForTest()
+                view.setExpressionInputForTest("records")
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(
+                    "高亮器应挂在当前编辑器上",
+                    view.expressionEditorForTest(),
+                    view.expressionHighlighterEditorForTest()
+                )
+                assertTrue("首次输入应有高亮", view.expressionHighlightCountForTest() > 0)
+            }
+
+            // 提交后 setBusy(true/false) 经 setEnabled 触发 EditorTextField 重建编辑器，
+            // 重建路径不回调 onEditorAdded，高亮器必须由 settings provider 重新安装
+            submit(view, "records")
+
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(
+                    "编辑器重建后高亮器必须重装到新编辑器",
+                    view.expressionEditorForTest(),
+                    view.expressionHighlighterEditorForTest()
+                )
+                view.setExpressionInputForTest("records.?[id > 6]")
+                assertTrue("重建后的输入仍需有高亮", view.expressionHighlightCountForTest() > 0)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test truncated body is marked on the kind label`() {
+        val view = createView(FakeEvaluator())
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "java.lang.String",
+                    "text",
+                    "<!DOCTYPE html><html><head><style></style></head></html>",
+                    5,
+                    truncated = true
+                )
+                assertTrue("HTML 结果应提供预览", view.htmlPreviewAvailableForTest())
+                assertTrue(view.kindTextForTest(), view.kindTextForTest().contains("已截断"))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("java.lang.String", "text", "ok", 1)
+                assertEquals("未截断的结果不带标记", "TXT", view.kindTextForTest())
+            }
+        } finally {
+            disposeView(view)
         }
     }
 
@@ -216,8 +384,13 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         val model = ResultJsonModel.parse(json)!!
         val records = model.resolve("#root.records")
         assertTrue(records is ResultJsonModel.ArrayNode)
-        assertTrue(ResultJsonModel.methodsOf(records).any { it.name == "size" })
-        assertTrue(ResultJsonModel.methodsOf(records).any { it.name == "get" })
+        val collectionMethods = ResultJsonModel.methodsOf(records).map { it.name }
+        assertTrue("集合应补全 List 方法", "size" in collectionMethods)
+        assertTrue("集合应补全 List 方法", "get" in collectionMethods)
+        // 运行时是 ArrayList：Collection 的 stream/forEach/iterator 也能调用
+        assertTrue("集合应补全 Collection 方法", "stream" in collectionMethods)
+        assertTrue("集合应补全 Collection 方法", "forEach" in collectionMethods)
+        assertTrue("集合应补全 Collection 方法", "iterator" in collectionMethods)
 
         val first = model.resolve("#root.records[0]")
         assertTrue(first is ResultJsonModel.ObjectNode)

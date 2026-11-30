@@ -2225,7 +2225,8 @@ class DebugNavigatorPanel(
                 fields = target.returnType,
                 // HTML 预览用完整请求地址解析相对资源
                 baseUrl = joinRequestUrl(target.baseUrl.orEmpty(), target.requestPath.orEmpty())
-                    .first.takeIf { it.isNotBlank() }
+                    .first.takeIf { it.isNotBlank() },
+                truncated = outcome.truncated
             )
 
             is DebugCallOutcome.Failure -> resultView.showFailure(

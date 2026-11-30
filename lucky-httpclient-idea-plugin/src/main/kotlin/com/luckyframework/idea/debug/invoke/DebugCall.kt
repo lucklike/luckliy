@@ -81,7 +81,9 @@ sealed interface DebugCallOutcome {
         val returnType: String?,
         val kind: String,
         val body: String,
-        val elapsedMs: Long
+        val elapsedMs: Long,
+        /** 正文超出 launcher 上限，只包含开头部分。 */
+        val truncated: Boolean = false
     ) : DebugCallOutcome
 
     data class Failure(
@@ -176,7 +178,10 @@ class DebugCallExecutor(
             returnType = response.payloadString("returnType"),
             kind = kind,
             body = body,
-            elapsedMs = response.elapsedMs
+            elapsedMs = response.elapsedMs,
+            // 二进制在正文里自行标注；Response 的标记只表示体积大，正文并未截断
+            truncated = kind != "bytes" && kind != "response" &&
+                response.payloadBoolean("truncated") == true
         )
     }
 

@@ -6,6 +6,7 @@ import com.luckyframework.idea.debug.protocol.DebugRequest
 import com.luckyframework.idea.debug.protocol.DebugResponse
 import com.luckyframework.idea.debug.rpc.DebugTimeoutException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -179,6 +180,49 @@ class DebugCallExecutorTest {
 
         assertEquals("response", outcome.kind)
         assertTrue(outcome.body.contains("\"status\": 200"))
+    }
+
+    @Test
+    fun `truncated text result is flagged for the result view`() {
+        val executor = executorWith(JsonObject().apply {
+            addProperty("returnType", "java.lang.String")
+            addProperty("resultKind", "text")
+            addProperty("result", "<!DOCTYPE html><html><head>")
+            addProperty("truncated", true)
+        })
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertTrue("文本被截断时需要把标记带到 UI", outcome.truncated)
+    }
+
+    @Test
+    fun `bytes truncation stays in the body instead of the flag`() {
+        val executor = executorWith(JsonObject().apply {
+            addProperty("returnType", "byte[]")
+            addProperty("resultKind", "bytes")
+            addProperty("base64", "AQID")
+            addProperty("truncated", true)
+        })
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertFalse("二进制只在正文里标注截断", outcome.truncated)
+        assertTrue(outcome.body.contains("（已截断）"))
+    }
+
+    @Test
+    fun `response size marker is not treated as truncation`() {
+        val executor = executorWith(JsonObject().apply {
+            addProperty("returnType", "com.luckyframework.httpclient.core.meta.Response")
+            addProperty("resultKind", "response")
+            addProperty("truncated", true)
+            add("response", JsonObject().apply { addProperty("status", 200) })
+        })
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertFalse("Response 的标记只表示体积大，正文并未截断", outcome.truncated)
     }
 
     private fun executorWith(payload: JsonObject): DebugCallExecutor =
