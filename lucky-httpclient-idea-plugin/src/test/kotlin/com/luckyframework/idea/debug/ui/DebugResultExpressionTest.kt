@@ -4,16 +4,20 @@ import com.google.gson.JsonParser
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultJsonModel
+import java.awt.Component
+import java.awt.Container
 import javax.swing.JComponent
 import javax.swing.JList
 
@@ -301,6 +305,43 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test long expression keeps one visible line in the input`() {
+        val longExpression =
+            "province + city + '（' + adcode + '）' + weather + ' ' + wind_power + '，' + temperature + '℃'"
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                view.toggleExpressionBarForTest()
+                view.ensureExpressionEditorForTest()
+                view.setExpressionInputForTest(longExpression)
+                // 模拟真实页面宽度：整页完成布局后滚动条的显隐才会被计算
+                layoutDeep(view.component.apply { setSize(JBUI.scale(760), JBUI.scale(460)) })
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                val editor = view.expressionEditorForTest() ?: error("输入框编辑器未创建")
+                val scrollPane = (editor as EditorEx).scrollPane
+                assertTrue(
+                    "长表达式应超出输入框宽度，测试场景必须触发横向滚动",
+                    editor.contentComponent.preferredSize.width > scrollPane.viewport.width
+                )
+                assertFalse(
+                    "单行输入框不能出现水平滚动条：滚动条会挤掉唯一可见的文本行",
+                    scrollPane.horizontalScrollBar.isVisible
+                )
+                assertTrue(
+                    "输入框视口高度必须至少能显示一行文本：" +
+                        "visibleArea=${editor.scrollingModel.visibleArea}, lineHeight=${editor.lineHeight}, " +
+                        "editorComponent=${editor.component.size}, viewport=${scrollPane.viewport.size}",
+                    editor.scrollingModel.visibleArea.height >= editor.lineHeight
+                )
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test truncated body is marked on the kind label`() {
         val view = createView(FakeEvaluator())
         try {
@@ -317,7 +358,7 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 view.showSuccess("java.lang.String", "text", "ok", 1)
-                assertEquals("未截断的结果不带标记", "TXT", view.kindTextForTest())
+                assertEquals("未截断的结果不带标记", "Txt", view.kindTextForTest())
             }
         } finally {
             disposeView(view)
@@ -337,6 +378,42 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
                 assertEquals("错误应通过弹窗上报", listOf("表达式不合法"), expressionErrors)
                 assertEquals("失败时保留输入便于修改", "bad(", view.expressionInputForTest())
                 assertEquals(json, view.textForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test input border follows focus success and error states`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                view.toggleExpressionBarForTest()
+                view.ensureExpressionEditorForTest()
+                assertEquals("空输入未聚焦时保持中性描边", SHELL_LINE, view.expressionBorderColorForTest())
+
+                view.focusExpressionInputForTest(focused = true)
+                assertEquals("空输入聚焦时显示蓝色焦点框", FOCUS_LINE, view.expressionBorderColorForTest())
+
+                view.setExpressionInputForTest("records.?[id > 6]")
+                assertEquals(
+                    "语法正确时描边变绿，优先于焦点蓝",
+                    SUCCESS_LINE,
+                    view.expressionBorderColorForTest()
+                )
+
+                view.focusExpressionInputForTest(focused = false)
+                assertEquals("语法正确时失焦仍保持绿色", SUCCESS_LINE, view.expressionBorderColorForTest())
+
+                view.setExpressionInputForTest("#root.")
+                assertEquals("语法错误优先显示红色", SYNTAX_ERROR_LINE, view.expressionBorderColorForTest())
+
+                view.setExpressionInputForTest("")
+                assertEquals("清空并失焦后回到中性描边", SHELL_LINE, view.expressionBorderColorForTest())
+
+                view.focusExpressionInputForTest(focused = true)
+                assertEquals("清空后聚焦回到蓝色焦点框", FOCUS_LINE, view.expressionBorderColorForTest())
             }
         } finally {
             disposeView(view)
@@ -419,6 +496,15 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         val mapMethods = ResultJsonModel.methodsOf(model.root).map { it.name }
         assertTrue("Map 应补全 JDK 方法", "keySet" in mapMethods)
         assertTrue("Map 应补全 JDK 方法", "containsKey" in mapMethods)
+    }
+
+    /** 按父先子后的顺序手动布局：测试窗口未显示，validate 不会触发真实布局。 */
+    private fun layoutDeep(component: Component) {
+        if (component is Container) {
+            component.invalidate()
+            component.doLayout()
+            component.components.forEach { layoutDeep(it) }
+        }
     }
 
     private fun showJson(view: DebugResultView) {

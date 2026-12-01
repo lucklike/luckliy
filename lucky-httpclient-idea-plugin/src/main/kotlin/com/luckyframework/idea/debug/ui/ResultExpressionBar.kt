@@ -39,6 +39,8 @@ import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.RenderingHints
 import java.awt.event.ActionEvent
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
@@ -94,6 +96,9 @@ internal class ResultExpressionBar(
     /** 输入结构检查的最新结果；null 表示没有错误。 */
     private var syntaxError: String? = null
 
+    /** 输入框是否持有焦点：空输入时描边显示焦点蓝。 */
+    private var inputFocused = false
+
     /** 求值进行中：忽略重复提交。 */
     private var busy = false
 
@@ -117,11 +122,20 @@ internal class ResultExpressionBar(
         override fun shouldHaveBorder(): Boolean = false
     }.apply {
         setOneLineMode(true)
-        minimumSize = Dimension(0, 0)
+        // 不能把最小尺寸设为 (0,0)：表达式超宽时 GridBagLayout 会回退到最小尺寸布局，
+        // 行高按最小高度 0 计算，输入框被整块置为 0x0，表达式完全不可见。
+        // 宽度交给 GridBagLayout 压缩，最小高度保持平台默认（编辑器行高）。
         // 输入框边框由外层容器绘制，编辑器本身保持无边框
         border = JBUI.Borders.empty()
         // 编辑器生命周期随表达式栏：由平台的 Disposer 统一释放
         setDisposedWith(this@ResultExpressionBar)
+        // 焦点事件由 EditorTextField 从内部的文字组件转发过来：
+        // 聚焦且未输入时描边变蓝，离开后回落
+        addFocusListener(object : FocusAdapter() {
+            override fun focusGained(event: FocusEvent) = updateInputFocus(true)
+
+            override fun focusLost(event: FocusEvent) = updateInputFocus(false)
+        })
         addSettingsProvider { editor ->
             editor.colorsScheme = EditorColorsManager.getInstance().globalScheme
             editor.settings.apply {
@@ -135,7 +149,10 @@ internal class ResultExpressionBar(
                 additionalColumnsCount = 0
             }
             editor.setVerticalScrollbarVisible(false)
-            editor.setHorizontalScrollbarVisible(true)
+            // 单行编辑器只有一行高度：AS_NEEDED 的水平滚动条一旦因表达式超宽而出现，
+            // 就会把这一行挤出视口，导致整条表达式不可见。
+            // 横向滚动交给编辑器跟随光标完成（平台单行输入框的默认行为）。
+            editor.setHorizontalScrollbarVisible(false)
             // 编辑器自带的边框/焦点框会在圆角背景里切出直角，统一清掉
             (editor as? EditorEx)?.setBorder(null)
             editor.contentComponent.border = JBUI.Borders.empty()
@@ -143,6 +160,8 @@ internal class ResultExpressionBar(
                 border = JBUI.Borders.empty()
                 viewportBorder = null
             }
+            // 编辑器重建后旧组件的焦点丢失事件不会到达，状态以新组件的实际焦点为准
+            updateInputFocus(editor.contentComponent.hasFocus())
             // 高亮必须挂在 settings provider 上：setEnabled/setViewer 触发的
             // resetEditor 会直接重建编辑器且不再回调 onEditorAdded，
             // 而 provider 在每次 createEditor 时都会执行（首次创建与每次重建）
@@ -160,9 +179,12 @@ internal class ResultExpressionBar(
      */
     private val inputShell = object : JPanel(GridBagLayout()) {
 
-        /** 描边色：常态为中性细线，语法错误时变红。 */
+        /** 描边色：常态中性、语法错误红、语法正确绿、空输入聚焦蓝。 */
         var lineColor: Color = SHELL_LINE
             set(value) {
+                if (field == value) {
+                    return
+                }
                 field = value
                 repaint()
             }
@@ -317,6 +339,20 @@ internal class ResultExpressionBar(
 
     internal fun syntaxErrorForTest(): String? = syntaxError
 
+    internal fun shellLineColorForTest(): Color = inputShell.lineColor
+
+    /**
+     * 模拟焦点进出：EditorTextField 收到内容组件的焦点事件后会转发给登记的监听器，
+     * 测试直接走这个公开入口，避开 KeyboardFocusManager 的拦截。
+     */
+    internal fun focusInputForTest(focused: Boolean) {
+        val event = FocusEvent(
+            inputField,
+            if (focused) FocusEvent.FOCUS_GAINED else FocusEvent.FOCUS_LOST
+        )
+        if (focused) inputField.focusGained(event) else inputField.focusLost(event)
+    }
+
     internal fun setInputForTest(text: String) {
         inputField.text = text
     }
@@ -381,6 +417,8 @@ internal class ResultExpressionBar(
             runCatching { ResultExpressionSyntaxCheck.check(text) }.getOrNull()
         }
         setSyntaxError(error)
+        // 错误状态可能没变（空输入 ↔ 合法表达式），但“是否已输入”同样影响描边
+        applyShellBorder()
     }
 
     private fun setSyntaxError(message: String?) {
@@ -398,9 +436,25 @@ internal class ResultExpressionBar(
         repaint()
     }
 
-    /** 语法错误时描边变红；其余状态保持中性色，不再随焦点变蓝。 */
+    private fun updateInputFocus(focused: Boolean) {
+        if (inputFocused == focused) {
+            return
+        }
+        inputFocused = focused
+        applyShellBorder()
+    }
+
+    /**
+     * 描边状态随输入与焦点实时切换：
+     * 语法错误红、语法正确绿；空输入且聚焦时蓝；其余保持中性。
+     */
     private fun applyShellBorder() {
-        inputShell.lineColor = if (syntaxError != null) SYNTAX_ERROR_LINE else SHELL_LINE
+        inputShell.lineColor = when {
+            syntaxError != null -> SYNTAX_ERROR_LINE
+            inputField.text.isNotBlank() -> SUCCESS_LINE
+            inputFocused -> FOCUS_LINE
+            else -> SHELL_LINE
+        }
     }
 
     private fun rebuildPills() {
@@ -873,9 +927,11 @@ private val EXPRESSION_PILL_FOREGROUND = JBColor(Color(0x2C5FA8), Color(0x9CC3FF
 /** 圆角背景框的内边距：胶囊与文字都与描边留出呼吸空间。 */
 private val shellPadding = JBUI.Borders.empty(3, 8, 3, 8)
 
-/** 圆角背景框的描边色：常态中性，语法错误时变红。 */
-private val SHELL_LINE = JBColor.border()
-private val SYNTAX_ERROR_LINE = JBColor(Color(0xC94F46), Color(0xFF8A80))
+/** 圆角背景框的描边色：常态中性、语法错误红、语法正确绿、空输入聚焦蓝。 */
+internal val SHELL_LINE = JBColor.border()
+internal val SYNTAX_ERROR_LINE = JBColor(Color(0xC94F46), Color(0xFF8A80))
+internal val SUCCESS_LINE = JBColor(Color(0x3F9A52), Color(0x6FBF7B))
+internal val FOCUS_LINE = JBColor(Color(0x3574F0), Color(0x548AF7))
 
 /** 输入结构错误的提示色。 */
 private val SYNTAX_ERROR_COLOR = JBColor(Color(0xC94F46), Color(0xFF8A80))

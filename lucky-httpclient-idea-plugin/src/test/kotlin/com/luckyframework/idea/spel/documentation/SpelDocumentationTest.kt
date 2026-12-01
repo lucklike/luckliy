@@ -737,6 +737,33 @@ class Api {
         assertTrue("应展示类型名 Object: $text", text.contains("Object"))
     }
 
+    /** 常用纯计算包（java.math 等）的简单类型名同样展示类型文档。 */
+    fun testCommonPackageShortTypeDocumentation() {
+        myFixture.addFileToProject(
+            "java/math/BigDecimal.java",
+            "package java.math;\n\n/** 任意精度小数。 */\npublic class BigDecimal {}\n"
+        )
+        configure(
+            """
+package p;
+
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+class Api {
+    @HttpRequest(url = "#{T(BigDecimal<caret>)}")
+    void call() {
+    }
+}
+"""
+        )
+        val text = documentationAtCaret()
+
+        assertFalse("不应提示未解析类型: $text", text.contains("未解析的 SpEL 类型"))
+        assertTrue("应展示所属包 java.math: $text", text.contains("java.math"))
+        assertTrue("应展示类型名 BigDecimal: $text", text.contains("BigDecimal"))
+        assertTrue("应展示类型注释: $text", text.contains("任意精度小数"))
+    }
+
     /** 未解析的 `new` 类型同样给出类型专属提示。 */
     fun testUnresolvedNewTypeDocumentation() {
         configure(

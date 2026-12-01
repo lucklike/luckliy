@@ -1070,7 +1070,8 @@ class Api {
         assertTrue("ArrayDeque" in strings)
         val element = elements.first { it.itemText() == "ArrayList" }
         assertEquals("java.util.ArrayList", element.typeText())
-        assertEquals("java.util.ArrayList", element.lookupString)
+        // java.util 属于常用纯计算包，插入名与 java.lang 一样用短名
+        assertEquals("ArrayList", element.lookupString)
     }
 
     /** `T(` 类型补全：同名类全部列出，框架类不能被无关依赖的 Request 挤掉。 */
@@ -1142,8 +1143,8 @@ class Api {
         )
     }
 
-    /** 非 java.lang 的类型插入时必须带包名。 */
-    fun testTypeCompletionInsertsQualifiedName() {
+    /** 常用纯计算包的顶层类与 java.lang 一致，插入时用短名。 */
+    fun testTypeCompletionInsertsSimpleNameForCommonPackage() {
         myFixture.addFileToProject(
             "java/util/ArrayList.java",
             "package java.util;\npublic class ArrayList<E> {}\n"
@@ -1164,11 +1165,15 @@ class Api {
         myFixture.completeBasic()
         // 单候选时平台直接插入，不会打开 lookup
         if (myFixture.lookup != null) {
-            select("java.util.ArrayList")
+            select("ArrayList")
         }
 
         assertTrue(
-            "非 java.lang 类型应插入全限定名: ${myFixture.file.text}",
+            "常用包类型应插入短名: ${myFixture.file.text}",
+            myFixture.file.text.contains("T(ArrayList)")
+        )
+        assertFalse(
+            "常用包类型不应插入包名: ${myFixture.file.text}",
             myFixture.file.text.contains("T(java.util.ArrayList)")
         )
     }
@@ -1208,7 +1213,76 @@ class Api {
         )
     }
 
-    /** `new` 之后补全类型：非 java.lang 类插入全限定名。 */
+    /** java.math 等常用纯计算包的简单类名直接插入，与求值引擎保持一致。 */
+    fun testTypeCompletionKeepsShortNameForCommonPackages() {
+        myFixture.addFileToProject(
+            "java/math/BigDecimal.java",
+            "package java.math;\npublic class BigDecimal {}\n"
+        )
+        configure(
+            """
+package p;
+
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+class Api {
+    @HttpRequest(url = "#{T(BigDec<caret>)}")
+    void call() {
+    }
+}
+"""
+        )
+        myFixture.completeBasic()
+        // 单候选时平台直接插入，不会打开 lookup
+        if (myFixture.lookup != null) {
+            select("BigDecimal")
+        }
+
+        assertTrue(
+            "java.math 类型应插入短名: ${myFixture.file.text}",
+            myFixture.file.text.contains("T(BigDecimal)")
+        )
+        assertFalse(
+            "java.math 类型不应插入包名: ${myFixture.file.text}",
+            myFixture.file.text.contains("T(java.math.BigDecimal)")
+        )
+    }
+
+    /** java.time 等其余常用包同样插入短名。 */
+    fun testTypeCompletionKeepsLocalDateShortName() {
+        myFixture.addFileToProject(
+            "java/time/LocalDate.java",
+            "package java.time;\npublic class LocalDate {}\n"
+        )
+        configure(
+            """
+package p;
+
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+class Api {
+    @HttpRequest(url = "#{T(LocalD<caret>)}")
+    void call() {
+    }
+}
+"""
+        )
+        myFixture.completeBasic()
+        if (myFixture.lookup != null) {
+            select("LocalDate")
+        }
+
+        assertTrue(
+            "java.time 类型应插入短名: ${myFixture.file.text}",
+            myFixture.file.text.contains("T(LocalDate)")
+        )
+        assertFalse(
+            "java.time 类型不应插入包名: ${myFixture.file.text}",
+            myFixture.file.text.contains("T(java.time.LocalDate)")
+        )
+    }
+
+    /** `new` 之后补全类型：非常用包的类插入全限定名。 */
     fun testTypeCompletionAfterNew() {
         addSpelOrderClass()
         configure(

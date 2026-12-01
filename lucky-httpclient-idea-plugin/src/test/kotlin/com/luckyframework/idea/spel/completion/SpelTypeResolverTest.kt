@@ -137,6 +137,28 @@ class SpelTypeResolverTest : BasePlatformTestCase() {
         }
     }
 
+    /** 简单类名先按与求值引擎一致的常用纯计算包解析。 */
+    fun testTypeReferenceResolvesCommonPackageShortNames() {
+        myFixture.addFileToProject(
+            "java/math/BigDecimal.java",
+            "package java.math;\npublic class BigDecimal {}\n"
+        )
+        myFixture.addFileToProject(
+            "java/time/LocalDate.java",
+            "package java.time;\npublic class LocalDate {}\n"
+        )
+        myFixture.addFileToProject(
+            "java/text/DecimalFormat.java",
+            "package java.text;\npublic class DecimalFormat {}\n"
+        )
+        val resolver = SpelTypeResolver(project, SpelContext.unknown())
+
+        assertEquals("java.math.BigDecimal", resolver.findTypeReference("BigDecimal")?.qualifiedName)
+        assertEquals("java.time.LocalDate", resolver.findTypeReference("LocalDate")?.qualifiedName)
+        assertEquals("java.text.DecimalFormat", resolver.findTypeReference("DecimalFormat")?.qualifiedName)
+        assertEquals("java.lang.String", resolver.findTypeReference("String")?.qualifiedName)
+    }
+
     /** 嵌套选择/投影的容器类型：`Group.members` 是 `List<User>`。 */
     private fun addGroupStub() {
         myFixture.addFileToProject(

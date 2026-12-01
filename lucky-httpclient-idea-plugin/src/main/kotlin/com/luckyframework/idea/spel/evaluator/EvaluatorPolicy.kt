@@ -22,6 +22,20 @@ object EvaluatorPolicy {
         "com.luckyframework."
     )
 
+    /**
+     * 简单类名可自动补全的包，顺序即查找优先级。
+     *
+     * 与 [ALLOWED_TYPE_PREFIXES] 中的纯计算包对齐；`com.luckyframework` 下的类
+     * 不直接位于顶层包，简单名补全没有意义，因此不列入。
+     */
+    val SIMPLE_TYPE_PACKAGES = listOf(
+        "java.lang",
+        "java.util",
+        "java.time",
+        "java.math",
+        "java.text"
+    )
+
     /** 危险类型前缀，优先级高于白名单。 */
     private val DENIED_TYPE_PREFIXES = listOf(
         "java.io.",

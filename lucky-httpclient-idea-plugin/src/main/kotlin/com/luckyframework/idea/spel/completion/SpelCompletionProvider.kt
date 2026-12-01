@@ -32,6 +32,7 @@ import com.luckyframework.idea.spel.environment.SpringEnvironmentService
 import com.luckyframework.idea.spel.environment.SpringNativePlaceholderCompletion
 import com.luckyframework.idea.spel.environment.SpringPlaceholderCompletionSupport
 import com.luckyframework.idea.spel.environment.SpringPlaceholderParser
+import com.luckyframework.idea.spel.evaluator.EvaluatorPolicy
 import com.luckyframework.idea.spel.metadata.SpelAnnotationResolver
 import com.luckyframework.idea.spel.metadata.SpelInjection
 import com.luckyframework.idea.spel.metadata.SpelInjectionScope
@@ -935,8 +936,8 @@ class SpelCompletionProvider : CompletionProvider<CompletionParameters>() {
     /**
      * 类型候选：主文本为简单类名，右侧显示限定名；插入时按 SpEL 规则补全包名。
      *
-     * SpEL 的 `T()` 与 `new` 只有 `java.lang` 包内的类可以省略包名，其余必须写全限定名，
-     * 因此不能像 Java 代码那样依赖 import 使用短名。lookup 文本用插入名而不是
+     * SpEL 的 `T()` 与 `new` 在常用纯计算包（与求值引擎一致）内可以省略包名，
+     * 其余类型必须写全限定名。因此不能像 Java 代码那样依赖 import 使用短名。lookup 文本用插入名而不是
      * 简单名：平台按 `lookupString` 对候选去重，同名类（不同包）会互相覆盖。
      *
      * 已输入包前缀（`T(java.util.Arr`）时插入名相对前缀计算，替换当前单词后
@@ -965,7 +966,7 @@ class SpelCompletionProvider : CompletionProvider<CompletionParameters>() {
     /**
      * 类型位置实际要插入的文本。
      *
-     * 未输入前缀时按 SpEL 规则（`java.lang` 用短名，其余全限定名）；
+     * 未输入前缀时按 SpEL 规则（常用纯计算包用短名，其余全限定名）；
      * 已输入前缀时只插入剩余部分，前缀不匹配的类直接排除。
      */
     private fun typeInsertName(qualifiedName: String, typePrefix: String): String? {
@@ -978,10 +979,14 @@ class SpelCompletionProvider : CompletionProvider<CompletionParameters>() {
         return qualifiedName.removePrefix(typePrefix).takeIf { it.isNotEmpty() }
     }
 
-    /** `T()` 中的插入名称：`java.lang` 的顶层类用短名，其余用全限定名。 */
+    /** `T()` 中的插入名称：常用纯计算包（与求值引擎一致）的顶层类用短名，其余全限定名。 */
     private fun typeReferenceName(qualifiedName: String): String {
         val packageName = qualifiedName.substringBeforeLast('.', "")
-        return if (packageName == "java.lang") qualifiedName.substringAfterLast('.') else qualifiedName
+        return if (packageName in EvaluatorPolicy.SIMPLE_TYPE_PACKAGES) {
+            qualifiedName.substringAfterLast('.')
+        } else {
+            qualifiedName
+        }
     }
 
     private fun variableElement(

@@ -369,6 +369,9 @@ class DebugNavigatorPanel(
     /** JSON 折叠构建器；无状态，整个面板复用一个实例。 */
     private val jsonFoldingBuilder = JsonFoldingBuilder()
 
+    /** JSON 参数编辑器的初始模板；工具栏的重置动作恢复到这份内容。 */
+    private val initialJsonTemplate = DebugArgumentCodec.sampleJson(target.parameters)
+
     /**
      * JSON 编辑器背后的虚拟 PSI 文件。
      *
@@ -380,7 +383,7 @@ class DebugNavigatorPanel(
         .createFileFromText(
             JSON_EDITOR_FILE_NAME,
             JsonFileType.INSTANCE,
-            DebugArgumentCodec.sampleJson(target.parameters)
+            initialJsonTemplate
         )
         .also {
             DebugJsonDocumentation.attach(it, target.parameters)
@@ -654,38 +657,6 @@ class DebugNavigatorPanel(
         }
     }
 
-    private val jsonCollapseAction = object : AnAction(
-        "Collapse All",
-        "Fold every JSON object and array",
-        AllIcons.Actions.Collapseall
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = setJsonRegionsExpanded(false)
-
-        override fun update(e: AnActionEvent) {
-            val available = jsonFoldRegionCount() > 0
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-        }
-    }
-
-    private val jsonExpandAction = object : AnAction(
-        "Expand All",
-        "Unfold every folded JSON object and array",
-        AllIcons.Actions.Expandall
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = setJsonRegionsExpanded(true)
-
-        override fun update(e: AnActionEvent) {
-            val available = jsonFoldRegionCount() > 0
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-        }
-    }
-
     /** JSON 参数的单行/多行切换；与 Result/Logs 一致，默认单行。 */
     private val jsonWrapAction = object : ToggleAction(
         "Wrap Lines",
@@ -737,6 +708,23 @@ class DebugNavigatorPanel(
         override fun actionPerformed(e: AnActionEvent) = insertJsonFileBase64()
     }
 
+    /** 重置参数：把 JSON 编辑器恢复为按方法参数生成的初始模板。 */
+    private val jsonResetAction = object : AnAction(
+        "Reset JSON",
+        "Restore the arguments to the initial template",
+        AllIcons.Actions.Rollback
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun actionPerformed(e: AnActionEvent) = resetJson()
+
+        override fun update(e: AnActionEvent) {
+            // 内容已与初始模板一致时不需要重置
+            e.presentation.isEnabled = jsonEditor.text != initialJsonTemplate
+            e.presentation.isVisible = true
+        }
+    }
+
     /** JSON 参数工具栏：与 Logs 一样竖排在编辑器右侧。 */
     private val jsonToolbar = ActionManager.getInstance()
         .createActionToolbar(
@@ -747,9 +735,8 @@ class DebugNavigatorPanel(
                 add(jsonCopyAction)
                 add(jsonInsertPathAction)
                 add(jsonInsertBase64Action)
-                add(jsonCollapseAction)
-                add(jsonExpandAction)
                 add(jsonWrapAction)
+                add(jsonResetAction)
             },
             false
         )
@@ -1053,9 +1040,8 @@ class DebugNavigatorPanel(
         jsonCopyAction,
         jsonInsertPathAction,
         jsonInsertBase64Action,
-        jsonCollapseAction,
-        jsonExpandAction,
-        jsonWrapAction
+        jsonWrapAction,
+        jsonResetAction
     )
 
     /** JSON 字段注释开关的当前状态；默认关闭。 */
@@ -1104,6 +1090,9 @@ class DebugNavigatorPanel(
 
     /** 模拟点击 JSON 工具栏的 Format。 */
     internal fun formatJsonForTest() = formatJson()
+
+    /** 模拟点击 JSON 工具栏的 Reset。 */
+    internal fun resetJsonForTest() = resetJson()
 
     /** 执行按钮是否正在显示转圈动画。 */
     internal fun executeSpinningForTest(): Boolean =
@@ -1960,6 +1949,18 @@ class DebugNavigatorPanel(
         }
     }
 
+    /** 重置 JSON 参数：恢复为按方法参数生成的初始模板。 */
+    private fun resetJson() {
+        if (jsonEditor.text == initialJsonTemplate) {
+            return
+        }
+        setJsonText(initialJsonTemplate)
+        // 编辑器尚未创建时没有光标可移，直接跳过
+        jsonEditor.editor?.caretModel?.moveToOffset(0)
+        // 文档监听会排队重建折叠与语法错误，这里先刷新工具栏可用状态
+        jsonToolbar.updateActionsAsync()
+    }
+
     /**
      * 格式化 JSON：交给平台格式化器，与编辑器里的 Reformat Code 同一套实现。
      *
@@ -1981,25 +1982,6 @@ class DebugNavigatorPanel(
         // 重排会改写偏移，光标回到开头，避免落在错位的位置
         jsonEditor.editor?.caretModel?.moveToOffset(0)
     }
-
-    /** 收起/展开全部 JSON 折叠区域；区域由 [installJsonFoldRegions] 构建。 */
-    private fun setJsonRegionsExpanded(expanded: Boolean) {
-        val editor = jsonEditor.getEditor(false) ?: return
-        ApplicationManager.getApplication().runReadAction(
-            Runnable {
-                editor.foldingModel.runBatchFoldingOperation {
-                    for (region in editor.foldingModel.allFoldRegions) {
-                        region.isExpanded = expanded
-                    }
-                }
-            }
-        )
-        jsonToolbar.updateActionsAsync()
-    }
-
-    /** 当前 JSON 参数的折叠区域数量；为 0 时折叠/展开动作不可用。 */
-    private fun jsonFoldRegionCount(): Int =
-        jsonEditor.getEditor(false)?.foldingModel?.allFoldRegions?.size ?: 0
 
     /** 切换 JSON 参数编辑器的软换行；默认单行，长行横向滚动。 */
     private fun setJsonWrapLines(value: Boolean) {

@@ -507,9 +507,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     "Copy JSON",
                     "Insert File Path",
                     "Insert File as Base64",
-                    "Collapse All",
-                    "Expand All",
-                    "Wrap Lines"
+                    "Wrap Lines",
+                    "Reset JSON"
                 ),
                 actions.map { it.templatePresentation.text }
             )
@@ -517,6 +516,28 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 "JSON toolbar actions should render as icons",
                 actions.all { it.templatePresentation.icon != null }
             )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json toolbar reset restores the initial template`() {
+        val panel = panel(requestParameter())
+        try {
+            val initial = panel.jsonTemplateForTest()
+            assertTrue("初始模板应包含参数字段", initial.contains("\"request\""))
+
+            // 用户改掉参数内容
+            panel.setJsonTextForTest("{ \"city\": \"changed\" }")
+            assertEquals("{ \"city\": \"changed\" }", panel.jsonTemplateForTest())
+
+            // 点击重置：回到按方法参数生成的初始模板
+            panel.resetJsonForTest()
+            assertEquals("重置应恢复初始模板", initial, panel.jsonTemplateForTest())
+
+            // 已是初始模板时再点重置不产生变化
+            panel.resetJsonForTest()
+            assertEquals(initial, panel.jsonTemplateForTest())
         } finally {
             Disposer.dispose(panel)
         }
@@ -1050,6 +1071,107 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test result toolbar drops fold actions and adds single line toggle`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            val view = panel.resultViewForTest()
+            assertEquals(
+                listOf(
+                    "Preview HTML",
+                    "Show Field Comments",
+                    "Format Result",
+                    "Copy Result",
+                    "Show as Single Line",
+                    "Wrap Lines"
+                ),
+                view.toolbarActionTextsForTest()
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test single line merges line breaks and restores them`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        body = """
+                            {
+                              "city": "a",
+                              "items": [
+                                1,
+                                2
+                              ]
+                            }
+                        """.trimIndent(),
+                        elapsedMs = 2
+                    )
+                )
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                view.ensureEditorForTest()
+                assertFalse(view.singleLineForTest())
+                assertTrue("原始结果保留换行", view.textForTest().contains('\n'))
+
+                view.setSingleLineForTest(true)
+                assertTrue(view.singleLineForTest())
+                val compacted = view.textForTest()
+                assertFalse("单行显示不应包含换行", compacted.contains('\n'))
+                // 行首缩进与行尾空白不保留，行间只用单个空格连接
+                assertFalse("单行显示不应包含制表符", compacted.contains('\t'))
+                assertFalse("单行显示不应保留连续缩进空格", compacted.contains("  "))
+                assertEquals("压缩结果应保持字段值", "{ \"city\": \"a\", \"items\": [ 1, 2 ] }", compacted)
+
+                view.setSingleLineForTest(false)
+                assertFalse(view.singleLineForTest())
+                assertTrue("关闭后恢复原始换行", view.textForTest().contains('\n'))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test single line collapses inner whitespace outside string values`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        // 结构外包含连续空格与制表符，字符串值内部也含连续空格与制表符
+                        body = "{\n  \"city\":\t\"a\",\n  \"note\": \"hello   world\",\n  \"raw\": \"x\ty\"\n}",
+                        elapsedMs = 2
+                    )
+                )
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                view.ensureEditorForTest()
+                view.setSingleLineForTest(true)
+                val compacted = view.textForTest()
+                // 结构外的缩进、连续空格与制表符折叠成单个空格
+                assertTrue("结构外空白应折叠成单个空格", compacted.startsWith("{ \"city\": \"a\","))
+                // 字符串值内的连续空格与制表符保持原样
+                assertTrue("字符串值内的连续空格应保留", compacted.contains("\"note\": \"hello   world\""))
+                assertTrue("字符串值内的制表符应保留", compacted.contains("\"raw\": \"x\ty\""))
+                assertEquals(
+                    "{ \"city\": \"a\", \"note\": \"hello   world\", \"raw\": \"x\ty\" }",
+                    compacted
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     fun `test text result stays on the plain editor`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
@@ -1169,7 +1291,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 // XML 正文走 XML 文件类型编辑器：语法高亮 + 标签折叠
                 assertTrue("xml body should use the xml editor", view.xmlModeForTest())
                 assertEquals("xml", view.currentFileTypeForTest()?.defaultExtension)
-                assertEquals("XML", view.kindTextForTest())
+                assertEquals("Xml", view.kindTextForTest())
                 // XML 不是 HTML：不提供页面预览
                 assertFalse(view.htmlPreviewAvailableForTest())
 
@@ -1209,7 +1331,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 // HTML 默认展示带高亮的源码，预览由工具栏按钮切换
                 assertTrue("html body should use the html editor", view.htmlSourceModeForTest())
                 assertEquals("html", view.currentFileTypeForTest()?.defaultExtension)
-                assertEquals("HTML", view.kindTextForTest())
+                assertEquals("Html", view.kindTextForTest())
                 assertTrue(view.htmlPreviewAvailableForTest())
                 assertFalse(view.htmlPreviewShownForTest())
 
@@ -1481,7 +1603,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     view.metaPillTextsForTest()
                 )
                 assertTrue("kind label should sit on the far right", view.kindLabelOnRightForTest())
-                assertEquals("JSON", view.kindTextForTest())
+                assertEquals("Json", view.kindTextForTest())
                 // 三个胶囊字体完全一致（含类型胶囊内的类名片段）
                 val fonts = view.metaPillFontsForTest()
                 assertTrue(
@@ -1526,12 +1648,12 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
-                // 状态红、耗时、错误标题；数据类型文字贴最右并显示 TXT
+                // 状态红、耗时、错误标题；数据类型下拉贴最右并显示 Txt
                 assertEquals(
                     listOf("ERROR", "5 ms", "[TIMEOUT] 执行超时"),
                     view.metaPillTextsForTest()
                 )
-                assertEquals("TXT", view.kindTextForTest())
+                assertEquals("Txt", view.kindTextForTest())
                 assertTrue("kind label should sit on the far right", view.kindLabelOnRightForTest())
                 val statusColor = view.statusPillForegroundForTest()
                 assertTrue("failure status should be red: $statusColor", statusColor.red > statusColor.green)
@@ -1567,23 +1689,23 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
 
             render("text", "hello")
-            assertKind("TXT")
+            assertKind("Txt")
 
             render("text", "<?xml version=\"1.0\"?><root/>")
-            assertKind("XML")
+            assertKind("Xml")
 
             render("text", "<!DOCTYPE html><html><body>x</body></html>")
-            assertKind("HTML")
+            assertKind("Html")
 
             // 二进制结果按 Base64 头部魔数区分图片与普通字节
             render("bytes", "Base64 长度：8\n\niVBORw0KGgo")
-            assertKind("IMAGE")
+            assertKind("Image")
 
             render("bytes", "Base64 长度：4\n\nAAAA")
-            assertKind("BYTES")
+            assertKind("Bytes")
 
             render("json", "{}")
-            assertKind("JSON")
+            assertKind("Json")
         } finally {
             Disposer.dispose(panel)
         }
@@ -1617,6 +1739,143 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertTrue("xml label should stay orange: $xml", xml.red > xml.green && xml.red > xml.blue)
             val html = colorOf("text", "<!DOCTYPE html><html><body>x</body></html>")
             assertTrue("html label should stay green: $html", html.green > html.red && html.green > html.blue)
+
+            // 下拉项与右上角类型同字体、同颜色，并带平台文件类型图标
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals(
+                    listOf("Auto (Html)", "Json", "Xml", "Html", "Txt"),
+                    view.kindOptionsForTest()
+                )
+                val kindFont = view.kindFontForTest()
+                assertEquals("类型文字应与胶囊同字体", view.metaPillFontsForTest()[0], kindFont)
+                assertNotNull("数据类型应带平台文件类型图标", view.kindIconForTest())
+                val htmlOption = view.kindOptionVisualForTest("Html")!!
+                assertEquals("Html", htmlOption.first)
+                assertEquals("下拉项字体应与右上角一致", kindFont, htmlOption.second)
+                assertEquals("下拉项颜色应与右上角一致", view.kindColorForTest(), htmlOption.third)
+                val autoOption = view.kindOptionVisualForTest(null)!!
+                assertEquals("Auto (Html)", autoOption.first)
+                assertEquals(kindFont, autoOption.second)
+                // 箭头按钮能被找到，间隙收紧才会生效
+                assertTrue("下拉箭头按钮应存在", view.kindArrowButtonCountForTest() > 0)
+                assertTrue(
+                    "箭头按钮宽度应不大于图标宽度",
+                    view.kindArrowButtonWidthForTest() <= view.kindIconForTest()!!.iconWidth
+                )
+                // 平台绘制当前值时会把前景色改成 ComboBox 默认色，类型色不能被冲掉
+                assertEquals(
+                    "下拉文字应保留类型色",
+                    view.kindColorForTest(),
+                    view.kindValueForegroundAfterRepaintForTest()
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test result data type can be switched manually`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            // 接口签名写了 String，实际返回 JSON：自动识别只能给出纯文本
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = """{"province":"湖北省","city":"荆州市"}""",
+                        elapsedMs = 7
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse("string body should start as plain text", view.jsonModeForTest())
+                assertFalse("plain text has no SpEL entry", view.expressionToggleVisibleForTest())
+                assertTrue("success result should allow switching", view.kindSwitchableForTest())
+
+                // 手动切到 JSON：高亮、折叠、格式化与 SpEL 入口一起生效
+                view.selectKindForTest("Json")
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue("manual JSON should use the json editor", view.jsonModeForTest())
+                assertTrue("manual JSON should be formattable", view.formatAvailableForTest())
+                assertTrue("manual JSON should offer SpEL", view.expressionToggleVisibleForTest())
+                assertTrue(view.kindHintForTest().orEmpty().contains("manual"))
+                val jsonColor = view.kindColorForTest()
+                assertTrue("json label should turn purple: $jsonColor", jsonColor.blue > jsonColor.red)
+                // 切换类型后平台重绘会覆盖前景色，必须仍然显示 Json 的紫色
+                assertEquals(
+                    "切换后下拉文字颜色不应丢失",
+                    jsonColor,
+                    view.kindValueForegroundAfterRepaintForTest()
+                )
+
+                // 回到 Auto：重新按返回值类型与正文识别
+                view.selectKindForTest(null)
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse(view.jsonModeForTest())
+                assertFalse(view.expressionToggleVisibleForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test manual data type sticks to the debug panel`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            fun render(kind: String, body: String) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    panel.renderOutcomeForTest(
+                        DebugCallOutcome.Success(
+                            returnType = "java.lang.String",
+                            kind = kind,
+                            body = body,
+                            elapsedMs = 1
+                        )
+                    )
+                }
+            }
+
+            render("json", """{"a":1}""")
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // JSON 结果手动切成纯文本
+                view.selectKindForTest("Txt")
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse(view.jsonModeForTest())
+                assertFalse(view.expressionToggleVisibleForTest())
+            }
+
+            // 同一个接口页重复执行沿用手动选择：只切一次，不需要每次都切
+            render("json", """{"a":2}""")
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse(view.jsonModeForTest())
+
+                // 选 Auto 恢复自动识别
+                view.selectKindForTest(null)
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+            }
+
+            // 失败正文固定是纯文本：不提供切换入口，但保留开关给下次成功结果
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Failure(
+                        code = DebugErrorCode.TIMEOUT,
+                        message = "执行超时",
+                        elapsedMs = 2
+                    )
+                )
+                val view = panel.resultViewForTest()
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse("failure body should not be switchable", view.kindSwitchableForTest())
+                assertNull("failure body should not offer the switch hint", view.kindHintForTest())
+            }
         } finally {
             Disposer.dispose(panel)
         }

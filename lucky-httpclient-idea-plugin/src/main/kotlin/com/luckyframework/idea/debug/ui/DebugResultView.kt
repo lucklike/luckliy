@@ -28,6 +28,7 @@ import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
@@ -55,17 +56,22 @@ import com.luckyframework.idea.debug.expr.ResultJsonModel
 import com.luckyframework.idea.debug.expr.SpringResultExpressionEvaluator
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugParameter
+import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
+import java.awt.Component
+import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.Insets
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ItemEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.nio.charset.StandardCharsets
@@ -73,8 +79,13 @@ import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.swing.DefaultComboBoxModel
+import javax.swing.Icon
+import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.ListCellRenderer
 import javax.swing.SwingUtilities
 
 /**
@@ -144,6 +155,16 @@ internal class DebugResultView(
 
     /** 正文软换行开关；与 Logs 一致，默认单行显示，长行横向滚动。 */
     private var wrapLines = false
+
+    /**
+     * 单行显示开关：开启后把正文里的换行压成空格，整段结果成为一行。
+     *
+     * 只影响展示，原始正文仍保存在 [lastShownBody] 里，关掉开关即可恢复换行。
+     */
+    private var singleLine = false
+
+    /** 最近一次展示的原始正文；切换单行显示时据此重绘，避免换行丢失。 */
+    private var lastShownBody: String? = null
 
     /** 字段注释开关；默认关闭，开启后在 JSON 字段行尾显示 Javadoc 说明。 */
     private var showComments = false
@@ -264,12 +285,51 @@ internal class DebugResultView(
     /** 第一个胶囊：SUCCESS / ERROR。 */
     private val statusBadge = PillBadge(pillFont)
 
-    /** 元信息行最右侧的数据类型文字：无胶囊背景，颜色取自平台文件类型图标。 */
-    private val kindLabel = JBLabel().apply {
+    /**
+     * 元信息行最右侧的数据类型下拉：无胶囊背景，颜色取自平台文件类型图标。
+     *
+     * 展示语言是按返回值类型与正文开头猜出来的，猜错时（如 String 返回 JSON）
+     * 用户可以在这里手动切换；下拉框、箭头与弹出列表都由平台 [ComboBox] 提供，
+     * 选项文字、图标与颜色与下方当前类型保持一致。
+     */
+    private val kindRenderer = KindOptionRenderer()
+
+    private val kindCombo = ComboBox<KindOption>().apply {
+        isFocusable = false
         isOpaque = false
+        // 与元信息行同底色：部分 LAF 会强制绘制 ComboBox 背景
+        background = editorBackground
         font = pillFont
         border = JBUI.Borders.empty(0, 4, 0, 0)
+        maximumRowCount = ResultLanguage.values().size + 1
+        renderer = kindRenderer
+        addItemListener { event ->
+            if (event.stateChange == ItemEvent.SELECTED) {
+                onKindOptionSelected(event.item as? KindOption)
+            }
+        }
     }
+
+    /**
+     * 手动指定的数据类型；null 表示按返回值类型与正文自动识别。
+     *
+     * 选择属于当前调试页（即当前接口）：重复执行沿用，避免每次都手动切。
+     */
+    private var kindOverride: ResultLanguage? = null
+
+    /** 最近一次成功结果的正文、返回值类型与截断标记：手动切换类型时据此重绘。 */
+    private var lastBody: String? = null
+    private var lastKind: String = KIND_TEXT
+    private var lastTruncated = false
+
+    /** 自动识别出的类型视觉；Auto 项与悬停提示都以它为准，不受手动选择影响。 */
+    private var autoKind: KindVisual = TEXT_KIND
+
+    /** 当前展示的类型视觉（手动选择优先）；下拉框折叠显示的图标、文字与颜色取自它。 */
+    private var currentKind: KindVisual = TEXT_KIND
+
+    /** 重建下拉模型期间抑制选中回调，避免把程序化选中当成用户操作。 */
+    private var updatingKindModel = false
 
     /**
      * SpEL 表达式图标：只在 JSON 结果时出现，选中后展开胶囊下方的表达式输入框。
@@ -288,11 +348,11 @@ internal class DebugResultView(
         })
     }
 
-    /** 元信息行右侧：表达式图标 + 数据类型文字。 */
+    /** 元信息行右侧：表达式图标 + 数据类型下拉框。 */
     private val kindArea = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(2), 0)).apply {
         isOpaque = false
         add(expressionToggle)
-        add(kindLabel)
+        add(kindCombo)
     }
 
     /** 已应用表达式的结果；按顺序叠加，取消只能从最后一条开始。 */
@@ -413,42 +473,34 @@ internal class DebugResultView(
         override fun setSelected(e: AnActionEvent, state: Boolean) = setShowComments(state)
 
         override fun update(e: AnActionEvent) {
-            val available = currentCard == CARD_JSON && jsonField.document.textLength > 0
+            val available = !singleLine && currentCard == CARD_JSON && jsonField.document.textLength > 0
             e.presentation.isEnabled = available
             e.presentation.isVisible = available
             e.presentation.icon = JsonFieldComments.icon()
         }
     }
 
-    private val collapseAction = object : AnAction(
-        "Collapse All",
-        "Fold every JSON object/array and XML/HTML tag block",
-        AllIcons.Actions.Collapseall
+    /**
+     * 单行显示开关：把正文里的换行压成空格，整段结果成为一行。
+     *
+     * 复制的就是这个单行文本，可以直接粘贴进 URL、Header 等只接受单行的位置。
+     */
+    private val singleLineAction = object : ToggleAction(
+        "Show as Single Line",
+        "Merge line breaks into spaces so the result can be copied as one line",
+        SingleLineIcon
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
-        override fun actionPerformed(e: AnActionEvent) = setAllRegionsExpanded(false)
+        override fun isSelected(e: AnActionEvent): Boolean = singleLine
+
+        override fun setSelected(e: AnActionEvent, state: Boolean) = setSingleLine(state)
 
         override fun update(e: AnActionEvent) {
-            val available = isEditorCard() && foldRegionCount() > 0
+            val available = !lastShownBody.isNullOrEmpty()
             e.presentation.isEnabled = available
             e.presentation.isVisible = available
-        }
-    }
-
-    private val expandAction = object : AnAction(
-        "Expand All",
-        "Unfold every folded JSON object/array and XML/HTML tag block",
-        AllIcons.Actions.Expandall
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = setAllRegionsExpanded(true)
-
-        override fun update(e: AnActionEvent) {
-            val available = isEditorCard() && foldRegionCount() > 0
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
+            e.presentation.icon = SingleLineIcon
         }
     }
 
@@ -485,19 +537,19 @@ internal class DebugResultView(
         .createActionToolbar(
             "LuckyHttpClient.DebugResult",
             DefaultActionGroup().apply {
+                // HTML 预览是结果页的主动作，固定排在第一个
+                add(previewAction)
                 add(commentAction)
                 add(formatAction)
-                add(previewAction)
                 add(copyAction)
-                add(collapseAction)
-                add(expandAction)
+                add(singleLineAction)
                 add(wrapAction)
             },
             false
         )
         .apply { setTargetComponent(this@DebugResultView.cards) }
 
-    /** 元信息单行：状态、执行时间、返回值类型；数据类型文字单独贴最右侧。 */
+    /** 元信息单行：状态、执行时间、返回值类型；数据类型下拉框单独贴最右侧。 */
     private val metaRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
         isOpaque = false
         add(statusBadge)
@@ -509,7 +561,7 @@ internal class DebugResultView(
         isOpaque = true
         background = editorBackground
         border = JBUI.Borders.empty(2, 8, 2, 6)
-        // 三个胶囊左对齐，表达式图标与数据类型文字贴最右侧
+        // 三个胶囊左对齐，表达式图标与数据类型下拉框贴最右侧
         add(metaRow, BorderLayout.WEST)
         add(kindArea, BorderLayout.EAST)
         isVisible = false
@@ -550,6 +602,9 @@ internal class DebugResultView(
      * [comments] 为返回类型字段的路径 → 说明，字段注释开关开启时绘制到行尾。
      * [fields] 是返回类型的字段结构，挂到 JSON 虚拟文件上供悬停 key 展示文档。
      * [baseUrl] 是请求的基准地址，HTML 预览用它解析相对资源。
+     *
+     * 数据类型按 [kind] 与正文开头自动识别；识别不准时用户可以在数据类型
+     * 下拉框里手动切换，手动选择属于当前接口页，重复执行沿用。
      */
     fun showSuccess(
         returnType: String?,
@@ -561,12 +616,16 @@ internal class DebugResultView(
         baseUrl: String? = null,
         truncated: Boolean = false
     ) {
+        // 每个结果独立重置表达式栈，但手动选择的数据类型属于这个接口页
+        lastBody = body
+        lastKind = kind
+        lastTruncated = truncated
         metaPanel.isVisible = true
         statusBadge.text = SUCCESS_BADGE_TEXT
         statusBadge.style(SUCCESS_PALETTE.background, SUCCESS_PALETTE.foreground)
         // JSON/XML/HTML 各自使用带语法高亮的编辑器；普通文本保持纯净
-        val language = resultLanguage(kind, body)
-        showKind(kindVisual(kind, body, language), truncated)
+        val language = effectiveLanguage(body)
+        refreshKindControl()
         renderReturnType(returnType?.takeIf { it.isNotBlank() } ?: "?")
         updateElapsed(elapsedMs)
         fieldComments = comments
@@ -585,6 +644,10 @@ internal class DebugResultView(
 
     /** 失败结果：状态胶囊变红，第三个胶囊展示错误标题，正文是消息与堆栈。 */
     fun showFailure(title: String, body: String, elapsedMs: Long) {
+        // 失败正文固定是纯文本：没有可切换的数据类型（手动选择留给下次成功结果）
+        lastBody = null
+        lastKind = KIND_TEXT
+        lastTruncated = false
         fieldComments = emptyMap()
         htmlSource = null
         htmlBaseUrl = null
@@ -596,8 +659,8 @@ internal class DebugResultView(
         metaPanel.isVisible = true
         statusBadge.text = ERROR_BADGE_TEXT
         statusBadge.style(ERROR_PALETTE.background, ERROR_PALETTE.foreground)
-        // 失败正文是纯文本：数据类型文字显示 TXT
-        showKind(TEXT_KIND)
+        // 失败正文是纯文本：数据类型固定显示 Txt，下拉框不可展开
+        refreshKindControl()
         showErrorTitle(title)
         updateElapsed(elapsedMs)
         showBody(body, ResultLanguage.TEXT)
@@ -606,6 +669,9 @@ internal class DebugResultView(
 
     /** 普通提示（容器未启动、启动失败等）：不展示元信息行。 */
     fun showMessage(text: String) {
+        lastBody = null
+        lastKind = KIND_TEXT
+        lastTruncated = false
         fieldComments = emptyMap()
         htmlSource = null
         htmlBaseUrl = null
@@ -614,8 +680,7 @@ internal class DebugResultView(
         resetExpressions()
         DebugJsonDocumentation.attachFields(jsonPsiFile, null)
         metaPanel.isVisible = false
-        kindLabel.text = ""
-        kindLabel.toolTipText = null
+        refreshKindControl()
         showBody(text, ResultLanguage.TEXT)
         refreshMeta()
     }
@@ -761,12 +826,147 @@ internal class DebugResultView(
         )
     }
 
-    /** 右上角数据类型文字：只换文案与颜色，不参与胶囊行布局；超限正文追加截断标记。 */
-    private fun showKind(visual: KindVisual, truncated: Boolean = false) {
-        kindLabel.text = if (truncated) "${visual.text}（已截断）" else visual.text
-        kindLabel.toolTipText = if (truncated) TRUNCATED_HINT else null
-        kindLabel.foreground = visual.color
+    /**
+     * 结果状态变化后刷新数据类型下拉：选项、选中项、提示与可用性一起更新。
+     *
+     * Auto 项标注自动识别的结果，其后是各语言；失败与提示正文没有可切换的
+     * 类型（[lastBody] 为空），下拉框禁用。
+     */
+    private fun refreshKindControl() {
+        autoKind = autoKindVisual()
+        currentKind = kindOverride?.let { visualOf(it) } ?: autoKind
+        val options = ArrayList<KindOption>(ResultLanguage.values().size + 1)
+        options += KindOption(null)
+        ResultLanguage.values().forEach { options += KindOption(it) }
+        updatingKindModel = true
+        kindCombo.model = DefaultComboBoxModel(options.toTypedArray())
+        kindCombo.selectedItem = options.first { it.language == kindOverride }
+        updatingKindModel = false
+        kindCombo.isEnabled = lastBody != null
+        kindCombo.toolTipText = kindHint()
+        // 先收紧箭头按钮宽度，再重新布局，否则会沿用旧的按钮尺寸
+        tightenKindArrow()
+        kindCombo.revalidate()
+        kindCombo.repaint()
     }
+
+    /**
+     * 收紧下拉箭头按钮：平台箭头按钮比图标本身宽，类型文字与箭头之间会多出
+     * 一段空白；这里把按钮宽度压到图标宽度以内，让图标和文字贴得更近。
+     */
+    private fun tightenKindArrow() {
+        kindArrowButtons().forEach { button ->
+            val iconWidth = button.icon?.iconWidth ?: JBUI.scale(16)
+            // 新 UI 的箭头是 16px 的 ChevronDown 图标，图形居中约 8px；
+            // 按钮宽度压到 10px 时图标仍完整，但左侧空白基本消失
+            val width = (iconWidth - JBUI.scale(6)).coerceAtLeast(JBUI.scale(10))
+            val height = button.preferredSize.height.takeIf { it > 0 } ?: JBUI.scale(16)
+            val size = Dimension(width, height)
+            button.preferredSize = size
+            button.minimumSize = size
+            button.margin = Insets(0, 0, 0, 0)
+        }
+    }
+
+    /** 递归收集 ComboBox 里的按钮：不同 LAF 会把箭头放在直接子组件或容器中。 */
+    private fun collectButtons(component: Component, out: MutableList<JButton>) {
+        if (component is JButton) {
+            out += component
+        }
+        if (component is Container) {
+            component.components.forEach { collectButtons(it, out) }
+        }
+    }
+
+    private fun kindArrowButtons(): List<JButton> {
+        val buttons = ArrayList<JButton>()
+        collectButtons(kindCombo, buttons)
+        return buttons
+    }
+
+    /** 下拉项文字：Auto 项标注自动识别的结果，其余项就是类型本身。 */
+    private fun optionLabel(option: KindOption): String {
+        val language = option.language ?: return "Auto (${autoKind.text})"
+        return visualOf(language).text
+    }
+
+    /**
+     * 自动识别出的数据类型视觉：文案、图标与颜色都按返回值类型与正文推断。
+     *
+     * JSON / HTML / XML 由 kind 与正文开头识别；二进制只在 Base64 头部命中
+     * 常见图片魔数时显示 Image，否则回退到 kind 本身（如 Bytes）。
+     */
+    private fun autoKindVisual(): KindVisual {
+        val body = lastBody ?: return TEXT_KIND
+        val language = resultLanguage(lastKind, body)
+        return when {
+            language == ResultLanguage.JSON -> JSON_KIND
+            language == ResultLanguage.HTML -> HTML_KIND
+            language == ResultLanguage.XML -> XML_KIND
+            looksLikeImage(lastKind, body) -> IMAGE_KIND
+            lastKind.equals(KIND_TEXT, ignoreCase = true) -> TEXT_KIND
+            else -> KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+        }
+    }
+
+    /**
+     * 数据类型下拉的悬停说明：写明当前类型来自自动识别还是手动选择；
+     * 正文被截断时追加预览不完整的说明。
+     */
+    private fun kindHint(): String? {
+        val body = lastBody ?: return null
+        val source = if (kindOverride == null) "auto" else "manual"
+        val type = kindOverride?.label ?: resultLanguage(lastKind, body).label
+        val hint = "Data type: $type ($source) — choose how the body is rendered"
+        return if (lastTruncated) "$hint\n$TRUNCATED_HINT" else hint
+    }
+
+    /** 下拉框选中变化：切到对应语言；超大正文下不建 PSI，直接回到原选择。 */
+    private fun onKindOptionSelected(option: KindOption?) {
+        if (updatingKindModel || option == null) {
+            return
+        }
+        val language = option.language
+        if (language != null && !language.allowsBody(lastBody.orEmpty())) {
+            refreshKindControl()
+            return
+        }
+        applyKindOverride(language)
+    }
+
+    /** 结构化语言只在正文不超过阈值时可用：建 PSI 与折叠区会卡住 EDT。 */
+    private fun ResultLanguage.allowsBody(body: String): Boolean =
+        this == ResultLanguage.TEXT || body.length <= MAX_STRUCTURED_CHARS
+
+    /**
+     * 手动切换数据类型：按选择的语言重新渲染当前结果。
+     *
+     * [language] 为 null 时回到自动识别。切换会重置表达式栈并回到原始正文：
+     * SpEL 变换只对 JSON 有意义，换了展示语言后旧表达式与正文不再对应。
+     */
+    private fun applyKindOverride(language: ResultLanguage?) {
+        val body = lastBody ?: return
+        if (kindOverride == language) {
+            return
+        }
+        kindOverride = language
+        val effective = effectiveLanguage(body)
+        htmlSource = body.takeIf { effective == ResultLanguage.HTML }
+        originalJsonBody = body.takeIf { effective == ResultLanguage.JSON }
+        resetExpressions()
+        // 悬停 key 的字段文档只对 JSON 正文有效
+        DebugJsonDocumentation.attachFields(
+            jsonPsiFile,
+            originalReturnFields.takeIf { effective == ResultLanguage.JSON }
+        )
+        refreshKindControl()
+        showBody(body, effective)
+        refreshMeta()
+    }
+
+    /** 当前生效的展示语言：手动选择优先，否则按返回值类型与正文自动识别。 */
+    private fun effectiveLanguage(body: String): ResultLanguage =
+        kindOverride ?: resultLanguage(lastKind, body)
 
     var wrapLinesEnabled: Boolean
         get() = wrapLines
@@ -780,7 +980,9 @@ internal class DebugResultView(
      * 卡片切换不影响工具栏状态。
      */
     private fun showBody(text: String, language: ResultLanguage) {
-        val body = normalizeForEditor(text)
+        // 记住原始正文：切换单行显示时按原样重绘，换行不会永久丢失
+        lastShownBody = text
+        val body = normalizeForEditor(if (singleLine) toSingleLine(text) else text)
         // 新正文总是先显示源码；HTML 预览由工具栏按钮主动切换
         sourceCard = cardOf(language)
         currentCard = sourceCard
@@ -854,6 +1056,67 @@ internal class DebugResultView(
         }
         val unified = if ('\r' in text) text.replace("\r\n", "\n").replace('\r', '\n') else text
         return TRAILING_WHITESPACE.replace(unified, "")
+    }
+
+    /**
+     * 单行显示：逐行去掉缩进与行尾空白，空行丢弃，再用单个空格把各行连接起来。
+     *
+     * 行内连续的空格与制表符折叠为一个；双引号内的内容保持原样，
+     * JSON/XML 的字符串值不会被改写，压缩后没有多余空白，复制出来就是一整行。
+     */
+    private fun toSingleLine(text: String): String =
+        normalizeForEditor(text)
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { collapseInlineWhitespace(it) }
+            .joinToString(" ")
+
+    /**
+     * 折叠字符串外的连续空格与制表符。
+     *
+     * 只跟踪双引号：JSON 字符串、XML/HTML 属性值内的空白原样保留；
+     * 引号不配平只会让后续空白不再折叠，不会破坏内容。
+     */
+    private fun collapseInlineWhitespace(text: String): String {
+        val out = StringBuilder(text.length)
+        var inString = false
+        var escaped = false
+        var pendingSpace = false
+        for (ch in text) {
+            if (inString) {
+                out.append(ch)
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when {
+                ch == '"' -> {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                    inString = true
+                }
+
+                ch == ' ' || ch == '\t' -> pendingSpace = true
+
+                else -> {
+                    if (pendingSpace) {
+                        out.append(' ')
+                        pendingSpace = false
+                    }
+                    out.append(ch)
+                }
+            }
+        }
+        return out.toString()
     }
 
     // ===== HTML 预览 =====
@@ -1076,21 +1339,17 @@ internal class DebugResultView(
         return (psiType as? PsiClassType)?.resolve()
     }
 
-    /**
-     * 数据类型文字与配色：文案跟随正文语言，颜色取自平台文件类型图标主色，
-     * 与结果编辑器的视觉一致。
-     *
-     * JSON / HTML / XML 由 kind 与正文开头识别；二进制只在 Base64 头部
-     * 命中常见图片魔数时显示 IMAGE，否则回退到 kind 本身（如 BYTES）。
-     */
-    private fun kindVisual(kind: String, body: String, language: ResultLanguage): KindVisual = when {
-        language == ResultLanguage.JSON -> KindVisual(JSON_BADGE_TEXT, JSON_KIND_COLOR)
-        language == ResultLanguage.HTML -> KindVisual(HTML_BADGE_TEXT, HTML_KIND_COLOR)
-        language == ResultLanguage.XML -> KindVisual(XML_BADGE_TEXT, XML_KIND_COLOR)
-        looksLikeImage(kind, body) -> KindVisual(IMAGE_BADGE_TEXT, IMAGE_KIND_COLOR)
-        kind.equals("text", ignoreCase = true) -> TEXT_KIND
-        else -> KindVisual(kind.uppercase(Locale.ROOT), NEUTRAL_KIND_COLOR)
+    /** 语言对应的数据类型视觉：文字、平台文件类型图标与配色。 */
+    private fun visualOf(language: ResultLanguage): KindVisual = when (language) {
+        ResultLanguage.JSON -> JSON_KIND
+        ResultLanguage.XML -> XML_KIND
+        ResultLanguage.HTML -> HTML_KIND
+        ResultLanguage.TEXT -> TEXT_KIND
     }
+
+    /** 类型名转展示文案：JSON -> Json、BYTES -> Bytes。 */
+    private fun kindDisplayName(kind: String): String =
+        kind.lowercase(Locale.ROOT).replaceFirstChar { it.uppercaseChar() }
 
     /**
      * XML 结果识别：XML 声明，或以标签开头且含闭合标签的正文。
@@ -1253,7 +1512,7 @@ internal class DebugResultView(
         }
         // 表达式结果与返回类型字段不再对应：应用期间不画原字段注释
         val comments = if (appliedExpressions.isEmpty()) fieldComments else emptyMap()
-        JsonFieldComments.refresh(editor, comments, showComments && currentCard == CARD_JSON)
+        JsonFieldComments.refresh(editor, comments, showComments && !singleLine && currentCard == CARD_JSON)
     }
 
     /** 切换字段注释：立即重建 inlay，并刷新工具栏图标状态。 */
@@ -1288,20 +1547,6 @@ internal class DebugResultView(
     private fun currentEditor(): Editor? = cardField(currentCard)?.getEditor(false)
 
     private fun foldRegionCount(): Int = currentEditor()?.foldingModel?.allFoldRegions?.size ?: 0
-
-    private fun setAllRegionsExpanded(expanded: Boolean) {
-        val editor = currentEditor() ?: return
-        ApplicationManager.getApplication().runReadAction(
-            Runnable {
-                editor.foldingModel.runBatchFoldingOperation {
-                    for (region in editor.foldingModel.allFoldRegions) {
-                        region.isExpanded = expanded
-                    }
-                }
-            }
-        )
-        toolbar.updateActionsAsync()
-    }
 
     // ===== 工具栏动作 =====
 
@@ -1370,6 +1615,10 @@ internal class DebugResultView(
         if (formatted == before) {
             return
         }
+        // 单行显示下格式化恢复的多行立即压回一行，工具栏开关与正文保持一致
+        if (singleLine) {
+            field.setText(toSingleLine(formatted))
+        }
         scheduleFoldRegions(field.getEditor(false), languageOfCard(currentCard))
     }
 
@@ -1386,6 +1635,20 @@ internal class DebugResultView(
         for (field in listOf(jsonField, xmlField, htmlField, plainField)) {
             field.getEditor(false)?.settings?.isUseSoftWraps = value
         }
+        toolbar.updateActionsAsync()
+    }
+
+    /**
+     * 切换单行显示：按记住的原始正文重绘，换行压成空格或恢复原样。
+     *
+     * 语言取源码卡片而不是当前卡片：HTML 预览时切单行仍回到 HTML 源码编辑器。
+     */
+    private fun setSingleLine(value: Boolean) {
+        if (singleLine == value) {
+            return
+        }
+        singleLine = value
+        lastShownBody?.let { showBody(it, languageOfCard(sourceCard)) }
         toolbar.updateActionsAsync()
     }
 
@@ -1438,6 +1701,23 @@ internal class DebugResultView(
     /** 当前卡片是否可用格式化动作。 */
     internal fun formatAvailableForTest(): Boolean = formatAvailable()
 
+    /** 单行显示开关的当前状态。 */
+    internal fun singleLineForTest(): Boolean = singleLine
+
+    /** 切换单行显示：正文换行压成空格，便于断言复制内容。 */
+    internal fun setSingleLineForTest(value: Boolean) = setSingleLine(value)
+
+    /** 结果工具栏的动作文案；用于确认折叠/展开动作已移除、单行动作已加入。 */
+    internal fun toolbarActionTextsForTest(): List<String> =
+        listOf(
+            previewAction,
+            commentAction,
+            formatAction,
+            copyAction,
+            singleLineAction,
+            wrapAction
+        ).map { it.templatePresentation.text }
+
     /** 字段注释开关的当前状态；默认关闭。 */
     internal fun commentsEnabledForTest(): Boolean = showComments
 
@@ -1489,23 +1769,23 @@ internal class DebugResultView(
             pills[2] === typePill
     }
 
-    /** 数据类型文字是否贴在元信息行最右侧，且不在胶囊行里。 */
+    /** 数据类型下拉框是否贴在元信息行最右侧，且不在胶囊行里。 */
     internal fun kindLabelOnRightForTest(): Boolean {
         val layout = metaPanel.layout as? BorderLayout ?: return false
         val area = layout.getLayoutComponent(BorderLayout.EAST) as? JPanel ?: return false
-        return area.components.lastOrNull() === kindLabel
+        return area.components.lastOrNull() === kindCombo
     }
 
     /** 当前结果是否提供 SpEL 表达式入口（只有 JSON 结果）。 */
     internal fun expressionToggleVisibleForTest(): Boolean = expressionToggle.isVisible
 
-    /** 表达式图标是否位于数据类型文字左侧、同处元信息行最右侧。 */
+    /** 表达式图标是否位于数据类型下拉框左侧、同处元信息行最右侧。 */
     internal fun expressionToggleBesideKindForTest(): Boolean {
         val layout = metaPanel.layout as? BorderLayout ?: return false
         val area = layout.getLayoutComponent(BorderLayout.EAST) as? JPanel ?: return false
         return area.components.size == 2 &&
             area.components[0] === expressionToggle &&
-            area.components[1] === kindLabel
+            area.components[1] === kindCombo
     }
 
     internal fun expressionBarVisibleForTest(): Boolean = expressionBar.isVisible
@@ -1518,6 +1798,12 @@ internal class DebugResultView(
     internal fun expressionInputForTest(): String = expressionBar.inputTextForTest()
 
     internal fun expressionSyntaxErrorForTest(): String? = expressionBar.syntaxErrorForTest()
+
+    /** 表达式输入框当前描边色：空输入聚焦蓝、语法正确绿、语法错误红。 */
+    internal fun expressionBorderColorForTest(): Color = expressionBar.shellLineColorForTest()
+
+    internal fun focusExpressionInputForTest(focused: Boolean) =
+        expressionBar.focusInputForTest(focused)
 
     internal fun setExpressionInputForTest(text: String) = expressionBar.setInputForTest(text)
 
@@ -1555,11 +1841,73 @@ internal class DebugResultView(
     internal fun expressionExecuteButtonCountForTest(): Int =
         expressionBar.executeButtonCountForTest()
 
-    /** 当前数据类型文字；用于验证 JSON/TXT/HTML/XML/图片的映射。 */
-    internal fun kindTextForTest(): String = kindLabel.text
+    /** 当前数据类型文字（含截断标记）；用于验证 Json/Txt/Html/Xml/Image 的映射。 */
+    internal fun kindTextForTest(): String =
+        if (lastTruncated) "${currentKind.text}（已截断）" else currentKind.text
 
     /** 当前数据类型文字颜色；应与平台文件类型图标主色一致。 */
-    internal fun kindColorForTest(): Color = kindLabel.foreground
+    internal fun kindColorForTest(): Color = currentKind.color
+
+    /** 当前数据类型图标；应为平台文件类型图标。 */
+    internal fun kindIconForTest(): Icon? = currentKind.icon
+
+    /** 数据类型文字字体；应与元信息胶囊使用同一个字体。 */
+    internal fun kindFontForTest(): Font = pillFont
+
+    /** 下拉箭头按钮数量；平台 ComboBox 的箭头是组件里的 JButton。 */
+    internal fun kindArrowButtonCountForTest(): Int = kindArrowButtons().size
+
+    /** 箭头按钮宽度；应不大于图标宽度，保证与类型文字贴得足够近。 */
+    internal fun kindArrowButtonWidthForTest(): Int =
+        kindArrowButtons().firstOrNull()?.preferredSize?.width ?: 0
+
+    /**
+     * 模拟平台绘制当前值时覆盖前景色，返回折叠显示组件实际使用的颜色。
+     *
+     * DarculaComboBoxUI.paintCurrentValue 会 setForeground 覆盖渲染组件颜色，
+     * 这里用与折叠显示相同的 index=-1 渲染，验证类型色不会被冲掉。
+     */
+    internal fun kindValueForegroundAfterRepaintForTest(): Color? {
+        val selected = kindCombo.selectedItem as? KindOption ?: return null
+        val rendered = kindRenderer.getListCellRendererComponent(JList(), selected, -1, false, false)
+        val label = rendered as? JBLabel ?: return null
+        label.foreground = Color.BLACK
+        return label.foreground
+    }
+
+    /** 下拉项文字；第一项是 Auto，其后是各语言。 */
+    internal fun kindOptionsForTest(): List<String> {
+        val model = kindCombo.model
+        return (0 until model.size).map { optionLabel(model.getElementAt(it)) }
+    }
+
+    /** 下拉项渲染出的文字、字体与颜色；用于校验与右上角类型文字一致。 */
+    internal fun kindOptionVisualForTest(label: String?): Triple<String, Font, Color>? {
+        val model = kindCombo.model
+        val option = (0 until model.size)
+            .map { model.getElementAt(it) }
+            .firstOrNull { if (label == null) it.language == null else it.language?.label == label }
+            ?: return null
+        val rendered = kindRenderer.getListCellRendererComponent(JList(), option, 0, false, false)
+        val visualLabel = rendered as? JBLabel ?: return null
+        return Triple(visualLabel.text, visualLabel.font, visualLabel.foreground)
+    }
+
+    /** 模拟在下拉框里选一项：null 表示 Auto。 */
+    internal fun selectKindForTest(label: String?) {
+        val model = kindCombo.model
+        val index = (0 until model.size).firstOrNull { index ->
+            val option = model.getElementAt(index)
+            if (label == null) option.language == null else option.language?.label == label
+        } ?: return
+        kindCombo.selectedIndex = index
+    }
+
+    /** 当前结果是否提供数据类型切换入口；失败与提示正文不提供。 */
+    internal fun kindSwitchableForTest(): Boolean = kindCombo.isEnabled
+
+    /** 数据类型下拉的悬停说明：写明自动识别还是手动选择。 */
+    internal fun kindHintForTest(): String? = kindCombo.toolTipText
 
     /** 三个胶囊的数据文本；胶囊里不带 Return type / Elapsed 之类的说明。 */
     internal fun metaPillTextsForTest(): List<String> = listOf(
@@ -1684,6 +2032,48 @@ internal class DebugResultView(
         }
     }
 
+    /**
+     * 数据类型下拉项渲染：与右上角当前类型同字体、同图标、同颜色。
+     *
+     * 折叠显示（index < 0）的 Auto 项直接展示自动识别的结果，弹出列表里
+     * 才写成 `Auto (Txt)`；列表项沿用平台背景，文字保持类型色。
+     */
+    private inner class KindOptionRenderer : ListCellRenderer<KindOption> {
+        override fun getListCellRendererComponent(
+            list: JList<out KindOption>?,
+            value: KindOption?,
+            index: Int,
+            selected: Boolean,
+            cellHasFocus: Boolean
+        ): Component {
+            val option = value ?: return JBLabel()
+            val visual = option.language?.let { visualOf(it) } ?: autoKind
+            val autoLabel = option.language == null && index >= 0
+            val text = buildString {
+                append(if (autoLabel) "Auto (${visual.text})" else visual.text)
+                // 截断标记只出现在折叠显示上，下拉项保持类型名
+                if (index < 0 && lastTruncated) {
+                    append("（已截断）")
+                }
+            }
+            return object : JBLabel(text) {
+                // ComboBox 绘制当前值时会调用 setForeground 覆盖类型色，
+                // 这里固定返回类型色，保证切换数据类型后颜色不丢
+                override fun getForeground(): Color = visual.color
+            }.apply {
+                icon = visual.icon
+                font = pillFont
+                iconTextGap = JBUI.scale(3)
+                border = JBUI.Borders.empty(0, 4, 0, 0)
+                if (index >= 0 && list != null) {
+                    // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
+                    isOpaque = true
+                    background = if (selected) list.selectionBackground else list.background
+                }
+            }
+        }
+    }
+
     private class EllipsisLabel : JBLabel() {
         init {
             isOpaque = false
@@ -1752,14 +2142,22 @@ internal class DebugResultView(
 
     private data class BadgePalette(val background: Color, val foreground: Color)
 
-    /** 结果正文语言：决定源码编辑器与折叠策略。 */
-    private enum class ResultLanguage { JSON, XML, HTML, TEXT }
+    /** 结果正文语言：决定源码编辑器、折叠策略与数据类型选项文字。 */
+    private enum class ResultLanguage(val label: String) {
+        JSON("Json"),
+        XML("Xml"),
+        HTML("Html"),
+        TEXT("Txt")
+    }
 
     /** 一条折叠区：起止偏移与折叠后的占位文本。 */
     private data class FoldRange(val start: Int, val end: Int, val placeholder: String)
 
-    /** 数据类型文字与配色。 */
-    private data class KindVisual(val text: String, val color: Color)
+    /** 数据类型视觉：文字、平台文件类型图标与配色。 */
+    private data class KindVisual(val text: String, val color: Color, val icon: Icon?)
+
+    /** 数据类型下拉项：[language] 为 null 表示自动识别。 */
+    private data class KindOption(val language: ResultLanguage?)
 
     /**
      * JCEF 桥：只在真正预览时才加载 JCEF 类。
@@ -1795,11 +2193,14 @@ internal class DebugResultView(
         private const val HTML_FILE_NAME = "lucky-result.html"
         private const val ERROR_BADGE_TEXT = "ERROR"
         private const val SUCCESS_BADGE_TEXT = "SUCCESS"
-        private const val JSON_BADGE_TEXT = "JSON"
-        private const val TXT_BADGE_TEXT = "TXT"
-        private const val HTML_BADGE_TEXT = "HTML"
-        private const val XML_BADGE_TEXT = "XML"
-        private const val IMAGE_BADGE_TEXT = "IMAGE"
+        private const val JSON_BADGE_TEXT = "Json"
+        private const val TXT_BADGE_TEXT = "Txt"
+        private const val HTML_BADGE_TEXT = "Html"
+        private const val XML_BADGE_TEXT = "Xml"
+        private const val IMAGE_BADGE_TEXT = "Image"
+
+        /** 自动识别中纯文本的 kind 名。 */
+        private const val KIND_TEXT = "text"
 
         /** 数据类型文字配色：与平台文件类型图标的主色一致（浅色/深色主题）。 */
         private val JSON_KIND_COLOR = JBColor(Color(0x834DF0), Color(0xB589EC))
@@ -1808,7 +2209,16 @@ internal class DebugResultView(
         private val IMAGE_KIND_COLOR = JBColor(Color(0x3574F0), Color(0x548AF7))
         private val TEXT_KIND_COLOR = JBColor(Color(0x6C707E), Color(0xCED0D6))
         private val NEUTRAL_KIND_COLOR = TEXT_KIND_COLOR
-        private val TEXT_KIND = KindVisual(TXT_BADGE_TEXT, TEXT_KIND_COLOR)
+        private val TEXT_KIND = KindVisual(TXT_BADGE_TEXT, TEXT_KIND_COLOR, kindIcon("txt"))
+        private val IMAGE_KIND = KindVisual(IMAGE_BADGE_TEXT, IMAGE_KIND_COLOR, kindIcon("png"))
+        private val JSON_KIND = KindVisual(JSON_BADGE_TEXT, JSON_KIND_COLOR, kindIcon("json"))
+        private val XML_KIND = KindVisual(XML_BADGE_TEXT, XML_KIND_COLOR, kindIcon("xml"))
+        private val HTML_KIND = KindVisual(HTML_BADGE_TEXT, HTML_KIND_COLOR, kindIcon("html"))
+
+        /** 类型的平台文件类型图标：按扩展名取，缺失时回退纯文本图标。 */
+        private fun kindIcon(extension: String): Icon =
+            FileTypeManager.getInstance().getFileTypeByExtension(extension.lowercase(Locale.ROOT)).icon
+                ?: AllIcons.FileTypes.Text
 
         /** 类型里的类名 token：同时支持带包名的全路径与简单类名。 */
         private val TYPE_NAME_TOKEN = Regex("""[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*""")
@@ -1857,7 +2267,7 @@ internal class DebugResultView(
         /** HTML 嗅探只看开头这么多字符，足够覆盖 doctype 与首个标签。 */
         private const val HTML_SNIFF_CHARS = 256
 
-        /** 正文被 launcher 截断时数据类型文字的悬停提示。 */
+        /** 正文被 launcher 截断时数据类型下拉的悬停提示。 */
         private const val TRUNCATED_HINT = "响应体过大，仅展示开头部分，HTML 预览可能不完整"
 
         private val SUCCESS_PALETTE = BadgePalette(
@@ -1872,5 +2282,43 @@ internal class DebugResultView(
             JBColor(Color(0xEDEDED), Color(0x3A3D41)),
             UIUtil.getLabelForeground()
         )
+    }
+}
+
+/**
+ * 单行显示图标：左侧三条短线代表多行，中间向右箭头，右侧一条长线代表压成的一行。
+ */
+private object SingleLineIcon : Icon {
+    private val FOREGROUND = JBColor(Color(0x6C707E), Color(0xA8A8A8))
+    private val MULTI_LINE = JBColor(Color(0x9AA0AE), Color(0x7A7E87))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.stroke = BasicStroke(JBUI.scale(1.4f))
+            val lineLeft = x + JBUI.scale(1)
+            val lineRight = x + JBUI.scale(5)
+            val centerY = y + JBUI.scale(8)
+            // 左侧三条短线：待合并的多行正文
+            g2.color = MULTI_LINE
+            g2.drawLine(lineLeft, y + JBUI.scale(3), lineRight, y + JBUI.scale(3))
+            g2.drawLine(lineLeft, centerY, lineRight, centerY)
+            g2.drawLine(lineLeft, y + JBUI.scale(13), lineRight, y + JBUI.scale(13))
+            // 中间向右的箭头：合并动作
+            g2.color = FOREGROUND
+            val arrowEnd = x + JBUI.scale(9)
+            g2.drawLine(x + JBUI.scale(6), centerY, arrowEnd, centerY)
+            g2.drawLine(arrowEnd - JBUI.scale(2), centerY - JBUI.scale(2), arrowEnd, centerY)
+            g2.drawLine(arrowEnd - JBUI.scale(2), centerY + JBUI.scale(2), arrowEnd, centerY)
+            // 右侧一条长线：合并后的一行
+            g2.drawLine(x + JBUI.scale(10), centerY, x + JBUI.scale(15), centerY)
+        } finally {
+            g2.dispose()
+        }
     }
 }

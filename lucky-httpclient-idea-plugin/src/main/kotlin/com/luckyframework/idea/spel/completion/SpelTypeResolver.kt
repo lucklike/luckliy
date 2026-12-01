@@ -18,6 +18,7 @@ import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.search.PsiShortNamesCache
 import com.intellij.psi.util.InheritanceUtil
 import com.intellij.psi.util.PsiUtil
+import com.luckyframework.idea.spel.evaluator.EvaluatorPolicy
 import com.luckyframework.idea.spel.lexer.SpelExpressionText
 import com.luckyframework.idea.spel.spring.SpringBeanModelBridge
 import com.luckyframework.idea.spel.symbol.SpelContext
@@ -996,10 +997,23 @@ class SpelTypeResolver(
     /**
      * 类型引用（`T(...)`、`new`、`instanceof T(...)`）的类查找。
      *
-     * 与 [findClass] 的唯一区别：短名 `Object` 按 `java.lang.Object` 解析，
-     * 保证这类明确写出的类型也能跳转、展示文档并参与检查。
+     * 简单类名（不含 `.`）先按与求值引擎一致的常用纯计算包
+     * （`java.lang`、`java.util`、`java.time`、`java.math`、`java.text`）查找，
+     * 因此 `T(BigDecimal)`、`T(LocalDate)` 与全限定名等价，短名
+     * `Object` 也按 `java.lang.Object` 解析；含 `.` 的全限定名与
+     * 框架类短名仍走 [findClass]。
      */
-    fun findTypeReference(typeName: String?): PsiClass? = findClass(typeName, includeObject = true)
+    fun findTypeReference(typeName: String?): PsiClass? {
+        val cleaned = cleanTypeName(typeName, includeObject = true) ?: return null
+        if (!cleaned.contains('.')) {
+            val scope = GlobalSearchScope.allScope(project)
+            val facade = JavaPsiFacade.getInstance(project)
+            for (packageName in EvaluatorPolicy.SIMPLE_TYPE_PACKAGES) {
+                facade.findClass("$packageName.$cleaned", scope)?.let { return it }
+            }
+        }
+        return findClass(cleaned, includeObject = true)
+    }
 
     private fun findClass(typeName: String?, includeObject: Boolean): PsiClass? {
         val cleaned = cleanTypeName(typeName, includeObject) ?: return null

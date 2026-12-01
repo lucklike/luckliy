@@ -123,18 +123,46 @@ class SpringEvaluatorEngine(private val loader: ClassLoader) : EvaluatorEngine {
         }
     }
 
+    /**
+     * `T(...)` 类型引用：简单类名按白名单中的常用包依次补全，再做白名单校验。
+     *
+     * 与 Spring StandardTypeLocator 的 `java.lang` 语义对齐，并扩展到
+     * `java.util`、`java.time`、`java.math`、`java.text`，让 `T(String)`、
+     * `T(BigDecimal)`、`T(LocalDate)` 这类常用写法直接可用。
+     * 补全不放松限制：`T(Runtime)` 仍会按 `java.lang.Runtime` 命中黑名单。
+     */
     private fun resolveType(typeName: String?): Any? {
         if (typeName.isNullOrBlank()) {
             return null
         }
-        if (!EvaluatorPolicy.isTypeAllowed(typeName)) {
-            throw EvaluatorForbiddenException(EvaluatorPolicy.typeDenialMessage(typeName))
+        val raw = typeName.trim()
+        val candidates = if (raw.contains('.')) {
+            listOf(raw)
+        } else {
+            EvaluatorPolicy.SIMPLE_TYPE_PACKAGES.map { "$it.$raw" }
         }
-        return try {
-            Class.forName(typeName, false, loader)
-        } catch (e: ClassNotFoundException) {
-            throw IllegalArgumentException("无法加载类型 $typeName")
+        var denied: EvaluatorForbiddenException? = null
+        for (candidate in candidates) {
+            if (!EvaluatorPolicy.isTypeAllowed(candidate)) {
+                if (denied == null) {
+                    denied = EvaluatorForbiddenException(EvaluatorPolicy.typeDenialMessage(candidate))
+                }
+                continue
+            }
+            try {
+                return Class.forName(candidate, false, loader)
+            } catch (e: ClassNotFoundException) {
+                // 当前包下不存在，继续尝试下一个候选包
+            }
         }
+        // 黑名单命中的候选优先于「找不到类型」报错，保留具体禁止原因
+        denied?.let { throw it }
+        if (candidates.size == 1) {
+            throw IllegalArgumentException("无法加载类型 $raw")
+        }
+        throw IllegalArgumentException(
+            "找不到类型 $raw（已在 ${EvaluatorPolicy.SIMPLE_TYPE_PACKAGES.joinToString("、")} 下查找）"
+        )
     }
 
     /** `MethodResolver` 白名单代理；具体方法在调用时按实参类型解析。 */

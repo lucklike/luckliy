@@ -27,6 +27,7 @@ import com.intellij.psi.util.CachedValuesManager
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.PsiUtil
 import com.luckyframework.idea.LuckyModificationTrackers
+import com.luckyframework.idea.spel.evaluator.EvaluatorPolicy
 import com.luckyframework.idea.spel.metadata.ParamName
 import com.luckyframework.idea.spel.metadata.ParamNameResolver
 import com.luckyframework.idea.spel.metadata.ResolvedSpelAttribute
@@ -934,9 +935,14 @@ class SpelContextBuilder(
     private fun findClass(context: PsiElement, typeName: String): PsiClass? {
         val project = context.project
         val scope = GlobalSearchScope.allScope(project)
-        JavaPsiFacade.getInstance(project).findClass(typeName, scope)?.let { return it }
+        val facade = JavaPsiFacade.getInstance(project)
+        facade.findClass(typeName, scope)?.let { return it }
         if (typeName.contains('.')) {
             return null
+        }
+        // 与求值引擎一致：简单类名优先在常用纯计算包下查找
+        for (packageName in EvaluatorPolicy.SIMPLE_TYPE_PACKAGES) {
+            facade.findClass("$packageName.$typeName", scope)?.let { return it }
         }
         val candidates = runCatching {
             PsiShortNamesCache.getInstance(project).getClassesByName(typeName, scope)

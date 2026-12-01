@@ -60,6 +60,48 @@ class EvaluatorSecurityTest : TestCase() {
         assertEquals(EvaluatorResult.Success("5", "Integer"), result)
     }
 
+    /** 简单类名按 java.lang 补全：T(String)/T(Math) 与全限定名等价。 */
+    fun testSimpleTypeNameResolvesUnderJavaLang() {
+        assertEquals(
+            EvaluatorResult.Success("\"1.50\"", "String"),
+            evaluator().evaluate("#{T(String).format(\"%.2f\", 1.5)}")
+        )
+        assertEquals(
+            EvaluatorResult.Success("2", "Long"),
+            evaluator().evaluate("#{T(Math).round(1.6)}")
+        )
+    }
+
+    /** 简单类名也可在 java.util/java.time/java.math/java.text 下补全。 */
+    fun testSimpleTypeNameResolvesUnderCommonPackages() {
+        assertEquals(
+            EvaluatorResult.Success("\"3\"", "String"),
+            evaluator().evaluate("#{T(BigDecimal).valueOf(1L).add(T(BigDecimal).valueOf(2L)).toString()}")
+        )
+        assertEquals(
+            EvaluatorResult.Success("\"2024-01-02\"", "String"),
+            evaluator().evaluate("#{T(LocalDate).of(2024, 1, 2).toString()}")
+        )
+        assertEquals(
+            EvaluatorResult.Success("\"a\"", "String"),
+            evaluator().evaluate("#{T(Objects).toString('a')}")
+        )
+    }
+
+    /** 补全后的类型不存在时直接报错，而不是静默失败或猜包名。 */
+    fun testUnknownSimpleTypeReportsMissingType() {
+        val result = evaluator().evaluate("#{T(NoSuchType)}")
+
+        assertTrue("应求值失败: $result", result is EvaluatorResult.Failure)
+        val message = (result as EvaluatorResult.Failure).message
+        assertTrue("应指出找不到类型: $message", message.contains("找不到类型 NoSuchType"))
+    }
+
+    /** 简单名不能绕过黑名单：T(Runtime) 仍按 java.lang.Runtime 拒绝。 */
+    fun testSimpleDangerousTypeIsStillForbidden() {
+        assertForbidden(evaluator().evaluate("#{T(Runtime).getRuntime()}"), "进程操作被禁止")
+    }
+
     fun testAllowedCollectionOperations() {
         val result = evaluator().evaluate("#{T(java.util.Arrays).asList(1, 2, 3).size()}")
         assertEquals(EvaluatorResult.Success("3", "Integer"), result)
