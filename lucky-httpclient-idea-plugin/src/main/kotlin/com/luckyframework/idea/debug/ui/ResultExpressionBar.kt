@@ -235,7 +235,8 @@ internal class ResultExpressionBar(
     init {
         isOpaque = true
         background = editorBackground()
-        border = JBUI.Borders.empty(2, 8, 2, 6)
+        // 顶部留出与胶囊行的间距：胶囊行贴得太紧时会压住输入框的圆角上边框
+        border = JBUI.Borders.empty(8, 8, 2, 6)
         isVisible = false
         inputShell.add(
             pillsPanel,
@@ -402,7 +403,7 @@ internal class ResultExpressionBar(
         }
         val text = inputField.text.trim()
         if (text.isEmpty()) {
-            onError("请输入 SpEL 表达式")
+            onError("Enter a SpEL expression")
             return
         }
         onApply(text)
@@ -501,7 +502,7 @@ internal class ResultExpressionBar(
             foreground = EXPRESSION_PILL_FOREGROUND
             border = JBUI.Borders.empty(2, 6)
             cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-            toolTipText = "查看 $hidden 条更早的表达式"
+            toolTipText = "Show $hidden earlier expressions"
         }
         pill.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(event: MouseEvent) {
@@ -622,7 +623,7 @@ private class ExpressionPill(
     init {
         isOpaque = false
         border = JBUI.Borders.empty(3, 8, 3, 8)
-        toolTipText = if (onEdit == null) expression else "双击编辑：$expression"
+        toolTipText = if (onEdit == null) expression else "Double-click to edit: $expression"
         val textLabel = highlightedExpression(expression, font).apply {
             toolTipText = this@ExpressionPill.toolTipText
         }
@@ -645,7 +646,7 @@ private class ExpressionPill(
                 JBLabel(AllIcons.Actions.Close).apply {
                     isOpaque = false
                     cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-                    toolTipText = "取消最后一条表达式"
+                    toolTipText = "Remove the last expression"
                     addMouseListener(object : MouseAdapter() {
                         override fun mouseClicked(event: MouseEvent) {
                             onClose()

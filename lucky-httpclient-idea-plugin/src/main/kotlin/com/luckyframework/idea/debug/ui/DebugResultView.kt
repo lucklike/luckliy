@@ -68,6 +68,7 @@ import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.GridBagLayout
 import java.awt.Insets
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
@@ -79,10 +80,13 @@ import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.swing.Box
+import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
 import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListCellRenderer
@@ -390,6 +394,46 @@ internal class DebugResultView(
 
     // ===== 正文 =====
 
+    /**
+     * 执行中的加载动画：居中的旋转圆弧，下方是动作与方法说明。
+     *
+     * 执行期间 Result 不保留上一次结果，只展示这一张卡片；
+     * 结果回来后由 [showSuccess]/[showFailure]/[showMessage] 切回正文卡片。
+     */
+    private val loadingSpinner = LoadingSpinnerIcon(JBUI.scale(36))
+
+    /** 加载主文案：正在执行的动作（调用方法 / 启动容器）。 */
+    private val loadingTitleLabel = JLabel("").apply {
+        font = UIUtil.getLabelFont().deriveFont(Font.PLAIN, UIUtil.getLabelFont().size + 2f)
+        foreground = UIUtil.getLabelForeground()
+        alignmentX = Component.CENTER_ALIGNMENT
+    }
+
+    /** 加载副文案：方法全名或模块名；没有详情时整行隐藏。 */
+    private val loadingDetailLabel = JLabel("").apply {
+        font = metaFont
+        foreground = SECONDARY_FOREGROUND
+        alignmentX = Component.CENTER_ALIGNMENT
+    }
+
+    /** 加载动画的竖排内容：圆弧、主文案、副文案依次居中。 */
+    private val loadingBox = JPanel().apply {
+        isOpaque = false
+        layout = BoxLayout(this, BoxLayout.Y_AXIS)
+        add(JLabel(loadingSpinner).apply { alignmentX = Component.CENTER_ALIGNMENT })
+        add(Box.createVerticalStrut(JBUI.scale(12)))
+        add(loadingTitleLabel)
+        add(Box.createVerticalStrut(JBUI.scale(6)))
+        add(loadingDetailLabel)
+    }
+
+    /** 加载卡片：内容整体居中，底色与结果编辑器一致。 */
+    private val loadingPanel = JPanel(GridBagLayout()).apply {
+        isOpaque = true
+        background = editorBackground
+        add(loadingBox)
+    }
+
     /** HTML 结果的原始正文：预览卡片渲染它，源码卡片仍显示规范化后的文本。 */
     private var htmlSource: String? = null
 
@@ -413,6 +457,7 @@ internal class DebugResultView(
         add(htmlField, CARD_HTML_SOURCE)
         add(plainField, CARD_PLAIN)
         add(htmlPanel, CARD_HTML)
+        add(loadingPanel, CARD_LOADING)
     }
 
     // ===== 工具栏 =====
@@ -616,6 +661,8 @@ internal class DebugResultView(
         baseUrl: String? = null,
         truncated: Boolean = false
     ) {
+        // 结果已到达：先停掉执行期的加载动画
+        stopLoading()
         // 每个结果独立重置表达式栈，但手动选择的数据类型属于这个接口页
         lastBody = body
         lastKind = kind
@@ -644,18 +691,9 @@ internal class DebugResultView(
 
     /** 失败结果：状态胶囊变红，第三个胶囊展示错误标题，正文是消息与堆栈。 */
     fun showFailure(title: String, body: String, elapsedMs: Long) {
+        stopLoading()
         // 失败正文固定是纯文本：没有可切换的数据类型（手动选择留给下次成功结果）
-        lastBody = null
-        lastKind = KIND_TEXT
-        lastTruncated = false
-        fieldComments = emptyMap()
-        htmlSource = null
-        htmlBaseUrl = null
-        originalJsonBody = null
-        originalReturnFields = null
-        resetExpressions()
-        // 失败正文是纯文本，清掉上一个结果留下的字段文档索引
-        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+        resetResultState()
         metaPanel.isVisible = true
         statusBadge.text = ERROR_BADGE_TEXT
         statusBadge.style(ERROR_PALETTE.background, ERROR_PALETTE.foreground)
@@ -669,6 +707,69 @@ internal class DebugResultView(
 
     /** 普通提示（容器未启动、启动失败等）：不展示元信息行。 */
     fun showMessage(text: String) {
+        stopLoading()
+        resetResultState()
+        metaPanel.isVisible = false
+        refreshKindControl()
+        showBody(text, ResultLanguage.TEXT)
+        refreshMeta()
+    }
+
+    /**
+     * 执行中：清空上一次结果，正文区展示居中的加载动画。
+     *
+     * [title] 是正在执行的动作，[detail] 是方法全名或模块名。
+     * 旧的正文、状态胶囊、类型下拉与表达式栈一起清掉，
+     * 结果回来后再由 [showSuccess]/[showFailure]/[showMessage] 覆盖。
+     */
+    fun showLoading(title: String, detail: String? = null) {
+        resetResultState()
+        clearEditors()
+        metaPanel.isVisible = false
+        loadingTitleLabel.text = title
+        val detailText = detail?.trim().orEmpty()
+        loadingDetailLabel.text = fitLoadingDetail(detailText)
+        loadingDetailLabel.toolTipText = detailText.takeIf { it.length > LOADING_DETAIL_MAX_CHARS }
+        loadingDetailLabel.isVisible = detailText.isNotEmpty()
+        loadingBox.revalidate()
+        loadingBox.repaint()
+        loadingSpinner.start()
+        currentCard = CARD_LOADING
+        (cards.layout as CardLayout).show(cards, CARD_LOADING)
+        refreshKindControl()
+        refreshMeta()
+        toolbar.updateActionsAsync()
+    }
+
+    /** 结果替换加载卡片：停止转圈，避免不可见的定时器继续刷新。 */
+    private fun stopLoading() {
+        loadingSpinner.stop()
+    }
+
+    /** 清空四个结果编辑器：执行期间不保留上一次正文。 */
+    private fun clearEditors() {
+        lastShownBody = null
+        jsonField.setText("")
+        xmlField.setText("")
+        htmlField.setText("")
+        plainField.setText("")
+    }
+
+    /**
+     * 副文案按字符数截断：工具窗口较窄，长类名会把卡片撑宽；
+     * 方法名在末尾，保留尾部更能说明执行目标，完整文本放进悬停提示。
+     */
+    private fun fitLoadingDetail(text: String): String =
+        if (text.length <= LOADING_DETAIL_MAX_CHARS) text
+        else "…" + text.takeLast(LOADING_DETAIL_MAX_CHARS - 1)
+
+    /**
+     * 结果状态归零：清空上一次正文的类型、字段文档与表达式栈。
+     *
+     * 失败、提示与加载三种状态展示前都先调用它；手动选择的数据类型
+     * （[kindOverride]）跟随接口页保留，其余都回到初始值。
+     */
+    private fun resetResultState() {
         lastBody = null
         lastKind = KIND_TEXT
         lastTruncated = false
@@ -679,10 +780,6 @@ internal class DebugResultView(
         originalReturnFields = null
         resetExpressions()
         DebugJsonDocumentation.attachFields(jsonPsiFile, null)
-        metaPanel.isVisible = false
-        refreshKindControl()
-        showBody(text, ResultLanguage.TEXT)
-        refreshMeta()
     }
 
     fun clear() = showMessage("")
@@ -1654,6 +1751,7 @@ internal class DebugResultView(
 
     override fun dispose() {
         disposed = true
+        loadingSpinner.stop()
         htmlBrowser?.let { HtmlPreviewBridge.dispose(it) }
         htmlBrowser = null
         Disposer.dispose(disposable)
@@ -1694,6 +1792,16 @@ internal class DebugResultView(
         cardField(currentCard)?.getEditor(true)?.colorsScheme?.editorFontName
 
     internal fun textForTest(): String = currentText()
+
+    /** 当前是否停在执行中的加载卡片。 */
+    internal fun loadingShownForTest(): Boolean = currentCard == CARD_LOADING
+
+    /** 加载卡片的主/副文案；副文案为空表示未传详情。 */
+    internal fun loadingTextsForTest(): Pair<String, String> =
+        loadingTitleLabel.text to loadingDetailLabel.text
+
+    /** 加载动画是否在运行。 */
+    internal fun loadingAnimationRunningForTest(): Boolean = loadingSpinner.isRunning()
 
     /** 模拟点击结果工具栏的 Format；按当前卡片语言分派。 */
     internal fun formatForTest() = formatCurrent()
@@ -1789,6 +1897,9 @@ internal class DebugResultView(
     }
 
     internal fun expressionBarVisibleForTest(): Boolean = expressionBar.isVisible
+
+    /** 表达式栏顶部与胶囊行的间距：必须留白，否则输入框上边框会被胶囊行压住。 */
+    internal fun expressionBarTopInsetForTest(): Int = expressionBar.insets.top
 
     internal fun toggleExpressionBarForTest() = setExpressionBarVisible(!expressionBar.isVisible)
 
@@ -2188,6 +2299,7 @@ internal class DebugResultView(
         private const val CARD_HTML_SOURCE = "html-source"
         private const val CARD_PLAIN = "plain"
         private const val CARD_HTML = "html"
+        private const val CARD_LOADING = "loading"
         private const val JSON_FILE_NAME = "lucky-result.json"
         private const val XML_FILE_NAME = "lucky-result.xml"
         private const val HTML_FILE_NAME = "lucky-result.html"
@@ -2252,6 +2364,12 @@ internal class DebugResultView(
 
         /** 超过该字符数的结构化结果不建 PSI、不折叠、不格式化，避免 EDT 卡顿。 */
         private const val MAX_STRUCTURED_CHARS = 1_000_000
+
+        /** 加载副文案最多显示的字符数；超出保留尾部，完整文本放进悬停提示。 */
+        private const val LOADING_DETAIL_MAX_CHARS = 64
+
+        /** 次要文字色：加载副文案使用，比正文弱一档。 */
+        private val SECONDARY_FOREGROUND = JBColor(Color(0x6C707E), Color(0xA9ADB5))
 
         /** 每行行尾的空白（不含换行）：软换行会把它们折成一条空续行。 */
         private val TRAILING_WHITESPACE = Regex("(?m)[ \\t]+$")

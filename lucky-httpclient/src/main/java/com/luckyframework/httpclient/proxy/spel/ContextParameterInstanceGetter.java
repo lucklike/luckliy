@@ -9,22 +9,14 @@ import com.luckyframework.httpclient.proxy.context.ClassContext;
 import com.luckyframework.httpclient.proxy.context.Context;
 import com.luckyframework.httpclient.proxy.context.MethodContext;
 import com.luckyframework.httpclient.proxy.context.MethodMetaContext;
+import com.luckyframework.httpclient.proxy.slow.ResponseTimeSpent;
 import com.luckyframework.retry.TaskResult;
 
 import java.lang.reflect.Method;
 
 import static com.luckyframework.httpclient.proxy.retry.RetryDeciderContext.RETRY_TASK_RESULT_KEY;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_API_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_CLASS_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_CLASS_CONTEXT_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_HTTP_PROXY_FACTORY_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_METHOD_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_METHOD_CONTEXT_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_METHOD_META_CONTEXT_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_REQUEST_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_RESPONSE_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_THIS_$;
-import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_THROWABLE_$;
+import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.*;
+import static com.luckyframework.httpclient.proxy.spel.OrdinaryVarName._$RESPONSE_TIME_SPENT$_;
 
 /**
  * 基于上下文实现的参数实例获取器
@@ -76,6 +68,9 @@ public class ContextParameterInstanceGetter implements ParameterInstanceGetter {
         }
         else if (ApiDescribe.class.isAssignableFrom(parameterType)) {
             return context.getRootVar($_API_$);
+        }
+        else if (ResponseTimeSpent.class.isAssignableFrom(parameterType)) {
+            return context.getRootVar(_$RESPONSE_TIME_SPENT$_);
         }
         else if (AsyncTaskExecutor.class.isAssignableFrom(parameterType)) {
             return context.getRootVar($_METHOD_CONTEXT_$, MethodContext.class).getAsyncTaskExecutor();

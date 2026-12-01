@@ -1,6 +1,9 @@
 package com.luckyframework.idea.debug.ui
 
 import com.google.gson.JsonParser
+import com.intellij.codeInsight.completion.CodeCompletionHandlerBase
+import com.intellij.codeInsight.completion.CompletionType
+import com.intellij.codeInsight.lookup.LookupManager
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
@@ -16,6 +19,9 @@ import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultJsonModel
+import com.luckyframework.idea.debug.expr.ResultTypeCompletion
+import com.luckyframework.idea.spel.completion.SpelCompletionAnalyzer
+import com.luckyframework.idea.spel.completion.SpelCompletionMode
 import java.awt.Component
 import java.awt.Container
 import javax.swing.JComponent
@@ -46,6 +52,68 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     """.trimIndent()
 
+    override fun setUp() {
+        super.setUp()
+        addTypeStubs()
+    }
+
+    /** MockJdk 不含 java.lang/java.util 的常用类，T() 补全测试补上类型桩。 */
+    private fun addTypeStubs() {
+        myFixture.addFileToProject(
+            "java/lang/Math.java",
+            """
+            package java.lang;
+
+            public final class Math {
+
+                public static final double PI = 3.141592653589793;
+
+                public static final double E = 2.718281828459045;
+
+                public static double max(double a, double b) {
+                    return a;
+                }
+
+                public static int abs(int a) {
+                    return a;
+                }
+
+                private Math() {
+                }
+            }
+            """.trimIndent()
+        )
+        myFixture.addFileToProject(
+            "java/util/ArrayList.java",
+            """
+            package java.util;
+
+            public class ArrayList<E> {
+
+                public int size() {
+                    return 0;
+                }
+            }
+            """.trimIndent()
+        )
+        // 与 Math 同前缀的第二个候选：避免唯一候选项被平台自动插入后关闭 lookup
+        myFixture.addFileToProject(
+            "java/math/MathContext.java",
+            """
+            package java.math;
+
+            public final class MathContext {
+
+                public static final MathContext DECIMAL32 = new MathContext();
+
+                public int getPrecision() {
+                    return 0;
+                }
+            }
+            """.trimIndent()
+        )
+    }
+
     fun `test expression entry is shown only for json results`() {
         val view = createView(FakeEvaluator())
         try {
@@ -64,6 +132,46 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
                 view.showSuccess("java.lang.String", "text", "hello", 1)
                 assertFalse("非 JSON 结果不显示表达式图标", view.expressionToggleVisibleForTest())
                 assertFalse(view.expressionBarVisibleForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test loading state clears the previous result and stops on arrival`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                assertFalse(view.loadingShownForTest())
+
+                view.showLoading("Invoking method…", "demo.Api#run")
+                // 执行期间不保留上一次结果，只看加载卡片
+                assertTrue(view.loadingShownForTest())
+                assertEquals("", view.textForTest())
+                assertTrue(view.loadingAnimationRunningForTest())
+                assertEquals("Invoking method…" to "demo.Api#run", view.loadingTextsForTest())
+
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                assertFalse("结果到达后离开加载卡片", view.loadingShownForTest())
+                assertFalse("隐藏后动画必须停止", view.loadingAnimationRunningForTest())
+                assertJsonEquals(json, view.textForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test expression bar keeps clear of the meta pills`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                // 展开后的输入框圆角上边框不能被胶囊行压住
+                assertTrue(
+                    "表达式栏顶部应留出间距",
+                    view.expressionBarTopInsetForTest() >= JBUI.scale(8)
+                )
             }
         } finally {
             disposeView(view)
@@ -496,6 +604,111 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         val mapMethods = ResultJsonModel.methodsOf(model.root).map { it.name }
         assertTrue("Map 应补全 JDK 方法", "keySet" in mapMethods)
         assertTrue("Map 应补全 JDK 方法", "containsKey" in mapMethods)
+    }
+
+    fun `test type parenthesis and type reference are recognized`() {
+        val analyzer = SpelCompletionAnalyzer()
+        val typeText = "#root.records.![T("
+        val typeSite = analyzer.analyzeBare(typeText, typeText.length)
+        assertNotNull("T( 之后应是类型位置", typeSite)
+        assertEquals(SpelCompletionMode.TYPE, typeSite!!.mode)
+        assertEquals("", typeSite.typePrefix)
+
+        val memberText = "#root.records.![T(Math)."
+        val memberSite = analyzer.analyzeBare(memberText, memberText.length)
+        assertNotNull("T(Math). 之后应是成员位置", memberSite)
+        assertEquals(SpelCompletionMode.MEMBER, memberSite!!.mode)
+        assertEquals("T(Math)", memberSite.qualifier)
+    }
+
+    fun `test T parenthesis completes common types with simple insert name`() {
+        val candidates = ResultTypeCompletion(project).typeCandidates("Ma", "")
+        val math = candidates.firstOrNull { it.qualifiedName == "java.lang.Math" }
+        assertNotNull("T( 内应补全 java.lang.Math", math)
+        assertEquals("常用纯计算包类型插入短名", "Math", math!!.insertText)
+        // 前缀命中排在仅包含命中之前：Math 在 MathContext 前面
+        val mathIndex = candidates.indexOf(math)
+        val contextIndex = candidates.indexOfFirst { it.qualifiedName == "java.lang.MathContext" }
+        if (contextIndex >= 0) {
+            assertTrue("前缀命中应排在包含命中之前", mathIndex < contextIndex)
+        }
+    }
+
+    fun `test T parenthesis completes qualified names after package prefix`() {
+        val candidates = ResultTypeCompletion(project).typeCandidates("Ar", "java.util.")
+        val arrayList = candidates.firstOrNull { it.qualifiedName == "java.util.ArrayList" }
+        assertNotNull("已输入的包前缀内应补全 ArrayList", arrayList)
+        assertEquals("已输入的包前缀不重复插入", "ArrayList", arrayList!!.insertText)
+        assertFalse(
+            "子包类型不匹配直接包前缀",
+            candidates.any { it.qualifiedName == "java.util.concurrent.ArrayBlockingQueue" }
+        )
+    }
+
+    fun `test T type reference lists only public static members`() {
+        val completion = ResultTypeCompletion(project)
+        val members = completion.staticMembers("Math")
+        assertTrue("应包含静态常量 PI", members.any { it.name == "PI" && it.signature == null })
+        val max = members.firstOrNull { it.name == "max" }
+        assertNotNull("应包含静态方法 max", max)
+        assertNotNull("方法候选应携带签名", max!!.signature)
+        assertFalse(
+            "实例成员不应出现",
+            members.any { it.name == "getClass" || it.name == "toString" }
+        )
+        assertTrue(
+            "全限定名与短名等价",
+            completion.staticMembers("java.lang.Math").any { it.name == "PI" }
+        )
+        assertTrue("未知类型不应抛异常", completion.staticMembers("NoSuchTypeXyz").isEmpty())
+    }
+
+    fun `test T parenthesis offers types in the expression editor`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            replaceInput(editor!!, "#root.records.![T(Ma")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("T( 内应弹出类型补全", lookup)
+            val strings = lookup!!.items.map { it.lookupString }
+            assertTrue("应补全 Math，实际：$strings", "Math" in strings)
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test T type reference offers static members in the expression editor`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            replaceInput(editor!!, "#root.records.![T(Math).")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("T(Math). 后应弹出静态成员补全", lookup)
+            val strings = lookup!!.items.map { it.lookupString }
+            assertTrue("应补全静态常量 PI，实际：$strings", "PI" in strings)
+            assertTrue("应补全静态方法 max，实际：$strings", "max" in strings)
+            assertFalse("实例方法不应出现，实际：$strings", "getClass" in strings)
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
     }
 
     /** 按父先子后的顺序手动布局：测试窗口未显示，validate 不会触发真实布局。 */

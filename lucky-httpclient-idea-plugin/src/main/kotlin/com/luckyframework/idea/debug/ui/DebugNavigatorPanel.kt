@@ -2089,6 +2089,8 @@ class DebugNavigatorPanel(
         clearLogs()
         val logWindow = openLogWindow()
         setBusy(true, "Invoking…")
+        // 执行期间清空上一次结果并展示加载动画，结果回来后覆盖
+        resultView.showLoading("Invoking method…", target.displayName)
         AppExecutorUtil.getAppExecutorService().execute {
             try {
                 val outcome = executor.invoke(target, values, jsonText)
@@ -2143,6 +2145,7 @@ class DebugNavigatorPanel(
         webServerHint = null
         startHintPanel.isVisible = false
         setBusy(true, "Starting container…")
+        resultView.showLoading("Starting container…", current.name)
         AppExecutorUtil.getAppExecutorService().execute {
             val result = try {
                 service.start(current, programArgs = DebugContainerService.programArgsFor(webServer))

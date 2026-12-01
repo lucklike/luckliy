@@ -6,9 +6,11 @@ import com.intellij.codeInsight.completion.CompletionProvider
 import com.intellij.codeInsight.completion.CompletionResultSet
 import com.intellij.codeInsight.completion.CompletionType
 import com.intellij.codeInsight.completion.InsertHandler
+import com.intellij.codeInsight.completion.PrefixMatcher
 import com.intellij.codeInsight.lookup.LookupElement
 import com.intellij.codeInsight.lookup.LookupElementBuilder
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.project.Project
 import com.intellij.patterns.PlatformPatterns
 import com.intellij.util.ProcessingContext
 import com.luckyframework.idea.debug.expr.ResultJsonModel.ArrayNode
@@ -83,8 +85,9 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
         when (site.mode) {
             SpelCompletionMode.VARIABLE -> addVariables(site, completionContext, target)
             SpelCompletionMode.ROOT -> addRoot(completionContext, target)
-            SpelCompletionMode.MEMBER -> addMembers(site, completionContext, target)
+            SpelCompletionMode.MEMBER -> addMembers(site, completionContext, parameters, target)
             SpelCompletionMode.ELEMENT -> addElementMembers(site, completionContext, target)
+            SpelCompletionMode.TYPE -> addTypes(site, parameters, target)
             else -> Unit
         }
     }
@@ -118,15 +121,93 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
         addNodeMembers(root, target)
     }
 
-    /** `.` 之后：qualifier 的字段与方法。 */
+    /**
+     * `.` 之后：qualifier 的字段与方法。
+     *
+     * qualifier 是 `T(...)` 时只看作类型引用：SpEL 通过反射访问 `Class`，
+     * 这个位置只有静态成员可用，不能再按 JSON 结构解析。
+     */
     private fun addMembers(
         site: SpelCompletionSite,
         context: ResultExpressionRegistry.Context,
+        parameters: CompletionParameters,
         target: CompletionResultSet
     ) {
         val qualifier = site.qualifier ?: return
+        val typeName = typeReferenceNameOf(qualifier)
+        if (typeName != null) {
+            addStaticMembers(typeName, parameters.originalFile.project, target)
+            return
+        }
         addNodeMembers(resolve(context, qualifier, site), target)
     }
+
+    /** `T(`、`new`、`instanceof` 之后的类型名候选。 */
+    private fun addTypes(
+        site: SpelCompletionSite,
+        parameters: CompletionParameters,
+        target: CompletionResultSet
+    ) {
+        // 插入文本与候选集都依赖已输入的包前缀，任意前缀变化都要重算：
+        // `T(java.ut` 只插入剩余部分，继续输入时光标前缀会改变替换范围
+        target.restartCompletionOnAnyPrefixChange()
+        val candidates = ResultTypeCompletion(parameters.originalFile.project)
+            .typeCandidates(site.word, site.typePrefix)
+        if (candidates.isEmpty()) {
+            return
+        }
+        // 替换范围与插入文本必须匹配：普通类型位置只替换当前单词（插入文本
+        // 总以当前输入开头，平台的包含匹配不会误伤候选）；instanceof 的右操作
+        // 数必须是完整的 `T(...)`，替换范围扩展到整段已输入的类型路径。
+        val typeTarget = if (site.wrapInTypeReference) {
+            target.withPrefixMatcher(ResultTypePrefixMatcher(site.typePrefix + site.word))
+        } else {
+            target
+        }
+        for (candidate in candidates) {
+            val insertText = if (site.wrapInTypeReference) {
+                "T(${candidate.qualifiedName})"
+            } else {
+                candidate.insertText
+            }
+            typeTarget.addElement(
+                ordered(
+                    LookupElementBuilder.create(insertText)
+                        .withPresentableText(candidate.simpleName)
+                        .withTypeText(candidate.qualifiedName, true)
+                        .withIcon(AllIcons.Nodes.Class),
+                    candidate.simpleName,
+                    LAYER_TYPE
+                )
+            )
+        }
+    }
+
+    /** `T(...)` 之后：只列静态字段与静态方法。 */
+    private fun addStaticMembers(
+        typeName: String,
+        project: Project,
+        target: CompletionResultSet
+    ) {
+        for (member in ResultTypeCompletion(project).staticMembers(typeName)) {
+            val builder = LookupElementBuilder.create(member.psi, member.name)
+            val isMethod = member.signature != null
+            val element = if (isMethod) {
+                builder.withPresentableText(member.signature ?: member.name)
+                    .withTypeText(member.typeText)
+                    .withIcon(AllIcons.Nodes.Method)
+                    .withInsertHandler(functionCallHandler)
+            } else {
+                builder.withTypeText(member.typeText)
+                    .withIcon(AllIcons.Nodes.Field)
+            }
+            target.addElement(ordered(element, member.name, if (isMethod) LAYER_METHOD else LAYER_FIELD))
+        }
+    }
+
+    /** `T(Math)` / `T( java.lang.Math )` 中提取类型名；不是类型引用时返回 null。 */
+    private fun typeReferenceNameOf(qualifier: String): String? =
+        TYPE_REFERENCE.matchEntire(qualifier.trim())?.groupValues?.get(1)
 
     /** 选择/投影方括号内的裸标识符：当前元素（`#this`）的字段与方法。 */
     private fun addElementMembers(
@@ -231,6 +312,10 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
         const val LAYER_VARIABLE = "00"
         const val LAYER_FIELD = "01"
         const val LAYER_METHOD = "02"
+        const val LAYER_TYPE = "03"
+
+        /** `T(...)` 类型引用：括号内是不含嵌套括号的类型名。 */
+        val TYPE_REFERENCE = Regex("""^T\s*\(\s*([^()]+?)\s*\)$""")
 
         /** 方法插入 `()` 并把光标放在括号内，与 Java 补全的调用体验一致。 */
         val functionCallHandler = InsertHandler<LookupElement> { context, _ ->
@@ -251,4 +336,20 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
             }
         }
     }
+}
+
+/**
+ * 只提供替换范围的类型前缀匹配器。
+ *
+ * `instanceof` 位置插入的是完整的 `T(类型)`，平台按插入文本对 lookup 做包含
+ * 匹配时会被 `T(` 前缀拦住；这里始终接受，过滤已在 [ResultTypeCompletion]
+ * 里按完整限定名完成。
+ */
+private class ResultTypePrefixMatcher(prefix: String) : PrefixMatcher(prefix) {
+
+    override fun prefixMatches(name: String): Boolean = true
+
+    override fun isStartMatch(name: String): Boolean = true
+
+    override fun cloneWithPrefix(prefix: String): PrefixMatcher = ResultTypePrefixMatcher(prefix)
 }
