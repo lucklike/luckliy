@@ -73,6 +73,7 @@ import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.HeadlessException
+import java.awt.Insets
 import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
@@ -104,6 +105,7 @@ import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
+import javax.swing.border.EmptyBorder
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
 import javax.swing.tree.DefaultMutableTreeNode
@@ -234,6 +236,9 @@ class LuckyNavigatorPanel(
     /** 已打开的调试页；容器状态变化不再自动关闭，只由标签关闭按钮释放面板。 */
     private val debugTabs = ArrayList<DebugTab>()
 
+    /** 最近一次应用到调试页的统一左缩进；-1 表示尚未测量。 */
+    private var appliedLeftInset = -1
+
     /** 一个调试页及其对应标签页。 */
     private class DebugTab(val panel: DebugNavigatorPanel) {
         /** 对应标签页；关闭与切换目标时按它定位。 */
@@ -315,9 +320,7 @@ class LuckyNavigatorPanel(
     private val containerChips = LinkedHashMap<String, ContainerChip>()
 
     /** 容器栏条目容器：多个容器横向排开，放不下时横向滚动。 */
-    private val containerBarContent = JPanel(
-        FlowLayout(FlowLayout.LEFT, JBUI.scale(CONTAINER_CHIP_GAP), 0)
-    ).apply {
+    private val containerBarContent = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
         isOpaque = false
         border = JBUI.Borders.empty(
             CONTAINER_BAR_PADDING_Y,
@@ -452,8 +455,10 @@ class LuckyNavigatorPanel(
         // 标签区宽度变化时重新判断是否需要「隐藏标签」按钮
         debugPageTabs.component.addComponentListener(
             object : ComponentAdapter() {
-                override fun componentResized(event: ComponentEvent) =
+                override fun componentResized(event: ComponentEvent) {
                     updateMoreTabsButton(debugPageTabs, debugPageTabsHost, debugMoreTabsButton, debugMoreTabsHost)
+                    applyDebugLeftInset()
+                }
             }
         )
         // 调试子标签的右键菜单：关闭系列、复制引用与跳转源码
@@ -876,7 +881,11 @@ class LuckyNavigatorPanel(
         containerChips.values.forEach { it.dispose() }
         containerBarContent.removeAll()
         containerChips.clear()
-        for (name in names) {
+        for ((index, name) in names.withIndex()) {
+            // 条目间距用 strut 提供，容器栏本身不再留白：首个条目的左边缘与调试页其它区块对齐
+            if (index > 0) {
+                containerBarContent.add(Box.createHorizontalStrut(JBUI.scale(CONTAINER_CHIP_GAP)))
+            }
             val chip = ContainerChip(name)
             containerChips[name] = chip
             containerBarContent.add(chip)
@@ -1798,9 +1807,51 @@ class LuckyNavigatorPanel(
         SwingUtilities.invokeLater {
             if (!disposed) {
                 updateMoreTabsButton(debugPageTabs, debugPageTabsHost, debugMoreTabsButton, debugMoreTabsHost)
+                // 标签布局完成后才知道 Method 标签页的真实左边缘
+                applyDebugLeftInset()
                 refreshTabActions()
             }
         }
+    }
+
+    /**
+     * 统一调试页各区块的左边缘：以第一个调试标签（Method 标签页）的实际左边缘为准。
+     *
+     * 顶部容器条目、方法展示胶囊、Args 标题与 Result/Logs 标签页共用同一缩进；
+     * 平台标签的内边距随 IDE 版本与 DPI 变化，写死像素会再次错位，因此布局完成后
+     * 读取标签组件的真实位置。
+     */
+    private fun applyDebugLeftInset() {
+        val inset = methodTabLeftInset()
+        if (inset != appliedLeftInset) {
+            appliedLeftInset = inset
+            containerBarContent.border = EmptyBorder(
+                Insets(
+                    JBUI.scale(CONTAINER_BAR_PADDING_Y),
+                    inset,
+                    JBUI.scale(CONTAINER_BAR_PADDING_Y),
+                    JBUI.scale(CONTAINER_BAR_PADDING_X)
+                )
+            )
+            containerBarContent.revalidate()
+            containerBarContent.repaint()
+        }
+        // 新建调试页与切换目标后的面板也要同步；面板内对相同缩进直接返回
+        debugTabs.forEach { it.panel.alignContentLeftTo(inset) }
+    }
+
+    /** 第一个调试标签的左边缘（相对工具窗内容原点）；标签未布局时退回默认缩进。 */
+    private fun methodTabLeftInset(): Int {
+        val fallback = JBUI.scale(DEBUG_LEFT_INSET_FALLBACK)
+        val tabs = debugPageTabs as? JBTabsImpl ?: return fallback
+        if (tabs.tabCount == 0) return fallback
+        // 平台标签实现可能随版本变化（新老 IDE 加载同一份插件），
+        // 取不到实测值时退回固定缩进而不是抛错
+        return runCatching {
+            val label = tabs.getTabLabel(tabs.getTabAt(0))
+            if (label.width <= 0) fallback
+            else SwingUtilities.convertPoint(label, 0, 0, component).x.coerceAtLeast(0)
+        }.getOrDefault(fallback)
     }
 
     /**
@@ -2850,6 +2901,9 @@ class LuckyNavigatorPanel(
 
         /** 「隐藏标签」按钮的边长（逻辑像素）。 */
         private const val MORE_TABS_BUTTON_SIZE = 20
+
+        /** 调试标签尚未完成布局时的统一左缩进回退值（逻辑像素）。 */
+        private const val DEBUG_LEFT_INSET_FALLBACK = 6
 
         /** 关闭图标兜底轮询间隔（毫秒）。 */
         private const val CLOSE_ICON_POLL_INTERVAL_MS = 1000

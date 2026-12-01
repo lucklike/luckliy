@@ -104,6 +104,7 @@ import javax.swing.JPopupMenu
 import javax.swing.JTabbedPane
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
+import javax.swing.border.EmptyBorder
 import javax.swing.event.PopupMenuEvent
 import javax.swing.event.PopupMenuListener
 import java.util.concurrent.atomic.AtomicBoolean
@@ -123,8 +124,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 关闭时通过 [onClose] 收起，不弹出独立对话框。
  *
  * 顶部是两行头部：第一行标题行（左侧当前类名，右侧收起按钮），第二行是
- * 圆角地址输入框——最左端是候选方法三角与组件/方法图标，中间展示当前维度
- * 内容，右端依次是执行与更多，签名等细节放在 tooltip。
+ * 方法展示输入条——编辑器底色 + 中性 1px 描边（不做选中态填充），圆角取
+ * 行高（两端半圆，与 Result 的 SpEL 输入条一致）；最左端是候选方法三角与
+ * 组件/方法图标，中间展示当前维度内容，右端依次是执行与更多，签名等细节
+ * 放在 tooltip。
  * 展示维度（由“更多”菜单切换、随设置持久化）：默认方法维度为方法图标 +
  * 全限定方法路径，URL 维度为 HTTP 方法徽标 + 完整地址。
  */
@@ -207,13 +210,13 @@ class DebugNavigatorPanel(
     private var headerShowsHttpMethodIcon = false
 
     /**
-     * 输入框中部：URL 维度为完整请求路径（baseUrl 灰显 + 接口 path 正常色），
+     * 胶囊中部：URL 维度为完整请求路径（baseUrl 灰显 + 接口 path 正常色），
      * 方法维度为方法全路径；没有路径信息时回退完整方法名。
      */
     private val urlLabel = RequestUrlLabel().apply {
         minimumSize = Dimension(0, 0)
         font = font.deriveFont(font.size2D + URL_FONT_DELTA)
-        foreground = INPUT_TEXT
+        foreground = UIUtil.getLabelForeground()
         toolTipText = targetTooltip()
         border = JBUI.Borders.emptyLeft(6)
     }
@@ -263,10 +266,12 @@ class DebugNavigatorPanel(
     }
 
     /**
-     * 顶部地址输入框：纯色圆角底 + 细边框，最左端是候选方法三角与组件/方法
-     * 图标，中间方法路径，右端是执行与更多；点击输入框任意位置都弹出方法候选。
+     * 顶部方法展示输入条：编辑器底色 + 中性 1px 描边，不套用选中态样式
+     * （大块选中底色会连成一片“毛玻璃”）；圆角取行高（两端半圆），与
+     * Result 的 SpEL 输入条一致；最左端是候选方法三角与组件/方法图标，
+     * 中间方法路径，右端是执行与更多；点击输入条任意位置都弹出方法候选。
      *
-     * 图标与按钮都放在输入框内部：WEST/EAST 用 [GridBagLayout] 承载，
+     * 图标与按钮都放在输入条内部：WEST/EAST 用 [GridBagLayout] 承载，
      * 内容在拉伸后的行高里垂直居中（FlowLayout 会把单行内容顶到上沿）。
      */
     private val addressPanel = object : JPanel(BorderLayout()) {
@@ -275,14 +280,12 @@ class DebugNavigatorPanel(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                val arc = JBUI.scale(INPUT_ARC).toFloat()
-                val shape = RoundRectangle2D.Float(
-                    0.5f, 0.5f, (width - 1).toFloat(), (height - 1).toFloat(), arc, arc
-                )
-                g2.color = INPUT_BACKGROUND
-                g2.fill(shape)
-                g2.color = INPUT_BORDER
-                g2.draw(shape)
+                // 圆角取面板高度，两端为半圆：与 ResultExpressionBar.inputShell 的输入条一致
+                val arc = height
+                g2.color = editorBackground()
+                g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                g2.color = JBColor.border()
+                g2.drawRoundRect(0, 0, width - 1, height - 1, arc, arc)
             } finally {
                 g2.dispose()
             }
@@ -293,7 +296,7 @@ class DebugNavigatorPanel(
         add(
             JPanel(GridBagLayout()).apply {
                 isOpaque = false
-                // 候选三角贴在输入框最左端，后面才是组件/方法图标
+                // 候选三角贴在胶囊最左端，后面才是组件/方法图标
                 add(targetMenuButton, actionSpacingConstraints(leftInset = 0))
                 add(methodIcon, actionSpacingConstraints())
             },
@@ -327,7 +330,7 @@ class DebugNavigatorPanel(
         }
     }
 
-    /** 输入框内图标与按钮的间距约束：垂直居中，与左侧相邻元素留 8px。 */
+    /** 胶囊内图标与按钮的间距约束：垂直居中，与左侧相邻元素留 8px。 */
     private fun actionSpacingConstraints(leftInset: Int = 8): GridBagConstraints = GridBagConstraints().apply {
         anchor = GridBagConstraints.CENTER
         insets = JBUI.insets(0, leftInset, 0, 0)
@@ -893,6 +896,12 @@ class DebugNavigatorPanel(
         add(argsTab, BorderLayout.WEST)
     }
 
+    /** 头部两行容器：左缩进由导航栏按 Method 标签页对齐，见 [alignContentLeftTo]。 */
+    private var headerPanel: JPanel? = null
+
+    /** 最近一次应用的内容区左缩进（设备像素）；-1 表示尚未对齐。 */
+    private var appliedLeftInset = -1
+
     /** 参数区：顶部 Args 标题，下方是表单或 JSON 编辑器卡片。 */
     private val argumentsPanel = JPanel(BorderLayout()).apply {
         add(argsHeader, BorderLayout.NORTH)
@@ -1124,7 +1133,7 @@ class DebugNavigatorPanel(
 
     internal fun targetMenuVisibleForTest(): Boolean = targetMenuButton.isVisible
 
-    /** 候选三角是否位于输入框最左端（WEST 容器的第一个组件）。 */
+    /** 候选三角是否位于胶囊最左端（WEST 容器的第一个组件）。 */
     internal fun targetMenuAtLeftEdgeForTest(): Boolean {
         val west = (addressPanel.layout as? BorderLayout)
             ?.getLayoutComponent(BorderLayout.WEST) as? JPanel ?: return false
@@ -1316,12 +1325,13 @@ class DebugNavigatorPanel(
     }
 
     private fun buildLayout() {
-        // 头部两行：上方标题行（类名 + 收起按钮），下方地址输入框（执行/更多）
+        // 头部两行：上方标题行（类名 + 收起按钮），下方方法展示胶囊（执行/更多）
         val header = JPanel(BorderLayout()).apply {
             add(titleRow, BorderLayout.NORTH)
             add(addressPanel, BorderLayout.CENTER)
-            border = JBUI.Borders.empty(4, 6, 2, 6)
+            border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
         }
+        headerPanel = header
 
         // 嵌入标签页：参数在上、结果/日志在下，分隔条可拖动。
         // 分割条按比例分配空间，布局时按实际参数行高折算比例，参数区最多露三行。
@@ -1356,6 +1366,32 @@ class DebugNavigatorPanel(
         rootPanel.add(header, BorderLayout.NORTH)
         rootPanel.add(splitter, BorderLayout.CENTER)
     }
+
+    /**
+     * 把方法展示胶囊、Args 标题与 Result/Logs 标签页的左边缘统一到 [inset]。
+     *
+     * [inset] 是导航栏按 Method 标签页实测的左缩进（设备像素）；重复传入相同值
+     * 直接返回，面板尚未构建完成时只记录，构建时按记录的缩进初始化。
+     */
+    internal fun alignContentLeftTo(inset: Int) {
+        if (inset == appliedLeftInset) {
+            return
+        }
+        appliedLeftInset = inset
+        headerPanel?.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
+        argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
+        tabs.border = EmptyBorder(Insets(0, assignedLeftInset(), 0, 0))
+        rootPanel.revalidate()
+        rootPanel.repaint()
+    }
+
+    /** 已对齐时取实测缩进，否则沿用原来的固定缩进（设备像素）。 */
+    private fun assignedLeftInset(): Int =
+        if (appliedLeftInset >= 0) appliedLeftInset else JBUI.scale(DEFAULT_CONTENT_LEFT_INSET)
+
+    /** 内容区边框：上/下/右用给定的设备像素，左侧统一对齐到当前缩进。 */
+    private fun contentLeftBorder(top: Int, bottom: Int, right: Int): EmptyBorder =
+        EmptyBorder(Insets(top, assignedLeftInset(), bottom, right))
 
     /**
      * 参数区默认高度：最多露出三行参数。
@@ -2666,19 +2702,20 @@ class DebugNavigatorPanel(
     /**
      * 地址栏路径标签：手绘 baseUrl 与 path 两段文本。
      *
-     * 不用 HTML `<font color>` 着色：部分 LaF 下会被忽略，整段变成同一颜色；
-     * 自绘还能在超出可用宽度时裁剪到标签边界，不覆盖右侧的执行/更多按钮。
+     * 两段使用同一前景色（与 Method 维度一致），分段只为拼接 baseUrl 与 path；
+     * 不用 HTML `<font color>`：部分 LaF 下会被忽略；自绘还能在超出可用宽度时
+     * 裁剪到标签边界，不覆盖右侧的执行/更多按钮。
      */
     private class RequestUrlLabel : JBLabel() {
 
-        /** 灰色显示的 baseUrl 段；为空时不绘制。 */
+        /** baseUrl 段；为空时不绘制。 */
         var baseText: String = ""
             set(value) {
                 field = value
                 repaint()
             }
 
-        /** 正常前景色的接口 path 段；为空时不绘制。 */
+        /** 接口 path 段；为空时不绘制。 */
         var pathText: String = ""
             set(value) {
                 field = value
@@ -2700,13 +2737,13 @@ class DebugNavigatorPanel(
                 var x = insets.left
                 val baseline = insets.top +
                     (height - insets.top - insets.bottom - metrics.height) / 2 + metrics.ascent
+                // 整段 URL 与 Method 维度同色，不再把 baseUrl 灰显
+                g2.color = foreground
                 if (baseText.isNotEmpty()) {
-                    g2.color = UIUtil.getLabelDisabledForeground()
                     g2.drawString(baseText, x, baseline)
                     x += metrics.stringWidth(baseText)
                 }
                 if (pathText.isNotEmpty()) {
-                    g2.color = foreground
                     g2.drawString(pathText, x, baseline)
                 }
             } finally {
@@ -2729,8 +2766,9 @@ class DebugNavigatorPanel(
         private const val WEB_SERVER_OPTION_HINT =
             "Run the embedded web server; takes effect on the next container start"
         private val MORE_OPTIONS = listOf(METHOD_PATH_OPTION, JSON_OPTION, WEB_SERVER_OPTION)
-        // 地址输入框：圆角半径、全局字号增量与方法徽标缩放
-        private const val INPUT_ARC = 15
+        // 尚未由导航栏对齐时的内容区左缩进（逻辑像素）
+        private const val DEFAULT_CONTENT_LEFT_INSET = 6
+        // 方法展示胶囊：全局字号增量与方法徽标缩放
         private const val URL_FONT_DELTA = 1f
         private const val METHOD_BADGE_SCALE = 1.3f
         // 去掉类型名的包名前缀：java.util.List<demo.User> -> List<User>
@@ -2745,12 +2783,6 @@ class DebugNavigatorPanel(
         // JSON 编辑器的虚拟文件名：扩展名决定语言与折叠构建器
         private const val JSON_EDITOR_FILE_NAME = "lucky-arguments.json"
 
-        /** 地址输入框：纯色圆角底 + 细边框，浅色主题用浅灰底。 */
-        private val INPUT_BACKGROUND = JBColor(Color(0xF7F8FA), Color(0x2B2D30))
-        private val INPUT_BORDER = JBColor(Color(0xD3D6DC), Color(0x43454A))
-
-        /** 输入框正文颜色：比普通标签灰一档，贴近只读输入框。 */
-        private val INPUT_TEXT = JBColor(Color(0x3C4043), Color(0xBCBEC4))
         // 日志由子进程持续写入；轮询间隔太长会让启动中的日志看起来卡住。
         private const val REFRESH_INTERVAL_MILLIS = 300L
 

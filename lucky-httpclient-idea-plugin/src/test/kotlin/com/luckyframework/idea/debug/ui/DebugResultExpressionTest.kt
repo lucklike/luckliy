@@ -342,6 +342,109 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test expression pills fold to half of the bar and restore when widened`() {
+        val expressions = listOf(
+            "#root.records[0].id",
+            "#root.records[0].projectName",
+            "#root.records.size()"
+        )
+        val evaluator = FakeEvaluator(
+            expressions.mapIndexed { index, expression ->
+                expression to ResultExpressionOutcome.success("${index + 1}")
+            }.toMap()
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            expressions.forEach { submit(view, it) }
+
+            // 宽屏：三条胶囊都放得进一半宽度
+            layoutExpressionBar(view, 2000)
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("宽度足够时三条胶囊全部显示", expressions, view.visibleExpressionPillsForTest())
+                assertEquals(3, view.expressionPillCountForTest())
+                assertTrue(view.hiddenExpressionPillsForTest().isEmpty())
+                assertTrue(
+                    "胶囊行只占可用宽度的一半",
+                    view.expressionPillsRowWidthForTest() <= view.expressionPillsBudgetForTest()
+                )
+            }
+
+            // 收窄：胶囊超过一半后，更早的表达式折叠到 +N
+            layoutExpressionBar(view, 500)
+            ApplicationManager.getApplication().invokeAndWait {
+                val budget = view.expressionPillsBudgetForTest()
+                assertEquals(
+                    "只保留最后一条",
+                    listOf(expressions.last()),
+                    view.visibleExpressionPillsForTest()
+                )
+                assertEquals(
+                    "更早的表达式按顺序折叠到 +N",
+                    expressions.dropLast(1),
+                    view.hiddenExpressionPillsForTest()
+                )
+                assertEquals("胶囊数 = +N + 最后一条", 2, view.expressionPillCountForTest())
+                assertTrue("胶囊行不能超出半宽预算", view.expressionPillsRowWidthForTest() <= budget)
+                assertTrue("最后一条仍然可关闭", view.lastExpressionPillClosableForTest())
+                assertTrue(
+                    "最后一条胶囊必须完整落在半宽预算内",
+                    (view.lastExpressionPillWidthForTest() ?: Int.MAX_VALUE) <= budget
+                )
+            }
+
+            // 再拉宽：折叠数回落，三条重新出现
+            layoutExpressionBar(view, 2000)
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("拉宽后折叠数回落", expressions, view.visibleExpressionPillsForTest())
+                assertTrue(view.hiddenExpressionPillsForTest().isEmpty())
+                assertEquals(3, view.expressionPillCountForTest())
+                assertEquals(
+                    "宽度恢复后不再按像素截断",
+                    expressions.last(),
+                    view.lastExpressionPillTextForTest()
+                )
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test single overwide expression is truncated to the half width budget`() {
+        val longExpression =
+            "normalBMI.split('-').![#this.trim()].![T(Double).parseDouble(#this)]"
+        val evaluator = FakeEvaluator(
+            mapOf(longExpression to ResultExpressionOutcome.success("18.5"))
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            submit(view, longExpression)
+            layoutExpressionBar(view, 400)
+            ApplicationManager.getApplication().invokeAndWait {
+                val budget = view.expressionPillsBudgetForTest()
+                assertEquals(
+                    "单条超宽表达式仍保留在胶囊行",
+                    listOf(longExpression),
+                    view.visibleExpressionPillsForTest()
+                )
+                assertTrue("胶囊行不能超出半宽预算", view.expressionPillsRowWidthForTest() <= budget)
+                assertTrue(
+                    "最后一条胶囊必须完整落在半宽预算内",
+                    (view.lastExpressionPillWidthForTest() ?: Int.MAX_VALUE) <= budget
+                )
+                val text = view.lastExpressionPillTextForTest()
+                assertNotNull("胶囊文本应可读取", text)
+                assertTrue("超宽表达式按像素省略，实际：$text", text!!.endsWith("..."))
+                assertTrue("截断后的文本应短于完整表达式", text.length < longExpression.length)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test highlighter survives continuous typing`() {
         // 直接构造编辑器与高亮器：不依赖 EditorTextField 挂到窗口后的延迟初始化
         var created: Editor? = null
@@ -718,6 +821,19 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
             component.doLayout()
             component.components.forEach { layoutDeep(it) }
         }
+    }
+
+    /**
+     * 按给定宽度完成一次整页布局：宽度变化后胶囊行按半宽预算重新折叠。
+     *
+     * 组件尺寸变化事件（componentResized）是异步投递的，必须把事件队列一并清空，
+     * 否则重新折叠不会发生。
+     */
+    private fun layoutExpressionBar(view: DebugResultView, width: Int) {
+        ApplicationManager.getApplication().invokeAndWait {
+            layoutDeep(view.component.apply { setSize(JBUI.scale(width), JBUI.scale(460)) })
+        }
+        PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
     }
 
     private fun showJson(view: DebugResultView) {

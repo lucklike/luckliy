@@ -39,6 +39,8 @@ import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.RenderingHints
 import java.awt.event.ActionEvent
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
@@ -66,6 +68,9 @@ import javax.swing.ScrollPaneConstants
  *
  * 输入结构检查复用注解 SpEL 的 [com.luckyframework.idea.spel.lexer.SpelSyntaxParser]，
  * 错误直接显示在输入框下方；空表达式等提交校验仍通过 [onError] 上报，由视图统一弹窗提示。
+ *
+ * 胶囊行按可用宽度折叠：只显示放得下的尾部若干条，更早的表达式收进 `+N` 只读列表；
+ * 单条本身超出可用宽度时在胶囊内按像素省略，保证最后一条（唯一可关闭/可编辑）始终可见。
  */
 internal class ResultExpressionBar(
     private val project: Project,
@@ -86,12 +91,18 @@ internal class ResultExpressionBar(
     /** 当前编辑器上的高亮；编辑器重建时替换。 */
     private var highlighter: ResultExpressionHighlighter? = null
 
-    private val pillsPanel = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+    private val pillsPanel = JPanel(FlowLayout(FlowLayout.LEFT, PILL_GAP, 0)).apply {
         isOpaque = false
         isVisible = false
     }
 
     private val applied = ArrayList<String>()
+
+    /** 当前宽度下的折叠方案：显示尾部几条、折叠几条、最后一条的文本宽度上限。 */
+    private var pillPlan = PillPlan(emptyList(), 0, null)
+
+    /** 胶囊完整宽度缓存：key 为（表达式，是否可关闭）；宽度只与字体相关，可反复复用。 */
+    private val pillWidthCache = HashMap<Pair<String, Boolean>, Int>()
 
     /** 输入结构检查的最新结果；null 表示没有错误。 */
     private var syntaxError: String? = null
@@ -244,7 +255,7 @@ internal class ResultExpressionBar(
                 gridx = 0
                 gridy = 0
                 anchor = GridBagConstraints.WEST
-                insets = JBUI.insets(0, 0, 0, 4)
+                insets = JBUI.insets(0, 0, 0, PILL_ROW_INSET)
             }
         )
         inputShell.add(
@@ -259,6 +270,10 @@ internal class ResultExpressionBar(
         )
         add(inputShell, BorderLayout.CENTER)
         add(syntaxLabel, BorderLayout.SOUTH)
+        // 可用宽度决定显示几条胶囊：尺寸变化后重新折叠，方案不变时内部直接返回
+        inputShell.addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(event: ComponentEvent) = rebuildPills()
+        })
         inputField.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) = refreshSyntaxError()
         })
@@ -364,6 +379,25 @@ internal class ResultExpressionBar(
 
     internal fun pillCountForTest(): Int = pillsPanel.componentCount
 
+    /** 当前宽度下直接显示的表达式（不含 `+N` 折叠提示）。 */
+    internal fun visiblePillsForTest(): List<String> = pillPlan.shown
+
+    /** 胶囊行可用的像素宽度；首次布局前为 -1。 */
+    internal fun pillsBudgetForTest(): Int = pillsBudget()
+
+    /** 胶囊行向布局请求的宽度：超过可用宽度就会被圆角壳裁掉。 */
+    internal fun pillsRowWidthForTest(): Int = pillsPanel.preferredSize.width
+
+    /** 最后一条胶囊实际显示的文本：超宽时已按像素省略。 */
+    internal fun lastPillTextForTest(): String? = lastPill()?.displayText
+
+    internal fun lastPillWidthForTest(): Int? = lastPill()?.preferredSize?.width
+
+    internal fun lastPillClosableForTest(): Boolean = lastPill()?.closable == true
+
+    private fun lastPill(): ExpressionPill? =
+        pillsPanel.components.lastOrNull() as? ExpressionPill
+
     /** 点击 `+N` 会弹出的表达式；与 [showHiddenPills] 使用同一份数据。 */
     internal fun hiddenPillsForTest(): List<String> = hiddenExpressions()
 
@@ -458,26 +492,37 @@ internal class ResultExpressionBar(
         }
     }
 
+    /**
+     * 按当前宽度重新折叠胶囊。
+     *
+     * 方案不变时直接返回：拖动分隔条时宽度连续变化，不会反复重建组件，
+     * 也避免 `revalidate` 与 `componentResized` 互相触发。
+     */
     private fun rebuildPills() {
+        val plan = planPills(pillsBudget())
+        if (plan == pillPlan && pillsPanel.componentCount > 0) {
+            return
+        }
+        pillPlan = plan
         pillsPanel.removeAll()
         if (applied.isEmpty()) {
             pillsPanel.isVisible = false
         } else {
             pillsPanel.isVisible = true
-            val hidden = hiddenExpressions().size
-            if (hidden > 0) {
-                pillsPanel.add(summaryPill(hidden))
+            if (plan.hidden > 0) {
+                pillsPanel.add(summaryPill(plan.hidden))
             }
-            val shown = if (hidden > 0) applied.takeLast(MAX_PILLS) else applied
-            shown.forEachIndexed { index, expression ->
-                // 只有最后一条能编辑：前面的结果被后续表达式依赖，单独取回会让栈错位
+            plan.shown.forEachIndexed { index, expression ->
+                // 只有最后一条能编辑/关闭：前面的结果被后续表达式依赖，单独取回会让栈错位
+                val last = index == plan.shown.lastIndex
                 pillsPanel.add(
                     ExpressionPill(
                         expression = expression,
                         font = pillFont,
-                        closable = index == shown.lastIndex,
+                        closable = last,
                         onClose = onRemoveLast,
-                        onEdit = if (index == shown.lastIndex) onEditLast else null
+                        onEdit = if (last) onEditLast else null,
+                        textWidthLimit = if (last) plan.lastTextLimit else null
                     )
                 )
             }
@@ -486,8 +531,103 @@ internal class ResultExpressionBar(
         pillsPanel.repaint()
     }
 
+    /** 当前宽度下的折叠方案。 */
+    private data class PillPlan(
+        /** 直接显示的尾部表达式，按应用顺序。 */
+        val shown: List<String>,
+        /** 折叠进 `+N` 的条数。 */
+        val hidden: Int,
+        /** 最后一条胶囊的文本宽度上限（像素）；null 表示不需要按像素截断。 */
+        val lastTextLimit: Int?
+    )
+
+    /**
+     * 计算折叠方案：从最后一条往前累计宽度，装不下时把更早的表达式折叠。
+     *
+     * [budget] 为胶囊行可用的像素宽度；负数表示首次布局前宽度未知，
+     * 先按固定条数折叠，等 `componentResized` 再校正。
+     */
+    private fun planPills(budget: Int): PillPlan {
+        if (applied.isEmpty()) {
+            return PillPlan(emptyList(), 0, null)
+        }
+        if (budget < 0) {
+            val shown = applied.takeLast(MAX_PILLS)
+            return PillPlan(shown, applied.size - shown.size, null)
+        }
+        for (count in applied.size downTo 1) {
+            if (pillRowWidth(count) <= budget) {
+                return PillPlan(applied.takeLast(count), applied.size - count, null)
+            }
+        }
+        // 一条也放不下：保留最后一条，按剩余宽度对它做像素级省略
+        val hidden = applied.size - 1
+        val summary = if (hidden > 0) summaryPillWidth(hidden) else 0
+        val components = if (hidden > 0) 2 else 1
+        val available = budget - summary - PILL_GAP * (components + 1)
+        val measuring = ExpressionPill(
+            expression = applied.last(),
+            font = pillFont,
+            closable = true,
+            onClose = {}
+        )
+        val overflow = measuring.preferredSize.width - available
+        return PillPlan(
+            shown = listOf(applied.last()),
+            hidden = hidden,
+            lastTextLimit = (measuring.textWidth - overflow).coerceAtLeast(0)
+        )
+    }
+
+    /** 显示最后 [count] 条时胶囊行的自然宽度；与 FlowLayout 的算法保持一致。 */
+    private fun pillRowWidth(count: Int): Int {
+        val hidden = applied.size - count
+        val components = count + if (hidden > 0) 1 else 0
+        var width = PILL_GAP * (components + 1)
+        if (hidden > 0) {
+            width += summaryPillWidth(hidden)
+        }
+        for (index in applied.size - count until applied.size) {
+            width += pillWidth(applied[index], closable = index == applied.lastIndex)
+        }
+        return width
+    }
+
+    private fun pillWidth(expression: String, closable: Boolean): Int =
+        pillWidthCache.getOrPut(expression to closable) {
+            ExpressionPill(
+                expression = expression,
+                font = pillFont,
+                closable = closable,
+                onClose = {}
+            ).preferredSize.width
+        }
+
+    private fun summaryPillWidth(hidden: Int): Int = summaryPill(hidden).preferredSize.width
+
+    /**
+     * 胶囊行可用的像素宽度：圆角壳内容宽度的一半。
+     *
+     * 胶囊总宽超过一半后，更早的表达式折叠进 `+N`，另一半留给输入框；
+     * 输入框宽度变化时按同一规则重新计算能显示几条。
+     *
+     * 负数表示宽度未知（首次布局前），此时退回固定条数折叠。
+     */
+    private fun pillsBudget(): Int {
+        val width = inputShell.width
+        if (width <= 0) {
+            return -1
+        }
+        val insets = inputShell.insets
+        val content = width - insets.left - insets.right - PILL_ROW_INSET
+        return (content / 2).coerceAtLeast(0)
+    }
+
     /** 被 `+N` 折叠的表达式：按应用顺序排列，只用于回看。 */
-    private fun hiddenExpressions(): List<String> = applied.dropLast(MAX_PILLS)
+    private fun hiddenExpressions(): List<String> {
+        val hidden = applied.size - pillPlan.shown.size
+        return if (hidden <= 0) emptyList() else applied.take(hidden)
+    }
 
     /**
      * 折叠提示胶囊：点击弹出被折叠的表达式列表。
@@ -603,6 +743,7 @@ internal class ResultExpressionBar(
         const val FILE_PREFIX = "lucky-result-expression-"
         const val ENTER_ACTION = "lucky.result.expression.apply"
         const val ENTER_INSTALLED = "lucky.result.expression.enter.installed"
+        /** 宽度未知（首次布局前）时的回退条数；正常布局后由可用宽度决定。 */
         const val MAX_PILLS = 3
         const val MAX_SYNTAX_CHARS = 120
         val COUNTER = AtomicInteger()
@@ -611,22 +752,42 @@ internal class ResultExpressionBar(
 
 /**
  * 一条已应用的表达式胶囊：圆角底色 + 按 SpEL 词法着色的表达式，最后一条可关闭。
+ *
+ * [textWidthLimit] 不为 null 时按像素上限截断文本（单条胶囊超出可用宽度），
+ * tooltip 始终保留完整表达式。
  */
 private class ExpressionPill(
-    expression: String,
+    private val expression: String,
     font: Font,
-    closable: Boolean,
+    /** 是否最后一条：只有最后一条能关闭、能双击编辑。 */
+    val closable: Boolean,
     onClose: () -> Unit,
-    onEdit: (() -> Unit)? = null
-) : JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), 0)) {
+    onEdit: (() -> Unit)? = null,
+    /** 文本可用的像素宽度；null 表示只按字符数截断。 */
+    textWidthLimit: Int? = null
+) : JPanel(FlowLayout(FlowLayout.LEFT, PILL_GAP, 0)) {
+
+    private val textLabel = SimpleColoredComponent()
+
+    /** 胶囊里实际显示的文本；超宽时已按像素省略。 */
+    val displayText: String
+
+    /** 文本自然宽度：计算折叠方案时用来推算截断量。 */
+    val textWidth: Int get() = textLabel.preferredSize.width
 
     init {
         isOpaque = false
         border = JBUI.Borders.empty(3, 8, 3, 8)
         toolTipText = if (onEdit == null) expression else "Double-click to edit: $expression"
-        val textLabel = highlightedExpression(expression, font).apply {
-            toolTipText = this@ExpressionPill.toolTipText
-        }
+        textLabel.isOpaque = false
+        displayText = updateHighlightedExpression(
+            textLabel,
+            expression,
+            font,
+            EXPRESSION_MAX_CHARS,
+            maxWidth = textWidthLimit
+        )
+        textLabel.toolTipText = toolTipText
         add(textLabel)
         if (onEdit != null) {
             // 文字组件在胶囊上层，Swing 的鼠标事件不会冒泡到父容器，
@@ -671,37 +832,72 @@ private class ExpressionPill(
     }
 }
 
-/** 胶囊内表达式：截断后按 token 着色，颜色取自 SpEL 高亮键。 */
-private fun highlightedExpression(expression: String, font: Font): SimpleColoredComponent =
-    SimpleColoredComponent().apply {
-        isOpaque = false
-        updateHighlightedExpression(this, expression, font, EXPRESSION_MAX_CHARS)
-    }
-
 /**
- * 刷新表达式富文本：清空旧分段后按 token 重新着色。
+ * 刷新表达式富文本：清空旧分段后按 token 重新着色，返回实际显示的文本。
  *
- * 胶囊与折叠列表共用同一套分段逻辑，[prefix] 是列表项的序号前缀。
+ * 先按 [maxChars] 限制字符数，再在 [maxWidth] 不为 null 时按像素截断。
  */
 private fun updateHighlightedExpression(
     text: SimpleColoredComponent,
     expression: String,
     font: Font,
     maxChars: Int,
-    prefix: String? = null
-) {
+    maxWidth: Int? = null
+): String {
     text.clear()
     text.font = font
-    if (prefix != null) {
-        text.append(prefix, SimpleTextAttributes.GRAYED_ATTRIBUTES)
-    }
-    val display = StringUtil.shortenTextWithEllipsis(expression, maxChars, 0)
+    val shortened = StringUtil.shortenTextWithEllipsis(expression, maxChars, 0)
+    val display = if (maxWidth == null) shortened else shortenToWidth(shortened, font, maxWidth)
     for (span in ResultExpressionTokens.spansOf(display)) {
         text.append(
             display.substring(span.range.startOffset, span.range.endOffset),
             expressionAttributes(span.key)
         )
     }
+    return display
+}
+
+/**
+ * 按像素宽度截断表达式：二分查找能放下的最长前缀，末尾用省略号。
+ *
+ * 只在单条胶囊本身就超出可用宽度时使用；完整表达式仍保留在 tooltip
+ * 与 `+N` 折叠列表里。
+ */
+private fun shortenToWidth(expression: String, font: Font, maxWidth: Int): String {
+    if (maxWidth <= 0) {
+        return PIXEL_ELLIPSIS
+    }
+    if (measureExpressionWidth(expression, font) <= maxWidth) {
+        return expression
+    }
+    var low = 1
+    var high = expression.length - 1
+    var best = PIXEL_ELLIPSIS
+    while (low <= high) {
+        val mid = (low + high) ushr 1
+        val candidate = StringUtil.shortenTextWithEllipsis(expression, mid, 0)
+        if (measureExpressionWidth(candidate, font) <= maxWidth) {
+            best = candidate
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return best
+}
+
+/** 与胶囊渲染一致的宽度测量：按 token 着色后取自然宽度。 */
+private fun measureExpressionWidth(expression: String, font: Font): Int {
+    val component = SimpleColoredComponent()
+    component.isOpaque = false
+    component.font = font
+    for (span in ResultExpressionTokens.spansOf(expression)) {
+        component.append(
+            expression.substring(span.range.startOffset, span.range.endOffset),
+            expressionAttributes(span.key)
+        )
+    }
+    return component.preferredSize.width
 }
 
 /**
@@ -918,6 +1114,15 @@ private fun expressionAttributes(key: com.intellij.openapi.editor.colors.TextAtt
 }
 
 private const val EXPRESSION_MAX_CHARS = 40
+
+/** 单条胶囊按像素截断时的省略号；与 StringUtil 的截断格式一致。 */
+private const val PIXEL_ELLIPSIS = "..."
+
+/** 胶囊之间的水平间距：胶囊行与胶囊内部的 FlowLayout 共用。 */
+private val PILL_GAP = JBUI.scale(4)
+
+/** 胶囊行右侧与输入框之间的间距。 */
+private val PILL_ROW_INSET = JBUI.scale(4)
 
 /** 弹窗内胶囊的宽度上限：超过后换行，不再出现横向滚动条。 */
 private val MAX_POPUP_TEXT_WIDTH = JBUI.scale(360)

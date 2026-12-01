@@ -1927,6 +1927,23 @@ internal class DebugResultView(
     /** 点击 `+N` 时展示的被折叠表达式；只读列表。 */
     internal fun hiddenExpressionPillsForTest(): List<String> = expressionBar.hiddenPillsForTest()
 
+    /** 当前宽度下直接显示的胶囊表达式；不含 `+N`。 */
+    internal fun visibleExpressionPillsForTest(): List<String> = expressionBar.visiblePillsForTest()
+
+    /** 胶囊行可用的像素宽度：圆角壳内容宽度的一半。 */
+    internal fun expressionPillsBudgetForTest(): Int = expressionBar.pillsBudgetForTest()
+
+    /** 胶囊行请求的宽度：超过可用宽度就会被裁掉。 */
+    internal fun expressionPillsRowWidthForTest(): Int = expressionBar.pillsRowWidthForTest()
+
+    /** 最后一条胶囊实际显示的文本；超宽时已按像素省略。 */
+    internal fun lastExpressionPillTextForTest(): String? = expressionBar.lastPillTextForTest()
+
+    internal fun lastExpressionPillWidthForTest(): Int? = expressionBar.lastPillWidthForTest()
+
+    internal fun lastExpressionPillClosableForTest(): Boolean =
+        expressionBar.lastPillClosableForTest()
+
     /** 双击第 [index] 个胶囊；只有最后一个挂了编辑监听。 */
     internal fun doubleClickExpressionPillForTest(index: Int) =
         expressionBar.doubleClickPillForTest(index)
