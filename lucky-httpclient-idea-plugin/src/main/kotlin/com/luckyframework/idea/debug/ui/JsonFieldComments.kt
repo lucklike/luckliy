@@ -182,7 +182,13 @@ internal object JsonFieldComments {
     /** 编辑器上是否已挂着本功能的注释 inlay，用于关闭态快速跳过。 */
     private val COMMENTS_INSTALLED = Key.create<Boolean>("lucky.json.fieldComments.installed")
 
-    /** `[#]` 图标：颜色与平台工具栏图标一致，选中态背景由平台 ActionButton 提供。 */
+    /**
+     * `[#]` 图标：颜色与平台工具栏图标一致，选中态背景由平台 ActionButton 提供。
+     *
+     * 三段分开绘制并按墨水宽度排布：`[` 的字形在字符格里靠右、`]` 靠左，
+     * 直接写 `"[#]"` 会让 `#` 在方括号之间偏左；`#` 比方括号矮，
+     * 垂直中心也要对齐画布中线。
+     */
     private object CommentToggleIcon : Icon {
 
         /** 深色主题中灰、浅色主题中灰，整体比平台图标更柔和（图三取值）。 */
@@ -201,11 +207,34 @@ internal object JsonFieldComments {
                 )
                 g2.font = Font(Font.SANS_SERIF, Font.BOLD, JBUI.scale(10))
                 g2.color = FOREGROUND
-                val text = "[#]"
-                val metrics = g2.fontMetrics
-                val tx = x + (iconWidth - metrics.stringWidth(text)) / 2
-                val ty = y + (iconHeight - metrics.height) / 2 + metrics.ascent
-                g2.drawString(text, tx, ty)
+                val frc = g2.fontRenderContext
+                val leftGlyph = g2.font.createGlyphVector(frc, "[")
+                val hashGlyph = g2.font.createGlyphVector(frc, "#")
+                val rightGlyph = g2.font.createGlyphVector(frc, "]")
+                val leftBounds = leftGlyph.getPixelBounds(frc, 0f, 0f)
+                val hashBounds = hashGlyph.getPixelBounds(frc, 0f, 0f)
+                val rightBounds = rightGlyph.getPixelBounds(frc, 0f, 0f)
+                val gap = JBUI.scale(0.6f)
+                val total = leftBounds.width + gap + hashBounds.width + gap + rightBounds.width
+                val centerY = iconHeight / 2f
+                var cursor = (iconWidth - total) / 2f
+                g2.drawGlyphVector(
+                    leftGlyph,
+                    x + cursor - leftBounds.x,
+                    y + centerY - leftBounds.height / 2f - leftBounds.y
+                )
+                cursor += leftBounds.width + gap
+                g2.drawGlyphVector(
+                    hashGlyph,
+                    x + cursor - hashBounds.x,
+                    y + centerY - hashBounds.height / 2f - hashBounds.y
+                )
+                cursor += hashBounds.width + gap
+                g2.drawGlyphVector(
+                    rightGlyph,
+                    x + cursor - rightBounds.x,
+                    y + centerY - rightBounds.height / 2f - rightBounds.y
+                )
             } finally {
                 g2.dispose()
             }

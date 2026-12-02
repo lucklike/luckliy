@@ -3,6 +3,7 @@ package com.luckyframework.idea.debug.invoke
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
@@ -26,6 +27,9 @@ object DebugArgumentCodec {
                 throw CodecException("参数 ${parameter.name} 暂不支持：${parameter.unsupportedReason ?: "类型不支持"}")
             }
             val text = values[parameter.name]
+            if (parameter.kind == DebugParameterKind.CODE && text.isNullOrBlank()) {
+                throw CodecException("参数 ${parameter.name} 需要 Java 代码，请在 Label 模式中填写")
+            }
             if (text.isNullOrBlank()) {
                 if (parameter.required && parameter.kind != DebugParameterKind.STRING) {
                     throw CodecException("参数 ${parameter.name} 不能为空")
@@ -41,6 +45,9 @@ object DebugArgumentCodec {
     }
 
     fun encodeJson(text: String, parameters: List<DebugParameter>): JsonArray {
+        parameters.firstOrNull { it.kind == DebugParameterKind.CODE }?.let {
+            throw CodecException("参数 ${it.name} 是 Java 代码参数，请在 Label 模式中填写")
+        }
         val element = parseJson(text, null)
         if (element.isJsonArray) {
             return encodeByPosition(element.asJsonArray, parameters)
@@ -66,11 +73,12 @@ object DebugArgumentCodec {
         DebugParameterKind.CHAR -> "a"
         DebugParameterKind.ENUM -> parameter.enumConstants.firstOrNull() ?: "ENUM_CONSTANT"
         DebugParameterKind.FILE -> "C:\\path\\to\\file"
-        DebugParameterKind.BYTES -> "Base64 文本或本地文件"
+        DebugParameterKind.BYTES -> "Base64 text or a local file"
         DebugParameterKind.LIST -> "[1, 2, 3]"
         DebugParameterKind.MAP -> "{\"key\": \"value\"}"
         DebugParameterKind.OBJECT -> "{\"field\": \"value\"}"
-        DebugParameterKind.UNSUPPORTED -> parameter.unsupportedReason ?: "类型不支持"
+        DebugParameterKind.CODE -> "Java code (Label mode)"
+        DebugParameterKind.UNSUPPORTED -> parameter.unsupportedReason ?: "unsupported type"
     }
 
     /**
@@ -92,7 +100,184 @@ object DebugArgumentCodec {
     fun formTemplateOf(parameter: DebugParameter): String = when (parameter.kind) {
         DebugParameterKind.LIST -> renderList(parameter.element, "", true)
         DebugParameterKind.MAP, DebugParameterKind.OBJECT -> "{}"
+        DebugParameterKind.CODE -> ""
         else -> exampleOf(parameter)
+    }
+
+    /**
+     * Label 模式单个参数的初始 JSON 值。
+     *
+     * 与整段 JSON 模板共用同一套渲染：对象/列表展开字段骨架，
+     * 字符串给空串、数字给 0、布尔给 false，保证编辑器内容始终是合法 JSON。
+     */
+    fun labelTemplateOf(parameter: DebugParameter): String = renderValue(parameter, "", false)
+
+    /**
+     * 表单值 → Label 编辑器文本。
+     *
+     * 字符串类参数补 JSON 引号，容器与数字/布尔直接沿用表单文本；
+     * 编辑器因此始终显示带语法高亮的合法 JSON。
+     */
+    fun labelTextOfFormValue(parameter: DebugParameter, formValue: String): String =
+        when (parameter.kind) {
+            DebugParameterKind.STRING,
+            DebugParameterKind.CHAR,
+            DebugParameterKind.ENUM,
+            DebugParameterKind.FILE,
+            DebugParameterKind.BYTES -> quote(formValue)
+            else -> formValue
+        }
+
+    /**
+     * Label 编辑器文本 → 表单值：容器保留 JSON 文本，标量取字面量文本。
+     *
+     * 编辑器内容按 JSON 解析；不是合法 JSON 时抛 [CodecException]，
+     * 由执行入口统一提示，与表单字段错误同一套文案。
+     */
+    fun formValueOfLabelText(parameter: DebugParameter, labelText: String): String {
+        // Java 代码不是 JSON，原样保留缩进与注释，由 launcher 直接编译
+        if (parameter.kind == DebugParameterKind.CODE) {
+            return labelText
+        }
+        val text = labelText.trim()
+        if (text.isEmpty()) {
+            return ""
+        }
+        val element = parseJson(text, parameter)
+        if (element.isJsonNull) {
+            return ""
+        }
+        return when (parameter.kind) {
+            DebugParameterKind.LIST,
+            DebugParameterKind.MAP,
+            DebugParameterKind.OBJECT -> element.toString()
+            else -> if (element.isJsonPrimitive) {
+                element.asString
+            } else {
+                throw CodecException("参数 ${parameter.name} 必须是标量值")
+            }
+        }
+    }
+
+    /**
+     * 从整段 JSON 里取某个参数的值，格式化后作为 Label 编辑器的初始文本。
+     * 文本为空、不是 JSON 对象或缺少该参数时返回 null。
+     */
+    fun labelTextOfJsonValue(parameter: DebugParameter, jsonText: String): String? {
+        // Java 代码参数不出现在 JSON 模板里，始终使用代码骨架
+        if (parameter.kind == DebugParameterKind.CODE || jsonText.isBlank()) {
+            return null
+        }
+        val root = runCatching { JsonParser.parseString(stripComments(jsonText)) }.getOrNull()
+            ?: return null
+        if (!root.isJsonObject) {
+            return null
+        }
+        val value = root.asJsonObject.get(parameter.name) ?: return null
+        if (value.isJsonNull) {
+            return null
+        }
+        return SAMPLE_GSON.toJson(value)
+    }
+
+    /**
+     * 整段 JSON → 表单值：按参数名（数组按位置）取同名值。
+     *
+     * 容器保留 JSON 文本，标量取字面量文本，可直接写回表单控件；
+     * 文本为空、不是合法 JSON 或缺少某个参数时，该参数不出现在结果里，
+     * 切换模式时也就不会覆盖目标模式已有的内容。
+     */
+    fun formValuesOfJsonText(parameters: List<DebugParameter>, jsonText: String): Map<String, String> {
+        if (jsonText.isBlank()) {
+            return emptyMap()
+        }
+        val root = runCatching { JsonParser.parseString(stripComments(jsonText)) }.getOrNull()
+            ?: return emptyMap()
+        return when {
+            root.isJsonObject -> parameters
+                .filter { it.kind != DebugParameterKind.CODE }
+                .mapNotNull { parameter ->
+                    val value = root.asJsonObject.get(parameter.name)?.takeIf { !it.isJsonNull }
+                    value?.let { parameter.name to formTextOf(it) }
+                }.toMap()
+
+            root.isJsonArray && root.asJsonArray.size() == parameters.size ->
+                parameters.mapIndexedNotNull { index, parameter ->
+                    if (parameter.kind == DebugParameterKind.CODE) {
+                        return@mapIndexedNotNull null
+                    }
+                    val value = root.asJsonArray[index]?.takeIf { !it.isJsonNull }
+                    value?.let { parameter.name to formTextOf(it) }
+                }.toMap()
+
+            else -> emptyMap()
+        }
+    }
+
+    /**
+     * 表单值 → 整段 JSON：以 [baseJson] 为底，按参数名写回用户输入。
+     *
+     * 字符串类参数补引号，数字/布尔按字面量写入，容器按 JSON 解析；
+     * 空值只在底稿已有该键时清理，底稿里没有的键保持原样，
+     * 因此未输入过的参数（以及手写注释）不会被模式切换冲掉。
+     */
+    fun jsonTextWithFormValues(
+        parameters: List<DebugParameter>,
+        values: Map<String, String>,
+        baseJson: String
+    ): String {
+        val base = runCatching { JsonParser.parseString(stripComments(baseJson)) }.getOrNull()
+        if (base != null && base.isJsonArray && base.asJsonArray.size() == parameters.size) {
+            val array = base.asJsonArray.deepCopy()
+            parameters.forEachIndexed { index, parameter ->
+                if (parameter.kind == DebugParameterKind.CODE) {
+                    return@forEachIndexed
+                }
+                values[parameter.name]?.let { array.set(index, elementOfFormValue(parameter, it)) }
+            }
+            return if (array == base) baseJson else SAMPLE_GSON.toJson(array)
+        }
+        val root = base?.takeIf { it.isJsonObject }?.asJsonObject?.deepCopy() ?: JsonObject()
+        for (parameter in parameters) {
+            // Java 代码参数不进入 JSON：切换模式时不能把代码写进 JSON 文本
+            if (parameter.kind == DebugParameterKind.CODE) {
+                continue
+            }
+            val text = values[parameter.name] ?: continue
+            if (text.isBlank()) {
+                if (root.has(parameter.name)) {
+                    if (isTextKind(parameter)) {
+                        root.add(parameter.name, JsonPrimitive(""))
+                    } else {
+                        root.remove(parameter.name)
+                    }
+                }
+                continue
+            }
+            root.add(parameter.name, elementOfFormValue(parameter, text))
+        }
+        return if (base != null && root == base) baseJson else SAMPLE_GSON.toJson(root)
+    }
+
+    private fun formTextOf(element: JsonElement): String =
+        if (element.isJsonPrimitive) element.asString else element.toString()
+
+    /** 字符串类参数在 JSON 里是带引号的文本，其余类型按字面量解析。 */
+    private fun isTextKind(parameter: DebugParameter): Boolean = when (parameter.kind) {
+        DebugParameterKind.STRING,
+        DebugParameterKind.CHAR,
+        DebugParameterKind.ENUM,
+        DebugParameterKind.FILE,
+        DebugParameterKind.BYTES -> true
+        else -> false
+    }
+
+    /** 表单文本 → JSON 元素：容器与数字/布尔按字面量解析，解析失败时退化为字符串。 */
+    private fun elementOfFormValue(parameter: DebugParameter, text: String): JsonElement = when {
+        isTextKind(parameter) -> JsonPrimitive(text)
+        text.isBlank() -> JsonNull.INSTANCE
+        else -> runCatching { JsonParser.parseString(stripComments(text)) }.getOrNull()
+            ?: JsonPrimitive(text)
     }
 
     private fun renderObject(
@@ -136,6 +321,7 @@ object DebugArgumentCodec {
         DebugParameterKind.MAP -> "{}"
         DebugParameterKind.OBJECT ->
             if (parameter.fields.isEmpty()) "{}" else renderObject(parameter.fields, indent, withComments)
+        DebugParameterKind.CODE -> "null"
         DebugParameterKind.UNSUPPORTED -> "null"
     }
 
@@ -186,6 +372,9 @@ object DebugArgumentCodec {
         DebugParameterKind.LIST -> parseContainer(text, parameter, array = true)
         DebugParameterKind.MAP -> parseContainer(text, parameter, array = false)
         DebugParameterKind.OBJECT -> parseContainer(text, parameter, array = false)
+        DebugParameterKind.CODE -> throw CodecException(
+            "参数 ${parameter.name} 是 Java 代码参数，请在 Label 模式中填写"
+        )
         DebugParameterKind.UNSUPPORTED -> throw CodecException(
             "参数 ${parameter.name} 暂不支持：${parameter.unsupportedReason ?: "类型不支持"}"
         )
@@ -240,6 +429,7 @@ object DebugArgumentCodec {
 
     private fun encodeText(text: String, parameter: DebugParameter): JsonObject =
         when (parameter.kind) {
+            DebugParameterKind.CODE -> DebugCodeArguments.javaNode(text)
             DebugParameterKind.STRING -> stringNode(text)
             DebugParameterKind.BOOLEAN -> booleanNode(text)
             DebugParameterKind.INT -> intNode(text)
@@ -278,6 +468,9 @@ object DebugArgumentCodec {
             DebugParameterKind.LIST -> listNode(element)
             DebugParameterKind.MAP -> mapNode(element)
             DebugParameterKind.OBJECT -> objectJsonNode(element)
+            DebugParameterKind.CODE -> throw CodecException(
+                "参数 ${parameter.name} 是 Java 代码参数，请在 Label 模式中填写"
+            )
             DebugParameterKind.UNSUPPORTED -> throw CodecException(
                 "参数 ${parameter.name} 暂不支持：${parameter.unsupportedReason ?: "类型不支持"}"
             )

@@ -1,8 +1,10 @@
 package com.luckyframework.idea.debug.ui
 
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import com.intellij.icons.AllIcons
+import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.json.JsonFileType
 import com.intellij.json.editor.folding.JsonFoldingBuilder
 import com.intellij.json.psi.JsonFile
@@ -16,6 +18,7 @@ import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.ScrollType
 import com.intellij.openapi.editor.colors.CodeInsightColors
@@ -27,6 +30,9 @@ import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
+import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileTypes.FileType
+import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
@@ -35,6 +41,7 @@ import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiErrorElement
 import com.intellij.psi.PsiFile
@@ -58,6 +65,7 @@ import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.invoke.DebugArgumentCodec
 import com.luckyframework.idea.debug.invoke.DebugCallExecutor
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
+import com.luckyframework.idea.debug.invoke.DebugCodeArguments
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonPsiCopySupport
 import com.luckyframework.idea.debug.invoke.DebugJsonSyntax
@@ -83,6 +91,7 @@ import java.awt.GridBagLayout
 import java.awt.Insets
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ItemEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.geom.RoundRectangle2D
@@ -102,6 +111,9 @@ import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.JTabbedPane
+import javax.swing.ListCellRenderer
+import javax.swing.ScrollPaneConstants
+import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
 import javax.swing.border.EmptyBorder
@@ -336,15 +348,11 @@ class DebugNavigatorPanel(
         insets = JBUI.insets(0, leftInset, 0, 0)
     }
 
-    /**
-     * 参数开关不再直接布局，而是作为「更多」菜单里的勾选项。
-     * 复选框只保留状态与既有监听逻辑，供测试和菜单读写；
-     * 初始值由参数结构决定：简单类型走表单，对象/集合直接走 JSON。
-     */
-    private val jsonCheckBox = JCheckBox("JSON arguments").apply {
-        toolTipText = "Edit the whole argument list as a JSON object or array"
-        addActionListener { switchArgumentMode() }
-    }
+    /** 参数编辑模式：表单逐字段、整段 JSON、或每个参数一个标签页。 */
+    private enum class ArgumentMode { FORM, JSON, LABEL }
+
+    /** 当前参数编辑模式；由 Args 行右侧的模式下拉框切换。 */
+    private var argumentMode = ArgumentMode.FORM
 
     /** Web 开关同样收进「更多」菜单，复选框仅承载状态。 */
     private val webServerCheckBox = JCheckBox("Web server", settings.isDebugWebServerEnabled).apply {
@@ -753,6 +761,62 @@ class DebugNavigatorPanel(
 
     private val argumentCards = JPanel(CardLayout())
 
+    /** 表单模式卡片：参数滚动区的宿主。 */
+    private val formCard = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(parameterScroll, BorderLayout.CENTER)
+    }
+
+    /**
+     * Label 模式的参数标签栏：每个方法参数一枚胶囊。
+     *
+     * 挂在 Args 行左侧；Form/Json 模式隐藏，此时由 Args 胶囊占据同一位置。
+     */
+    private val labelTabBar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+        isOpaque = false
+    }
+
+    /** 参数 index → 标签胶囊；选中态切换时只改属性，不重建控件。 */
+    private val labelTabs = LinkedHashMap<Int, ParameterTab>()
+
+    /** Label 模式当前选中的参数；null 表示尚未选择。 */
+    private var selectedLabelIndex: Int? = null
+
+    /** 标签栏单行展示，参数多时横向滚动，不换行把 Args 行撑高。 */
+    private val labelTabScroll = JBScrollPane(labelTabBar).apply {
+        isOpaque = false
+        border = JBUI.Borders.empty()
+        viewport.isOpaque = false
+        verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER
+        horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+    }
+
+    /** Label 模式每个参数背后的虚拟 JSON 文件；字段悬停文档挂在它上面。 */
+    private val labelPsiFiles = LinkedHashMap<Int, PsiFile>()
+
+    /** Label 模式 CODE 参数背后的物理 Java 临时文件；面板销毁时保存并删除。 */
+    private val labelCodeFiles = LinkedHashMap<Int, DebugCodeFile>()
+
+    /**
+     * Label 模式每个参数的代码编辑器；内容是该参数的 JSON 值。
+     *
+     * 与 Logs 共用全局编辑器 scheme（字体、行号、配色），
+     * 中文由编辑器文本层回退显示，与日志窗口一致不乱码。
+     */
+    private val labelEditors = LinkedHashMap<Int, EditorTextField>()
+
+    /** Label 模式编辑器卡片：切换参数标签时只切换显示的编辑器。 */
+    private val labelEditorCards = JPanel(CardLayout())
+
+    /** 当前显示在卡片上的参数 index；用于测试与焦点切换。 */
+    private var shownLabelIndex: Int? = null
+
+    /** Label 模式卡片：Args 行下方只剩当前参数的代码编辑器。 */
+    private val labelCard = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(labelEditorCards, BorderLayout.CENTER)
+    }
+
     /** Result 正文：只读编辑器（与 Logs 同字体），JSON 带行号、高亮与折叠。 */
     private val resultView = DebugResultView(project, moduleProvider = { module })
 
@@ -889,11 +953,72 @@ class DebugNavigatorPanel(
     /** 参数区标题：与 Result/Logs 选中标签一致的 Args 胶囊。 */
     private val argsTab = ArgsTab("Args", editorFont())
 
-    /** 参数区标题行：Args 胶囊紧贴参数列表上方。 */
+    /** 参数编辑模式下拉项：Form 逐字段表单，Json 整段编辑，Label 每个参数一页。 */
+    private val argumentModeOptions = listOf(
+        ArgumentModeOption("Form", FORM_MODE_COLOR, FormModeIcon, ArgumentMode.FORM),
+        ArgumentModeOption("Json", JSON_MODE_COLOR, FileTypeManager.getInstance()
+            .getFileTypeByExtension("json").icon ?: AllIcons.FileTypes.Text, ArgumentMode.JSON),
+        ArgumentModeOption("Label", LABEL_MODE_COLOR, LabelModeIcon, ArgumentMode.LABEL)
+    )
+
+    /** 程序化同步选中项时不回调模式切换，避免与下拉事件互相触发。 */
+    private var updatingArgumentMode = false
+
+    /**
+     * 参数编辑模式下拉：样式与 Result 的数据类型下拉一致（无胶囊底色、无焦点框），
+     * 箭头已隐藏，当前模式文字贴 Args 行最右侧，点击文字弹出选项；
+     * 图标、文字与颜色由 [ArgumentModeRenderer] 统一提供。
+     */
+    private val argumentModeCombo = ArrowlessComboBox(argumentModeOptions.toTypedArray()).apply {
+        isFocusable = false
+        isOpaque = false
+        accessibleContext.accessibleName = "Argument format"
+        // 与 Args 行同底色：部分 LAF 会强制绘制 ComboBox 背景
+        background = UIUtil.getPanelBackground()
+        font = editorFont()
+        border = JBUI.Borders.empty(0, 4, 0, 0)
+        renderer = ArgumentModeRenderer()
+        toolTipText = ARGUMENT_MODE_HINT
+        addItemListener { event ->
+            if (event.stateChange != ItemEvent.SELECTED || updatingArgumentMode) {
+                return@addItemListener
+            }
+            val option = event.item as? ArgumentModeOption ?: return@addItemListener
+            if (argumentMode == option.mode) {
+                return@addItemListener
+            }
+            // 先把旧模式里已输入的内容读出来，切换后再写回新模式
+            val carried = captureArgumentValues()
+            argumentMode = option.mode
+            switchArgumentMode(carried)
+        }
+    }
+
+    /** 模式下拉容器：FlowLayout 让下拉在 Args 行内垂直居中，不被拉伸到整行高度。 */
+    private val argumentModeArea = JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply {
+        isOpaque = false
+        add(argumentModeCombo)
+    }
+
+    /**
+     * Args 行左侧：Form/Json 显示 Args 胶囊，Label 显示参数标签栏。
+     *
+     * 两个组件共用同一块位置：Label 模式隐藏 Args 后，标签从原位置开始。
+     */
+    private val headerLeading = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(argsTab, BorderLayout.WEST)
+        add(labelTabScroll, BorderLayout.CENTER)
+        labelTabScroll.isVisible = false
+    }
+
+    /** 参数区标题行：左侧 Args/参数标签，参数模式下拉靠右，同一水平线。 */
     private val argsHeader = JPanel(BorderLayout()).apply {
         isOpaque = false
-        border = JBUI.Borders.empty(4, 6, 2, 6)
-        add(argsTab, BorderLayout.WEST)
+        // 右侧不留白：模式文字是标题行最右元素，直接贴到面板右边缘
+        border = JBUI.Borders.empty(4, 6, 2, 0)
+        add(headerLeading, BorderLayout.CENTER)
+        add(argumentModeArea, BorderLayout.EAST)
     }
 
     /** 头部两行容器：左缩进由导航栏按 Method 标签页对齐，见 [alignContentLeftTo]。 */
@@ -926,6 +1051,9 @@ class DebugNavigatorPanel(
 
     /** 参数分组内可折叠的字段行组件。 */
     private val groupRows = LinkedHashMap<Int, MutableList<Component>>()
+
+    /** 每个顶层参数的完整行组件（分组标题 + 字段/叶子行）；Label 模式按页过滤可见性。 */
+    private val parameterPageRows = LinkedHashMap<Int, MutableList<Component>>()
 
     /** 参数分组标题，用于切换折叠箭头。 */
     private val groupHeaders = LinkedHashMap<Int, JBLabel>()
@@ -966,16 +1094,21 @@ class DebugNavigatorPanel(
 
     private val hasUnsupported = target.parameters.any { it.kind == DebugParameterKind.UNSUPPORTED }
 
-    /** 复杂参数（对象/列表/Map）默认用 JSON 编辑，简单类型保留逐字段表单。 */
-    private val defaultJsonMode = target.parameters.any { isComplexArgument(it) }
+    /** 默认模式：代码参数只有 Label 能编辑；复杂参数（对象/列表/Map）走 JSON，简单类型保留逐字段表单。 */
+    private val defaultArgumentMode = when {
+        target.parameters.any { it.kind == DebugParameterKind.CODE } -> ArgumentMode.LABEL
+        target.parameters.any { isComplexArgument(it) } -> ArgumentMode.JSON
+        else -> ArgumentMode.FORM
+    }
 
     init {
         resultView.showMessage("Run the method to see the response.")
         buildParameterRows()
-        argumentCards.add(parameterScroll, CARD_FORM)
+        argumentCards.add(formCard, CARD_FORM)
         argumentCards.add(jsonPanel, CARD_JSON)
+        argumentCards.add(labelCard, CARD_LABEL)
         // 对象、列表与 Map 在表单里只能整段填 JSON，首次打开直接切到 JSON 模式
-        jsonCheckBox.isSelected = defaultJsonMode
+        argumentMode = defaultArgumentMode
         switchArgumentMode()
         updateRequestUrl()
         buildLayout()
@@ -1284,7 +1417,10 @@ class DebugNavigatorPanel(
 
     internal fun clearLogsForTest() = clearLogs()
 
-    internal fun isJsonModeForTest(): Boolean = jsonCheckBox.isSelected
+    internal fun isJsonModeForTest(): Boolean = argumentMode == ArgumentMode.JSON
+
+    /** 当前是否为 Label 模式（每个参数一个标签页）。 */
+    internal fun isLabelModeForTest(): Boolean = argumentMode == ArgumentMode.LABEL
 
     /** 直接渲染一次调用结果，验证 Result 视图的编辑器形态。 */
     internal fun renderOutcomeForTest(outcome: DebugCallOutcome) = renderOutcome(outcome)
@@ -1320,9 +1456,134 @@ class DebugNavigatorPanel(
     internal fun isWebServerEnabledForTest(): Boolean = webServerCheckBox.isSelected
 
     internal fun switchJsonModeForTest(selected: Boolean) {
-        jsonCheckBox.isSelected = selected
-        switchArgumentMode()
+        val carried = captureArgumentValues()
+        argumentMode = if (selected) ArgumentMode.JSON else ArgumentMode.FORM
+        switchArgumentMode(carried)
     }
+
+    /** Args 行右侧参数模式下拉的选项文字。 */
+    internal fun argumentModeOptionsForTest(): List<String> = argumentModeOptions.map { it.text }
+
+    /** 参数模式下拉当前选中的选项文字。 */
+    internal fun argumentModeComboSelectedForTest(): String? =
+        (argumentModeCombo.selectedItem as? ArgumentModeOption)?.text
+
+    /** 参数模式下拉是否挂在 Args 标题行右侧。 */
+    internal fun argumentModeComboOnHeaderRightForTest(): Boolean =
+        (argsHeader.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === argumentModeArea
+
+    /** 模式下拉的箭头是否已隐藏：隐藏后当前模式文字贴到 Args 行最右侧。 */
+    internal fun argumentModeComboArrowHiddenForTest(): Boolean {
+        val buttons = comboBoxArrowButtons(argumentModeCombo)
+        return buttons.isNotEmpty() && buttons.all { !it.isVisible && it.preferredSize.width == 0 }
+    }
+
+    /** Args 行右侧留白；模式文字应贴近面板右边缘。 */
+    internal fun argumentModeRightGapForTest(): Int = argsHeader.insets.right
+
+    /** 折叠显示的模式文字对齐：右对齐才能贴住 Args 行最右侧。 */
+    internal fun argumentModeFoldedAlignmentForTest(): Int {
+        val option = argumentModeOptions.first { it.mode == argumentMode }
+        val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
+        return (rendered as? JLabel)?.horizontalAlignment ?: -1
+    }
+
+    /** 折叠显示的右侧内边距：贴右但不能贴死，否则最后一个字符会被组件边缘裁掉。 */
+    internal fun argumentModeFoldedRightInsetForTest(): Int {
+        val option = argumentModeOptions.first { it.mode == argumentMode }
+        val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
+        // 校验带参版本：文本布局走的是这条路径
+        return (rendered as? JComponent)?.getInsets(Insets(0, 0, 0, 0))?.right ?: -1
+    }
+
+    /** 布局后箭头按钮实际占用的宽度；应为 0，当前值区域才能铺满下拉宽度。 */
+    internal fun argumentModeComboArrowWidthAfterLayoutForTest(): Int {
+        argumentModeArea.doLayout()
+        argumentModeCombo.doLayout()
+        return comboBoxArrowButtons(argumentModeCombo).sumOf { it.width }
+    }
+
+    /** 参数模式下拉是否可交互；执行期间应与参数开关一起禁用。 */
+    internal fun argumentModeComboEnabledForTest(): Boolean = argumentModeCombo.isEnabled
+
+    /** 模拟用户在下拉框里选择参数模式。 */
+    internal fun selectArgumentModeForTest(index: Int) {
+        argumentModeCombo.selectedIndex = index
+    }
+
+    /** Label 模式的参数标签文字。 */
+    internal fun labelTabLabelsForTest(): List<String> = labelTabs.values.map { it.text }
+
+    /** Label 模式当前选中的参数 index。 */
+    internal fun selectedLabelIndexForTest(): Int? = selectedLabelIndex
+
+    /** 模拟点击参数标签切换页。 */
+    internal fun selectLabelTabForTest(index: Int) = selectParameterTab(index)
+
+    /** 参数标签栏是否占据 Args 胶囊的位置（同一标题行左侧）。 */
+    internal fun labelTabsOnArgsRowForTest(): Boolean =
+        (headerLeading.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.CENTER) === labelTabScroll
+
+    /** Label 模式下 Args 胶囊是否隐藏。 */
+    internal fun argsTabHiddenInLabelModeForTest(): Boolean = !argsTab.isVisible
+
+    /** 标签胶囊的选中态。 */
+    internal fun labelTabSelectedForTest(index: Int): Boolean =
+        labelTabs[index]?.isSelected ?: false
+
+    /** 当前 Label 卡片展示的参数 index；未进入 Label 模式为 null。 */
+    internal fun shownLabelEditorForTest(): Int? = shownLabelIndex
+
+    /** 某个参数的 Label 编辑器文本。 */
+    internal fun labelEditorTextForTest(index: Int): String? = labelEditors[index]?.text
+
+    /** 某个参数的 Label 编辑器文件类型名；CODE 参数应为 Java。 */
+    internal fun labelEditorFileTypeForTest(index: Int): String? = labelEditors[index]?.fileType?.name
+
+    /** 某个参数的 Label 编辑器文档是否挂着 PSI 文件；两个分支都应挂。 */
+    internal fun labelEditorHasPsiFileForTest(index: Int): Boolean =
+        labelEditors[index]?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) != null } ?: false
+
+    /** 某个参数的 Label 编辑器是否挂在物理文件上；补全与错误波浪线依赖物理 PSI。 */
+    internal fun labelEditorPhysicalForTest(index: Int): Boolean =
+        labelEditors[index]?.let { editor ->
+            val document = editor.document
+            PsiDocumentManager.getInstance(project).getPsiFile(document)?.isPhysical == true &&
+                FileDocumentManager.getInstance().getFile(document) != null
+        } ?: false
+
+    /** 某个参数背后的物理临时文件；用于核对文件名与面板销毁后的清理。 */
+    internal fun labelEditorVirtualFileForTest(index: Int): VirtualFile? =
+        labelCodeFiles[index]?.virtualFile
+
+    /** 某个参数的 Label 编辑器 PSI 文件；用于验证物理性与 daemon 高亮通道。 */
+    internal fun labelEditorPsiFileForTest(index: Int): PsiFile? =
+        labelEditors[index]?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) }
+
+    /** 某个参数的 Label 编辑器是否显示行号。 */
+    internal fun labelEditorLineNumbersForTest(index: Int): Boolean? =
+        labelEditors[index]?.getEditor(true)?.settings?.isLineNumbersShown
+
+    /** 某个参数的 Label 编辑器底层 Editor；用于验证语法高亮与 daemon 通道。 */
+    internal fun labelEditorForTest(index: Int): com.intellij.openapi.editor.Editor? =
+        labelEditors[index]?.getEditor(true)
+
+    /** 某个参数的 Label 编辑器字体族；应与 Logs 窗口完全一致。 */
+    internal fun labelEditorFontFamilyForTest(index: Int): String? =
+        labelEditors[index]?.getEditor(true)?.colorsScheme?.editorFontName
+
+    /** 某个参数的 Label 编辑器背景；应与 Logs 窗口同一 scheme。 */
+    internal fun labelEditorBackgroundForTest(index: Int): Color? =
+        labelEditors[index]?.getEditor(true)?.colorsScheme?.defaultBackground
+
+    /** 模拟在某个参数的 Label 编辑器里输入文本。 */
+    internal fun setLabelEditorTextForTest(index: Int, text: String) {
+        val editor = labelEditors[index] ?: return
+        WriteCommandAction.runWriteCommandAction(project) { editor.document.setText(text) }
+    }
+
+    /** Label 模式提交给编码器的表单值。 */
+    internal fun labelValuesForTest(): Map<String, String> = collectLabelValues()
 
     private fun buildLayout() {
         // 头部两行：上方标题行（类名 + 收起按钮），下方方法展示胶囊（执行/更多）
@@ -1379,7 +1640,8 @@ class DebugNavigatorPanel(
         }
         appliedLeftInset = inset
         headerPanel?.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
-        argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
+        // Args 行右侧不留白，模式下拉文字直接贴到面板右边缘
+        argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), 0)
         tabs.border = EmptyBorder(Insets(0, assignedLeftInset(), 0, 0))
         rootPanel.revalidate()
         rootPanel.repaint()
@@ -1497,11 +1759,11 @@ class DebugNavigatorPanel(
      *
      * 用平台 ActionPopupMenu 渲染原生勾选项：菜单项的布局、勾选标记与
      * 悬停高亮都由平台绘制，自绘菜单项会和 IDE 其它菜单风格不一致。
+     * 参数编辑模式已改到 Args 行右侧的下拉框，不再进入本菜单。
      */
     private fun showMorePopup() {
         val hints = mapOf(
             METHOD_PATH_OPTION to METHOD_PATH_OPTION_HINT,
-            JSON_OPTION to JSON_OPTION_HINT,
             WEB_SERVER_OPTION to (webServerHint ?: WEB_SERVER_OPTION_HINT)
         )
         val group = DefaultActionGroup().apply {
@@ -1513,17 +1775,6 @@ class DebugNavigatorPanel(
                     enabledState = { true }
                 ) { selected ->
                     setHeaderShowsMethodPath(selected)
-                }
-            )
-            add(
-                toggleAction(
-                    text = JSON_OPTION,
-                    description = JSON_OPTION_HINT,
-                    selectedState = { jsonCheckBox.isSelected },
-                    enabledState = { jsonCheckBox.isEnabled }
-                ) { selected ->
-                    jsonCheckBox.isSelected = selected
-                    switchArgumentMode()
                 }
             )
             add(
@@ -1606,6 +1857,7 @@ class DebugNavigatorPanel(
         groupLabels.clear()
         groupRows.clear()
         groupHeaders.clear()
+        parameterPageRows.clear()
         if (target.parameters.isEmpty()) {
             parameterRowCount = 0
             parameterPanel.add(JBLabel("No arguments").apply { font = editorFont() })
@@ -1633,9 +1885,13 @@ class DebugNavigatorPanel(
         val key = rootPathOf(parameter)
         val title = groupTitle(parameter)
         groupLabels.add(title)
+        // 该参数在 Label 模式下的全部行：分组标题 + 字段行/叶子行
+        val pageRows = mutableListOf<Component>()
+        parameterPageRows[parameter.index] = pageRows
         if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
             val header = groupHeader(parameter, title)
             groupHeaders[parameter.index] = header
+            pageRows.add(header)
             parameterPanel.add(
                 header,
                 GridBagConstraints().apply {
@@ -1654,12 +1910,13 @@ class DebugNavigatorPanel(
                 next = addFieldRow(field, joinPath(key, field.name), field.name, 1, next, rows)
             }
             groupRows[parameter.index] = rows
+            pageRows.addAll(rows)
             // 重建表单（例如切换 JSON 再切回）时恢复上一次的折叠状态
             setGroupCollapsed(parameter, parameter.index in collapsedGroups)
             return next
         }
         // 标量、列表、Map、无法展开的对象：分组标题与输入行合并
-        addLeafRow(parameter, key, title, 0, row, null)
+        addLeafRow(parameter, key, title, 0, row, pageRows)
         return row + 1
     }
 
@@ -1684,14 +1941,35 @@ class DebugNavigatorPanel(
 
     /** 折叠只切换字段行可见性；已填的值保留，提交时仍会带上。 */
     private fun setGroupCollapsed(parameter: DebugParameter, collapsed: Boolean) {
-        val rows = groupRows[parameter.index] ?: return
+        if (parameter.index !in groupRows) {
+            return
+        }
         if (collapsed) {
             collapsedGroups.add(parameter.index)
         } else {
             collapsedGroups.remove(parameter.index)
         }
-        rows.forEach { it.isVisible = !collapsed }
         groupHeaders[parameter.index]?.icon = groupIcon(collapsed)
+        applyParameterRowVisibility()
+    }
+
+    /**
+     * 刷新表单参数行可见性。
+     *
+     * 表单只按对象分组的折叠状态隐藏字段行；Label 模式展示的是独立的
+     * 代码编辑器，整张表单卡片不可见，无需再按参数过滤行。
+     */
+    private fun applyParameterRowVisibility() {
+        if (parameterPageRows.isEmpty()) {
+            return
+        }
+        for ((index, rows) in parameterPageRows) {
+            val fieldRows = groupRows[index]
+            val collapsed = index in collapsedGroups
+            for (row in rows) {
+                row.isVisible = !(collapsed && fieldRows != null && row in fieldRows)
+            }
+        }
         parameterPanel.revalidate()
         parameterPanel.repaint()
     }
@@ -1908,6 +2186,15 @@ class DebugNavigatorPanel(
             ValueInput(parameter, field, { "" })
         }
 
+        DebugParameterKind.CODE -> {
+            // 接口/抽象类参数不能用表单表示，引导到 Label 模式的 Java 编辑器
+            val field = JBTextField("Java code — edit in Label mode").apply {
+                isEnabled = false
+                toolTipText = "${parameter.typeName} — write Java code in Label mode"
+            }
+            ValueInput(parameter, field, { "" })
+        }
+
         else -> {
             val field = JBTextField().apply {
                 toolTipText = "${parameter.typeName} — ${DebugArgumentCodec.exampleOf(parameter)}"
@@ -2023,6 +2310,8 @@ class DebugNavigatorPanel(
     private fun setJsonWrapLines(value: Boolean) {
         jsonWrapLines = value
         jsonEditor.getEditor(false)?.settings?.isUseSoftWraps = value
+        // Label 页与 Json 页保持同一种换行习惯
+        labelEditors.values.forEach { it.getEditor(false)?.settings?.isUseSoftWraps = value }
         jsonToolbar.updateActionsAsync()
     }
 
@@ -2045,8 +2334,11 @@ class DebugNavigatorPanel(
     private fun fieldTooltip(parameter: DebugParameter): String = buildString {
         append(parameter.typeName)
         parameter.description?.takeIf { it.isNotBlank() }?.let { append(" — ").append(it) }
-        if (parameter.kind != DebugParameterKind.OBJECT && parameter.kind != DebugParameterKind.LIST) {
-            append("，示例：").append(DebugArgumentCodec.exampleOf(parameter))
+        if (parameter.kind != DebugParameterKind.OBJECT &&
+            parameter.kind != DebugParameterKind.LIST &&
+            parameter.kind != DebugParameterKind.CODE
+        ) {
+            append(" — e.g. ").append(DebugArgumentCodec.exampleOf(parameter))
         }
     }
 
@@ -2054,6 +2346,13 @@ class DebugNavigatorPanel(
     private fun collectFormValues(): Map<String, String> =
         target.parameters.associate { parameter ->
             parameter.name to readParameter(parameter, rootPathOf(parameter))
+        }
+
+    /** 读取 Label 模式：每个参数页的 JSON 文本转换回表单值，与 Form 共用编码器。 */
+    private fun collectLabelValues(): Map<String, String> =
+        target.parameters.associate { parameter ->
+            val text = labelEditors[parameter.index]?.text.orEmpty()
+            parameter.name to DebugArgumentCodec.formValueOfLabelText(parameter, text)
         }
 
     private fun readParameter(parameter: DebugParameter, path: String): String {
@@ -2102,18 +2401,25 @@ class DebugNavigatorPanel(
             showMessage("This method has unsupported parameters and cannot be invoked yet.")
             return
         }
+        if (target.parameters.any { it.kind == DebugParameterKind.CODE } &&
+            argumentMode != ArgumentMode.LABEL
+        ) {
+            showMessage("Java code parameters are only supported in Label mode.")
+            return
+        }
         if (containerState() != DebugContainerService.State.READY) {
             // 容器未启动：不自动拉起，提示用户用提示条上的图标启动并运行当前方法
             showContainerNotRunning()
             return
         }
-        val jsonMode = jsonCheckBox.isSelected
-        // 对象参数在这里组装 JSON，字段格式错误需要直接提示，不能带到后台线程
+        val jsonMode = argumentMode == ArgumentMode.JSON
+        // 对象参数在这里组装 JSON，字段格式错误需要直接提示，不能带到后台线程；
+        // Label 模式把每页代码编辑器里的 JSON 转换回表单值，与 Form 走同一套编码
         val values = if (jsonMode) {
             emptyMap()
         } else {
             try {
-                collectFormValues()
+                if (argumentMode == ArgumentMode.LABEL) collectLabelValues() else collectFormValues()
             } catch (e: DebugArgumentCodec.CodecException) {
                 showMessage("参数格式错误\n\n${e.message}")
                 return
@@ -2572,7 +2878,7 @@ class DebugNavigatorPanel(
             state == DebugContainerService.State.STOPPING
         executeButton.isEnabled = !busy && module != null && !hasUnsupported && !transitioning
         targetMenuButton.isEnabled = !busy && module != null
-        jsonCheckBox.isEnabled = !busy
+        argumentModeCombo.isEnabled = !busy
         webServerCheckBox.isEnabled = !busy
     }
 
@@ -2584,16 +2890,325 @@ class DebugNavigatorPanel(
         else -> false
     }
 
-    private fun switchArgumentMode() {
-        val jsonMode = jsonCheckBox.isSelected
-        val layout = argumentCards.layout as CardLayout
-        layout.show(argumentCards, if (jsonMode) CARD_JSON else CARD_FORM)
-        // 图标工具栏只服务 JSON 编辑，表单模式下不显示
-        jsonToolbar.component.isVisible = jsonMode
+    /**
+     * 切换参数编辑模式。
+     *
+     * Form 显示整张表单，Json 显示整段编辑器，Label 在 Args 行展示参数标签、
+     * 下方展示当前参数的代码编辑器。[carried] 是旧模式下用户已输入的值，
+     * 切换后写回目标模式，用户不必重新输入。
+     */
+    private fun switchArgumentMode(carried: Map<String, String> = emptyMap()) {
+        val mode = argumentMode
+        val labelMode = mode == ArgumentMode.LABEL
+        // Args 行左侧：Label 隐藏 Args 胶囊，参数标签从原 Args 位置开始
+        argsTab.isVisible = !labelMode
+        labelTabScroll.isVisible = labelMode
+        if (labelMode) {
+            rebuildLabelTabs()
+        }
+        val card = when (mode) {
+            ArgumentMode.FORM -> CARD_FORM
+            ArgumentMode.JSON -> CARD_JSON
+            ArgumentMode.LABEL -> CARD_LABEL
+        }
+        (argumentCards.layout as CardLayout).show(argumentCards, card)
+        // Label 编辑器已在 rebuildLabelTabs 中创建，此时才能把值写进去
+        applyArgumentValues(carried)
+        // 图标工具栏只服务 JSON 编辑，其它模式不显示
+        jsonToolbar.component.isVisible = mode == ArgumentMode.JSON
         jsonPanel.revalidate()
         jsonPanel.repaint()
         // JSON 工具栏的可用状态跟随当前文本与折叠区域
         jsonToolbar.updateActionsAsync()
+        // Args 行的模式下拉跟随内部状态（菜单已移除，它是唯一可见入口）
+        syncArgumentModeCombo()
+        argsHeader.revalidate()
+        argsHeader.repaint()
+    }
+
+    /**
+     * 读取当前模式下用户已输入的值：参数名 → 表单值。
+     *
+     * Form 里的空输入框视为“没填”，不参与携带，避免把 JSON 模板里
+     * 已有的默认值冲掉；Json/Label 的内容是用户眼前的当前值，按原样写回。
+     * Label 页解析失败或尚未创建的参数也跳过，切换不会被无效内容阻断。
+     */
+    private fun captureArgumentValues(): Map<String, String> = when (argumentMode) {
+        ArgumentMode.FORM -> target.parameters.mapNotNull { parameter ->
+            val value = runCatching { readParameter(parameter, rootPathOf(parameter)) }.getOrNull()
+                ?: return@mapNotNull null
+            if (value.isBlank()) {
+                return@mapNotNull null
+            }
+            // 可展开对象一个字段都没填时组装结果只有 {}，同样视为没填
+            val untouchedObject = parameter.kind == DebugParameterKind.OBJECT &&
+                parameter.fields.isNotEmpty() && value.trim() == "{}"
+            if (untouchedObject) {
+                return@mapNotNull null
+            }
+            parameter.name to value
+        }.toMap()
+
+        ArgumentMode.JSON -> if (jsonEditor.text == initialJsonTemplate) {
+            // 模板尚未编辑：没有用户输入可携带，避免模板默认值倒灌进表单
+            emptyMap()
+        } else {
+            DebugArgumentCodec.formValuesOfJsonText(target.parameters, jsonEditor.text)
+        }
+
+        ArgumentMode.LABEL -> target.parameters.mapNotNull { parameter ->
+            val text = labelEditors[parameter.index]?.text ?: return@mapNotNull null
+            runCatching { parameter.name to DebugArgumentCodec.formValueOfLabelText(parameter, text) }.getOrNull()
+        }.toMap()
+    }
+
+    /** 把携带过来的值写回当前模式；全部为空时不动目标内容（保留模板）。 */
+    private fun applyArgumentValues(values: Map<String, String>) {
+        if (values.isEmpty() || values.values.none { it.isNotBlank() }) {
+            return
+        }
+        when (argumentMode) {
+            ArgumentMode.FORM -> target.parameters.forEach { parameter ->
+                values[parameter.name]?.let { writeParameter(parameter, it) }
+            }
+
+            ArgumentMode.JSON -> setJsonText(
+                DebugArgumentCodec.jsonTextWithFormValues(target.parameters, values, jsonEditor.text)
+            )
+
+            ArgumentMode.LABEL -> target.parameters.forEach { parameter ->
+                // Java 代码只在 Label 编辑器里维护，不能被其它模式的值覆盖
+                if (parameter.kind == DebugParameterKind.CODE) {
+                    return@forEach
+                }
+                val text = values[parameter.name] ?: return@forEach
+                val editor = labelEditors[parameter.index] ?: return@forEach
+                val labelText = if (text.isBlank()) {
+                    DebugArgumentCodec.labelTemplateOf(parameter)
+                } else {
+                    DebugArgumentCodec.labelTextOfFormValue(parameter, text)
+                }
+                WriteCommandAction.runWriteCommandAction(project) { editor.document.setText(labelText) }
+            }
+        }
+    }
+
+    /** 把表单值写回控件；对象参数拆字段递归写入，值里没有的字段清空。 */
+    private fun writeParameter(parameter: DebugParameter, value: String) {
+        val path = rootPathOf(parameter)
+        if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
+            val objectValue = runCatching { JsonParser.parseString(value) }.getOrNull()
+                ?.takeIf { it.isJsonObject }?.asJsonObject
+            writeObjectFields(parameter, objectValue, path)
+            return
+        }
+        inputFields[path]?.write?.invoke(value)
+    }
+
+    /** 递归写回对象字段：值里缺少的字段清空，源模式是当前输入的准绳。 */
+    private fun writeObjectFields(parameter: DebugParameter, value: JsonObject?, path: String) {
+        for (field in parameter.fields) {
+            val fieldPath = joinPath(path, field.name)
+            val element = value?.get(field.name)
+            if (field.kind == DebugParameterKind.OBJECT && field.fields.isNotEmpty()) {
+                writeObjectFields(field, element?.takeIf { it.isJsonObject }?.asJsonObject, fieldPath)
+                continue
+            }
+            val text = when {
+                element == null || element.isJsonNull -> ""
+                element.isJsonPrimitive -> element.asString
+                else -> element.toString()
+            }
+            inputFields[fieldPath]?.write?.invoke(text)
+        }
+    }
+
+    /** 重建参数标签栏；同时准备好每个参数的编辑器卡片，切换标签只切卡片。 */
+    private fun rebuildLabelTabs() {
+        labelTabBar.removeAll()
+        labelTabs.clear()
+        for (parameter in target.parameters) {
+            ensureLabelEditor(parameter)
+            labelTabs[parameter.index] = ParameterTab(parameter.name, editorFont()) {
+                selectParameterTab(parameter.index)
+            }
+            labelTabBar.add(labelTabs.getValue(parameter.index))
+        }
+        if (labelTabs.isEmpty()) {
+            labelTabBar.add(JBLabel("No arguments").apply { font = editorFont() })
+        }
+        val current = selectedLabelIndex
+        if (current == null || !labelTabs.containsKey(current)) {
+            selectedLabelIndex = labelTabs.keys.firstOrNull()
+        }
+        labelTabs.forEach { (index, tab) -> tab.isSelected = index == selectedLabelIndex }
+        showLabelEditor(selectedLabelIndex)
+        labelTabBar.revalidate()
+        labelTabBar.repaint()
+    }
+
+    /** 选中某个参数页：只切换标签选中态与编辑器卡片，编辑器内容不重建。 */
+    private fun selectParameterTab(index: Int) {
+        if (index !in labelTabs) {
+            return
+        }
+        selectedLabelIndex = index
+        labelTabs.forEach { (i, tab) -> tab.isSelected = i == index }
+        showLabelEditor(index)
+    }
+
+    /** 切换 Label 卡片中显示的编辑器；编辑器首次显示时才创建平台 Editor 实例。 */
+    private fun showLabelEditor(index: Int?) {
+        val parameter = target.parameters.firstOrNull { it.index == index } ?: return
+        ensureLabelEditor(parameter)
+        shownLabelIndex = parameter.index
+        (labelEditorCards.layout as CardLayout).show(labelEditorCards, labelCardName(parameter.index))
+        labelEditorCards.revalidate()
+        labelEditorCards.repaint()
+    }
+
+    /**
+     * 创建参数对应的代码编辑器：高亮 + 行号，字体取自全局编辑器 scheme，
+     * 与 Logs 窗口完全一致；编辑内容是该参数的 JSON 值。
+     *
+     * 接口/抽象类参数（[DebugParameterKind.CODE]）编辑的是要交给 launcher
+     * 编译的 Java 源码，背后是物理临时文件：补全与错误波浪线都由 daemon
+     * 提供，daemon 只处理 `isPhysical()` 的 PSI 文件；平台补全复制文件时
+     * 还要求副本带有 original，物理文件的事件视图提供者会在 clone() 时
+     * 自动满足。不能改挂虚拟 Java 文件再手工绑定 original：2026.3 会沿
+     * 自指的 PsiJavaFile 取语言级别，无限递归到栈溢出。
+     */
+    private fun ensureLabelEditor(parameter: DebugParameter): EditorTextField {
+        labelEditors[parameter.index]?.let { return it }
+        val code = parameter.kind == DebugParameterKind.CODE
+        val fileType = if (code) JavaFileType.INSTANCE else JsonFileType.INSTANCE
+        if (code) {
+            val codeFile = DebugCodeFile.create(
+                project,
+                DebugCodeArguments.classNameOf(parameter.index) + ".java",
+                initialLabelText(parameter)
+            )
+            val document = codeFile?.psiFile?.viewProvider?.document
+            if (codeFile == null || document == null) {
+                // 临时目录不可写时退回纯文本：仍能编辑与提交，只是没有补全
+                codeFile?.release()
+                val fallback = newLabelEditor(null, null, parameter, fileType)
+                labelEditors[parameter.index] = fallback
+                labelEditorCards.add(fallback, labelCardName(parameter.index))
+                return fallback
+            }
+            labelCodeFiles[parameter.index] = codeFile
+            val field = newLabelEditor(document, codeFile.virtualFile, parameter, fileType).apply {
+                toolTipText = parameter.typeName +
+                    " — compiled by the debug launcher; keep the class name and the static create() method"
+            }
+            labelEditors[parameter.index] = field
+            labelEditorCards.add(field, labelCardName(parameter.index))
+            return field
+        }
+        val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
+            LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
+            fileType,
+            initialLabelText(parameter)
+        )
+        if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
+            DebugJsonDocumentation.attachFields(psiFile, parameter)
+        }
+        // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
+        DebugJsonPsiCopySupport.bindOriginalFile(psiFile)
+        labelPsiFiles[parameter.index] = psiFile
+        val field = newLabelEditor(psiFile.viewProvider.document, null, parameter, fileType)
+        labelEditors[parameter.index] = field
+        labelEditorCards.add(field, labelCardName(parameter.index))
+        return field
+    }
+
+    /**
+     * Label 编辑器的公共外观：编辑器 scheme、行号、换行与滚动条与 Logs 一致，
+     * 销毁跟随面板。
+     *
+     * [document] 为 null 时退化为纯文本文档，用于临时文件创建失败的场景。
+     * [virtualFile] 非 null 表示编辑的是物理 Java 参数文件：把编辑器注册成
+     * daemon 可检查的 TextEditor（错误波浪线、inspection）；虚拟 JSON 参数
+     * 文件没有 daemon 通道，传 null 保持默认包装。
+     */
+    private fun newLabelEditor(
+        document: Document?,
+        virtualFile: VirtualFile?,
+        parameter: DebugParameter,
+        fileType: FileType
+    ): EditorTextField {
+        val field = if (document == null) {
+            EditorTextField(initialLabelText(parameter), project, fileType)
+        } else {
+            EditorTextField(document, project, fileType)
+        }
+        return field.apply {
+            setOneLineMode(false)
+            minimumSize = Dimension(0, 0)
+            addSettingsProvider { editor ->
+                // 与 Logs/Json 同一编辑器 scheme：字体、前景/背景色完全一致
+                editor.colorsScheme = EditorColorsManager.getInstance().globalScheme
+                editor.settings.apply {
+                    isLineNumbersShown = true
+                    isFoldingOutlineShown = false
+                    isAutoCodeFoldingEnabled = false
+                    isUseSoftWraps = jsonWrapLines
+                    isCaretRowShown = false
+                    isWhitespacesShown = false
+                    isRightMarginShown = false
+                    additionalLinesCount = 0
+                    additionalColumnsCount = 0
+                }
+                // EditorTextField 默认隐藏滚动条；参数值较长时需要能滚动
+                editor.setVerticalScrollbarVisible(true)
+                editor.setHorizontalScrollbarVisible(true)
+                if (virtualFile != null) {
+                    DebugCodeDaemonSupport.install(project, editor, virtualFile)
+                }
+            }
+            setDisposedWith(alarmDisposable)
+        }
+    }
+
+    /** Label 编辑器卡片名；按参数 index 唯一。 */
+    private fun labelCardName(index: Int): String = "label.$index"
+
+    /**
+     * Label 编辑器的初始 JSON 值。
+     *
+     * 表单里已填的值优先（切过 Form 的场景），其次是整段 JSON 里的同名值
+     * （对象参数的默认模式），都没有时使用该类型的值模板。
+     */
+    private fun initialLabelText(parameter: DebugParameter): String {
+        // 接口/抽象类参数给一份可编译的 Java 类骨架，用户只填 create()
+        if (parameter.kind == DebugParameterKind.CODE) {
+            return DebugCodeArguments.skeleton(parameter)
+        }
+        val formValue = runCatching { readParameter(parameter, rootPathOf(parameter)) }.getOrNull()
+        // 对象字段全部留空时表单只会给出 {}，此时骨架以 JSON/模板为准
+        val untouchedObject = parameter.kind == DebugParameterKind.OBJECT && formValue?.trim() == "{}"
+        if (!formValue.isNullOrBlank() && !untouchedObject) {
+            return DebugArgumentCodec.labelTextOfFormValue(parameter, formValue)
+        }
+        DebugArgumentCodec.labelTextOfJsonValue(parameter, jsonEditor.text)?.let { return it }
+        return DebugArgumentCodec.labelTemplateOf(parameter)
+    }
+
+    /** 参数模式下拉跟随模式状态；程序化同步不触发切模式回调，避免互相重入。 */
+    private fun syncArgumentModeCombo() {
+        val option = argumentModeOptions.first { it.mode == argumentMode }
+        if (argumentModeCombo.selectedItem == option) {
+            return
+        }
+        updatingArgumentMode = true
+        try {
+            argumentModeCombo.selectedItem = option
+        } finally {
+            updatingArgumentMode = false
+        }
+        argumentModeCombo.revalidate()
+        argumentModeCombo.repaint()
     }
 
     /** 保存 Web 开关；已就绪容器不会自动重启，提示下次启动生效。 */
@@ -2690,6 +3305,11 @@ class DebugNavigatorPanel(
         Disposer.dispose(alarmDisposable)
         resultView.dispose()
         logView.dispose()
+        // 编辑器已随 alarmDisposable 销毁，物理临时文件要在之后删除
+        labelCodeFiles.values.forEach { it.release() }
+        labelCodeFiles.clear()
+        labelPsiFiles.clear()
+        labelEditors.clear()
     }
 
     private class ValueInput(
@@ -2698,6 +3318,56 @@ class DebugNavigatorPanel(
         val read: () -> String,
         val write: (String) -> Unit = {}
     )
+
+    /** 参数编辑模式：Form 逐字段、JSON 整段、Label 每个参数一个标签页。 */
+    private data class ArgumentModeOption(
+        val text: String,
+        val color: Color,
+        val icon: Icon?,
+        val mode: ArgumentMode
+    )
+
+    /**
+     * 模式下拉项渲染：图标 + 模式色文字，折叠显示与弹出列表共用一个渲染器。
+     *
+     * 与 Result 的数据类型下拉一致：ComboBox 绘制当前值时会调用 setForeground，
+     * 这里固定返回模式色；列表项用平台选中背景，折叠显示由 ComboBox 自己绘制。
+     */
+    private inner class ArgumentModeRenderer : ListCellRenderer<ArgumentModeOption> {
+        override fun getListCellRendererComponent(
+            list: JList<out ArgumentModeOption>?,
+            value: ArgumentModeOption?,
+            index: Int,
+            selected: Boolean,
+            cellHasFocus: Boolean
+        ): Component {
+            val option = value ?: return JBLabel()
+            return object : JBLabel(option.text) {
+                // ComboBox 绘制当前值时会 setForeground 覆盖模式色，这里固定返回
+                override fun getForeground(): Color = option.color
+
+                // 平台绘制当前值时会清空 JLabel 的 border，内边距必须由 insets 提供；
+                // BasicLabelUI 排文本只走带参 getInsets(Insets)，而 JComponent 无 border 时
+                // 该实现会把 insets 归零，所以两个版本都要覆写，右侧留白才真正生效
+                override fun getInsets(): Insets = JBUI.insets(0, 4, 0, 6)
+
+                override fun getInsets(insets: Insets?): Insets =
+                    (insets ?: Insets(0, 0, 0, 0)).apply { set(0, JBUI.scale(4), 0, JBUI.scale(6)) }
+            }.apply {
+                icon = option.icon
+                font = editorFont()
+                iconTextGap = JBUI.scale(3)
+                if (index < 0) {
+                    // 折叠显示铺满整个下拉宽度，右对齐才能让文字贴住 Args 行右边缘
+                    horizontalAlignment = SwingConstants.RIGHT
+                } else if (list != null) {
+                    // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
+                    isOpaque = true
+                    background = if (selected) list.selectionBackground else list.background
+                }
+            }
+        }
+    }
 
     /**
      * 地址栏路径标签：手绘 baseUrl 与 path 两段文本。
@@ -2756,16 +3426,21 @@ class DebugNavigatorPanel(
 
         private const val CARD_FORM = "form"
         private const val CARD_JSON = "json"
+        private const val CARD_LABEL = "label"
         // 「更多」菜单项及其悬停提示
         private const val METHOD_PATH_OPTION = "Show method path"
-        private const val JSON_OPTION = "JSON arguments"
         private const val WEB_SERVER_OPTION = "Web server"
         private const val METHOD_PATH_OPTION_HINT =
             "Show the method icon and the fully qualified method path instead of the HTTP method and URL"
-        private const val JSON_OPTION_HINT = "Edit the whole argument list as a JSON object or array"
         private const val WEB_SERVER_OPTION_HINT =
             "Run the embedded web server; takes effect on the next container start"
-        private val MORE_OPTIONS = listOf(METHOD_PATH_OPTION, JSON_OPTION, WEB_SERVER_OPTION)
+        private val MORE_OPTIONS = listOf(METHOD_PATH_OPTION, WEB_SERVER_OPTION)
+        // 参数模式下拉：Json 沿用 Result 的类型色，Label 用蓝色区分，Form 用中性灰弱化
+        private val FORM_MODE_COLOR = JBColor(Color(0x6C707E), Color(0xCED0D6))
+        private val JSON_MODE_COLOR = JBColor(Color(0x834DF0), Color(0xB589EC))
+        private val LABEL_MODE_COLOR = JBColor(Color(0x3574F0), Color(0x548AF7))
+        private const val ARGUMENT_MODE_HINT =
+            "Switch between the form, JSON and per-parameter tab editors"
         // 尚未由导航栏对齐时的内容区左缩进（逻辑像素）
         private const val DEFAULT_CONTENT_LEFT_INSET = 6
         // 方法展示胶囊：全局字号增量与方法徽标缩放
@@ -2782,6 +3457,8 @@ class DebugNavigatorPanel(
         private const val DEFAULT_ARGUMENT_ROW_COUNT = 3
         // JSON 编辑器的虚拟文件名：扩展名决定语言与折叠构建器
         private const val JSON_EDITOR_FILE_NAME = "lucky-arguments.json"
+        // Label 模式单参数编辑器的虚拟文件名前缀，扩展名同样决定 JSON 语言
+        private const val LABEL_EDITOR_FILE_PREFIX = "lucky-argument-"
 
         // 日志由子进程持续写入；轮询间隔太长会让启动中的日志看起来卡住。
         private const val REFRESH_INTERVAL_MILLIS = 300L
@@ -2836,6 +3513,188 @@ private class ArgsTab(text: String, font: Font) : JComponent() {
                 (width - metrics.stringWidth(label)) / 2,
                 (height - metrics.height) / 2 + metrics.ascent
             )
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * 参数标签胶囊：Label 模式下每个方法参数一枚。
+ *
+ * 选中态与 Args 胶囊一致（主题选中底色 + 1px 描边）；未选中也使用正常
+ * 前景色，不做灰化处理（深色主题下即白色文字）。点击整枚胶囊切换参数页。
+ */
+private class ParameterTab(
+    private val label: String,
+    font: Font,
+    private val onSelect: () -> Unit
+) : JComponent() {
+
+    var isSelected: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            repaint()
+        }
+
+    /** 供测试读取的标签文字。 */
+    val text: String get() = label
+
+    init {
+        this.font = font
+        isOpaque = false
+        cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        addMouseListener(object : MouseAdapter() {
+            override fun mouseReleased(e: MouseEvent) {
+                if (SwingUtilities.isLeftMouseButton(e) && contains(e.point)) {
+                    onSelect()
+                }
+            }
+        })
+    }
+
+    override fun getPreferredSize(): Dimension {
+        val metrics = getFontMetrics(font)
+        val insets = JBUI.insets(5, 10, 5, 8)
+        return Dimension(
+            insets.left + metrics.stringWidth(label) + insets.right,
+            metrics.height + insets.top + insets.bottom
+        )
+    }
+
+    override fun paintComponent(g: Graphics) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            val arc = JBUI.scale(SelectedTabStyle.arc).toFloat()
+            // 半像素偏移让 1px 描边落在整像素上，圆角边缘不发虚
+            val shape = RoundRectangle2D.Float(0.5f, 0.5f, width - 1f, height - 1f, arc, arc)
+            if (isSelected) {
+                g2.color = SelectedTabStyle.background
+                g2.fill(shape)
+                g2.color = SelectedTabStyle.border
+                g2.stroke = BasicStroke(1f)
+                g2.draw(shape)
+            }
+            g2.font = font
+            g2.color = UIUtil.getLabelForeground()
+            val metrics = g2.fontMetrics
+            val insets = JBUI.insets(5, 10, 5, 8)
+            g2.drawString(label, insets.left, (height - metrics.height) / 2 + metrics.ascent)
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * Label 模式图标：两枚错位叠放的圆角卡片，表示每个参数被抽成独立的标签页。
+ *
+ * 矢量绘制不依赖位图，HiDPI 下同样清晰；颜色跟随主题。
+ */
+private object LabelModeIcon : Icon {
+    private val FRONT = JBColor(Color(0x3574F0), Color(0x548AF7))
+    private val BACK = JBColor(Color(0x9DBBF7), Color(0x3C5A80))
+    private val INNER = JBColor(Color(0xFFFFFF), Color(0x0E1B2C))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            // 后层卡片：露出右上角，表示还有其它参数页
+            g2.color = BACK
+            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.draw(
+                RoundRectangle2D.Float(
+                    x + JBUI.scale(6f), y + JBUI.scale(2f),
+                    JBUI.scale(8f), JBUI.scale(9f),
+                    JBUI.scale(2.5f), JBUI.scale(2.5f)
+                )
+            )
+            // 前层卡片：当前参数页，实心填充
+            g2.color = FRONT
+            g2.fill(
+                RoundRectangle2D.Float(
+                    x + JBUI.scale(2f), y + JBUI.scale(5f),
+                    JBUI.scale(8f), JBUI.scale(9f),
+                    JBUI.scale(2.5f), JBUI.scale(2.5f)
+                )
+            )
+            // 卡片顶部的内容线：让实心块读起来像一页配置
+            g2.color = INNER
+            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.drawLine(
+                x + JBUI.scale(4), y + JBUI.scale(8),
+                x + JBUI.scale(8), y + JBUI.scale(8)
+            )
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * Form 模式图标：一张带表头与字段行的表单卡片。
+ *
+ * 与 Label 的双卡片区分：这里强调「同一张表单内逐字段填写」——
+ * 圆角外框是表单，横线是表头，下方两行由竖线分成字段名列与输入值列。
+ * 配色跟随 Form 模式文字（中性灰），矢量绘制在 HiDPI 下同样清晰。
+ */
+private object FormModeIcon : Icon {
+    private val FRAME = JBColor(Color(0x6C707E), Color(0xCED0D6))
+    private val FIELD = JBColor(Color(0x9AA0AE), Color(0x8B909B))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            // 表单外框：12x12 圆角矩形，四周留 2px 与其它模式图标对齐
+            g2.color = FRAME
+            g2.stroke = BasicStroke(JBUI.scale(1.3f))
+            g2.draw(
+                RoundRectangle2D.Float(
+                    x + JBUI.scale(2f), y + JBUI.scale(2f),
+                    JBUI.scale(12f), JBUI.scale(12f),
+                    JBUI.scale(2.6f), JBUI.scale(2.6f)
+                )
+            )
+            // 表头：整宽横线，把表单与普通字段列表区分开
+            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.drawLine(
+                x + JBUI.scale(4), y + JBUI.scale(5),
+                x + JBUI.scale(12), y + JBUI.scale(5)
+            )
+            // 字段区：标签列与输入列之间一条竖分隔线
+            g2.color = FIELD
+            g2.stroke = BasicStroke(JBUI.scale(1f))
+            g2.drawLine(
+                x + JBUI.scale(7), y + JBUI.scale(7),
+                x + JBUI.scale(7), y + JBUI.scale(13)
+            )
+            // 两行字段：每行左侧字段名短线、右侧输入值短线
+            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            for (row in intArrayOf(8, 11)) {
+                g2.drawLine(
+                    x + JBUI.scale(4), y + JBUI.scale(row),
+                    x + JBUI.scale(6), y + JBUI.scale(row)
+                )
+                g2.drawLine(
+                    x + JBUI.scale(8), y + JBUI.scale(row),
+                    x + JBUI.scale(12), y + JBUI.scale(row)
+                )
+            }
         } finally {
             g2.dispose()
         }

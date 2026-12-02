@@ -90,4 +90,9 @@
       <option name="FOREGROUND" value="cc7832" />
     </value>
   </option>
+  <option name="LUCKY_ASYNC_EXECUTOR_POOL">
+    <value>
+      <option name="FOREGROUND" value="cc7832" />
+    </value>
+  </option>
 </list>

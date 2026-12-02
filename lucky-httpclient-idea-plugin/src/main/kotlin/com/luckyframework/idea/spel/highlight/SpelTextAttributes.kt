@@ -60,6 +60,12 @@ object SpelTextAttributes {
         DefaultLanguageHighlighterColors.KEYWORD
     )
 
+    /** `@Async` / `@AsyncExecutor` 线程池属性中的备用池名；未注册主题回退到常量样式。 */
+    val ASYNC_EXECUTOR_POOL: TextAttributesKey = key(
+        "LUCKY_ASYNC_EXECUTOR_POOL",
+        DefaultLanguageHighlighterColors.CONSTANT
+    )
+
     fun all(): List<TextAttributesKey> = listOf(
         VARIABLE,
         FUNCTION,
@@ -77,7 +83,8 @@ object SpelTextAttributes {
         PARENTHESES,
         SPRING_PLACEHOLDER,
         SPRING_PLACEHOLDER_DEFAULT,
-        SPRING_PLACEHOLDER_DELIMITER
+        SPRING_PLACEHOLDER_DELIMITER,
+        ASYNC_EXECUTOR_POOL
     )
 
     private fun key(externalName: String, fallback: TextAttributesKey): TextAttributesKey =

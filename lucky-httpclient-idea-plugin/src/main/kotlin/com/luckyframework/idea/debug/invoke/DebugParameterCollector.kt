@@ -65,6 +65,8 @@ class DebugParameterCollector(
                 visited = emptySet(),
                 depth = 0,
                 required = true,
+                // 方法参数允许用 Java 代码构造接口/抽象类实例
+                allowCode = true,
                 // 参数表单只展开可反序列化的字段，getter 计算属性不能填
                 includeGetters = false
             )
@@ -103,11 +105,12 @@ class DebugParameterCollector(
         visited: Set<String>,
         depth: Int,
         required: Boolean,
-        includeGetters: Boolean
+        includeGetters: Boolean,
+        allowCode: Boolean = false
     ): DebugParameter {
         val enumClass = enumClassOf(type)
         val unsupported = unsupportedReasonOf(type)
-        val kind = kindOf(type, enumClass, unsupported)
+        val kind = kindOf(type, enumClass, unsupported, allowCode)
         return DebugParameter(
             index = index,
             name = name,
@@ -471,7 +474,8 @@ class DebugParameterCollector(
     private fun kindOf(
         type: PsiType,
         enumClass: PsiClass?,
-        unsupported: String?
+        unsupported: String?,
+        allowCode: Boolean
     ): DebugParameterKind {
         if (unsupported != null) {
             return DebugParameterKind.UNSUPPORTED
@@ -486,7 +490,7 @@ class DebugParameterCollector(
                 DebugParameterKind.LIST
             }
         }
-        return when (erasedName(type)) {
+        val basic = when (erasedName(type)) {
             "java.lang.String" -> DebugParameterKind.STRING
             "boolean", "java.lang.Boolean" -> DebugParameterKind.BOOLEAN
             "byte", "short", "int",
@@ -504,6 +508,26 @@ class DebugParameterCollector(
             "java.util.Map" -> DebugParameterKind.MAP
             else -> DebugParameterKind.OBJECT
         }
+        if (basic != DebugParameterKind.OBJECT) {
+            return basic
+        }
+        // 接口与抽象类没有可反序列化的字段，交给 Label 模式的 Java 代码构造
+        return if (allowCode && isCodeType(type)) DebugParameterKind.CODE else DebugParameterKind.OBJECT
+    }
+
+    /**
+     * 是否只能通过 Java 代码构造实例的类型。
+     *
+     * 常见 JDK 接口继续按 JSON 处理：CharSequence/String 走文本，
+     * Number/JsonNode 交给 Jackson 按目标类型转换，避免把普通参数变成代码参数。
+     */
+    private fun isCodeType(type: PsiType): Boolean {
+        val psiClass = (type as? PsiClassType)?.resolve() ?: return false
+        val qualified = psiClass.qualifiedName ?: return false
+        if (qualified in JSON_CAPABLE_TYPES || psiClass.isAnnotationType) {
+            return false
+        }
+        return psiClass.isInterface || psiClass.hasModifierProperty(PsiModifier.ABSTRACT)
     }
 
     private fun enumClassOf(type: PsiType): PsiClass? {
@@ -558,6 +582,13 @@ class DebugParameterCollector(
             "io.swagger.v3.oas.annotations.Parameter" to "description",
             "io.swagger.annotations.ApiModelProperty" to "value",
             "io.swagger.annotations.ApiParam" to "value"
+        )
+
+        /** 这些接口/抽象类型能由文本或 Jackson 直接转换，不当作代码参数。 */
+        private val JSON_CAPABLE_TYPES = setOf(
+            "java.lang.CharSequence",
+            "java.lang.Number",
+            "com.fasterxml.jackson.databind.JsonNode"
         )
 
         private val WHITESPACE = Regex("\\s+")

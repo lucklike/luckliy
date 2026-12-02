@@ -61,7 +61,6 @@ import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
-import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
@@ -90,6 +89,7 @@ import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListCellRenderer
+import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 
 /**
@@ -298,7 +298,7 @@ internal class DebugResultView(
      */
     private val kindRenderer = KindOptionRenderer()
 
-    private val kindCombo = ComboBox<KindOption>().apply {
+    private val kindCombo = ArrowlessComboBox<KindOption>().apply {
         isFocusable = false
         isOpaque = false
         // 与元信息行同底色：部分 LAF 会强制绘制 ComboBox 背景
@@ -335,27 +335,9 @@ internal class DebugResultView(
     /** 重建下拉模型期间抑制选中回调，避免把程序化选中当成用户操作。 */
     private var updatingKindModel = false
 
-    /**
-     * SpEL 表达式图标：只在 JSON 结果时出现，选中后展开胶囊下方的表达式输入框。
-     *
-     * 放在数据类型文字的左侧，仍贴整行最右侧，不挤占胶囊行。
-     */
-    private val expressionToggle = ExpressionToggleLabel().apply {
-        toolTipText = "展开 SpEL 表达式栏"
-        isVisible = false
-        addMouseListener(object : MouseAdapter() {
-            override fun mouseClicked(event: MouseEvent) {
-                if (SwingUtilities.isLeftMouseButton(event)) {
-                    setExpressionBarVisible(!expressionBar.isVisible)
-                }
-            }
-        })
-    }
-
-    /** 元信息行右侧：表达式图标 + 数据类型下拉框。 */
-    private val kindArea = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(2), 0)).apply {
+    /** 元信息行右侧：数据类型下拉框。 */
+    private val kindArea = JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply {
         isOpaque = false
-        add(expressionToggle)
         add(kindCombo)
     }
 
@@ -462,6 +444,34 @@ internal class DebugResultView(
 
     // ===== 工具栏 =====
 
+    /**
+     * SpEL 表达式入口：只在 JSON 结果时出现，选中后展开胶囊下方的表达式输入框。
+     *
+     * 固定排在正文右侧工具栏的第一个位置，与注释、格式化等结果动作同列。
+     */
+    private val expressionAction = object : ToggleAction(
+        "SpEL Expression",
+        "Expand SpEL expression bar",
+        EXPRESSION_ICON_NORMAL
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun isSelected(e: AnActionEvent): Boolean = expressionBar.isVisible
+
+        override fun setSelected(e: AnActionEvent, state: Boolean) = setExpressionBarVisible(state)
+
+        override fun update(e: AnActionEvent) {
+            val available = originalJsonBody != null
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
+            e.presentation.icon =
+                if (expressionBar.isVisible) EXPRESSION_ICON_SELECTED else EXPRESSION_ICON_NORMAL
+            e.presentation.description =
+                if (expressionBar.isVisible) "Collapse SpEL expression bar"
+                else "Expand SpEL expression bar"
+        }
+    }
+
     private val formatAction = object : AnAction(
         "Format Result",
         "Reformat the JSON/XML/HTML result using the IDE code style",
@@ -505,7 +515,7 @@ internal class DebugResultView(
         }
     }
 
-    /** 字段注释开关：工具栏第一个图标，默认关闭。 */
+    /** 字段注释开关：默认关闭。 */
     private val commentAction = object : ToggleAction(
         "Show Field Comments",
         "Show Javadoc comments after JSON fields",
@@ -577,19 +587,22 @@ internal class DebugResultView(
         }
     }
 
+    /** 结果工具栏的动作与顺序；SpEL 表达式入口固定排在最上面。 */
+    private val toolbarActions = listOf(
+        expressionAction,
+        previewAction,
+        commentAction,
+        formatAction,
+        copyAction,
+        singleLineAction,
+        wrapAction
+    )
+
     /** 结果工具栏：与 Logs 一样竖排在正文右侧。 */
     private val toolbar = ActionManager.getInstance()
         .createActionToolbar(
             "LuckyHttpClient.DebugResult",
-            DefaultActionGroup().apply {
-                // HTML 预览是结果页的主动作，固定排在第一个
-                add(previewAction)
-                add(commentAction)
-                add(formatAction)
-                add(copyAction)
-                add(singleLineAction)
-                add(wrapAction)
-            },
+            DefaultActionGroup().apply { toolbarActions.forEach { add(it) } },
             false
         )
         .apply { setTargetComponent(this@DebugResultView.cards) }
@@ -605,8 +618,9 @@ internal class DebugResultView(
     private val metaPanel = JPanel(BorderLayout()).apply {
         isOpaque = true
         background = editorBackground
-        border = JBUI.Borders.empty(2, 8, 2, 6)
-        // 三个胶囊左对齐，表达式图标与数据类型下拉框贴最右侧
+        // 右侧不留白：数据类型文字是整行最右元素，直接贴到面板右边缘
+        border = JBUI.Borders.empty(2, 8, 2, 0)
+        // 三个胶囊左对齐，数据类型下拉框贴最右侧
         add(metaRow, BorderLayout.WEST)
         add(kindArea, BorderLayout.EAST)
         isVisible = false
@@ -792,10 +806,10 @@ internal class DebugResultView(
             return
         }
         expressionBar.isVisible = visible
-        expressionToggle.setSelected(visible)
-        expressionToggle.toolTipText = if (visible) "收起 SpEL 表达式栏" else "展开 SpEL 表达式栏"
         headerPanel.revalidate()
         headerPanel.repaint()
+        // 工具栏图标同步选中态与悬停提示
+        toolbar.updateActionsAsync()
         if (visible) {
             expressionBar.requestInputFocus()
         }
@@ -810,7 +824,8 @@ internal class DebugResultView(
         expressionBar.clearInput()
         expressionBar.setApplied(emptyList())
         setExpressionBarVisible(false)
-        expressionToggle.isVisible = originalJsonBody != null
+        // 可见性跟着结果语言变化：收起时提前返回，这里补一次刷新
+        toolbar.updateActionsAsync()
         updateExpressionModels()
     }
 
@@ -941,45 +956,13 @@ internal class DebugResultView(
         updatingKindModel = false
         kindCombo.isEnabled = lastBody != null
         kindCombo.toolTipText = kindHint()
-        // 先收紧箭头按钮宽度，再重新布局，否则会沿用旧的按钮尺寸
-        tightenKindArrow()
+        // 下拉箭头已隐藏：类型文字贴整行最右侧，点击文字弹出选项
         kindCombo.revalidate()
         kindCombo.repaint()
     }
 
-    /**
-     * 收紧下拉箭头按钮：平台箭头按钮比图标本身宽，类型文字与箭头之间会多出
-     * 一段空白；这里把按钮宽度压到图标宽度以内，让图标和文字贴得更近。
-     */
-    private fun tightenKindArrow() {
-        kindArrowButtons().forEach { button ->
-            val iconWidth = button.icon?.iconWidth ?: JBUI.scale(16)
-            // 新 UI 的箭头是 16px 的 ChevronDown 图标，图形居中约 8px；
-            // 按钮宽度压到 10px 时图标仍完整，但左侧空白基本消失
-            val width = (iconWidth - JBUI.scale(6)).coerceAtLeast(JBUI.scale(10))
-            val height = button.preferredSize.height.takeIf { it > 0 } ?: JBUI.scale(16)
-            val size = Dimension(width, height)
-            button.preferredSize = size
-            button.minimumSize = size
-            button.margin = Insets(0, 0, 0, 0)
-        }
-    }
-
-    /** 递归收集 ComboBox 里的按钮：不同 LAF 会把箭头放在直接子组件或容器中。 */
-    private fun collectButtons(component: Component, out: MutableList<JButton>) {
-        if (component is JButton) {
-            out += component
-        }
-        if (component is Container) {
-            component.components.forEach { collectButtons(it, out) }
-        }
-    }
-
-    private fun kindArrowButtons(): List<JButton> {
-        val buttons = ArrayList<JButton>()
-        collectButtons(kindCombo, buttons)
-        return buttons
-    }
+    /** 收集 ComboBox 里的箭头按钮：与无箭头下拉框共用同一套递归查找。 */
+    private fun kindArrowButtons(): List<JButton> = comboBoxArrowButtons(kindCombo)
 
     /** 下拉项文字：Auto 项标注自动识别的结果，其余项就是类型本身。 */
     private fun optionLabel(option: KindOption): String {
@@ -1817,14 +1800,7 @@ internal class DebugResultView(
 
     /** 结果工具栏的动作文案；用于确认折叠/展开动作已移除、单行动作已加入。 */
     internal fun toolbarActionTextsForTest(): List<String> =
-        listOf(
-            previewAction,
-            commentAction,
-            formatAction,
-            copyAction,
-            singleLineAction,
-            wrapAction
-        ).map { it.templatePresentation.text }
+        toolbarActions.map { it.templatePresentation.text }
 
     /** 字段注释开关的当前状态；默认关闭。 */
     internal fun commentsEnabledForTest(): Boolean = showComments
@@ -1885,16 +1861,11 @@ internal class DebugResultView(
     }
 
     /** 当前结果是否提供 SpEL 表达式入口（只有 JSON 结果）。 */
-    internal fun expressionToggleVisibleForTest(): Boolean = expressionToggle.isVisible
+    internal fun expressionToggleVisibleForTest(): Boolean = originalJsonBody != null
 
-    /** 表达式图标是否位于数据类型下拉框左侧、同处元信息行最右侧。 */
-    internal fun expressionToggleBesideKindForTest(): Boolean {
-        val layout = metaPanel.layout as? BorderLayout ?: return false
-        val area = layout.getLayoutComponent(BorderLayout.EAST) as? JPanel ?: return false
-        return area.components.size == 2 &&
-            area.components[0] === expressionToggle &&
-            area.components[1] === kindCombo
-    }
+    /** 表达式图标是否位于正文右侧工具栏的第一个位置。 */
+    internal fun expressionToggleFirstOnToolbarForTest(): Boolean =
+        toolbarActions.firstOrNull() === expressionAction
 
     internal fun expressionBarVisibleForTest(): Boolean = expressionBar.isVisible
 
@@ -1982,10 +1953,40 @@ internal class DebugResultView(
     /** 数据类型文字字体；应与元信息胶囊使用同一个字体。 */
     internal fun kindFontForTest(): Font = pillFont
 
+    /** 元信息行右侧留白；数据类型文字应贴近面板右边缘。 */
+    internal fun kindAreaRightGapForTest(): Int = metaPanel.insets.right
+
+    /** 折叠显示的类型文字对齐：右对齐才能贴住元信息行最右侧。 */
+    internal fun kindFoldedAlignmentForTest(): Int {
+        val option = kindCombo.selectedItem as? KindOption ?: KindOption(null)
+        val rendered = kindRenderer.getListCellRendererComponent(JList(), option, -1, false, false)
+        return (rendered as? JLabel)?.horizontalAlignment ?: -1
+    }
+
+    /** 折叠显示的右侧内边距：贴右但不能贴死，否则最后一个字符会被组件边缘裁掉。 */
+    internal fun kindFoldedRightInsetForTest(): Int {
+        val option = kindCombo.selectedItem as? KindOption ?: KindOption(null)
+        val rendered = kindRenderer.getListCellRendererComponent(JList(), option, -1, false, false)
+        // 校验带参版本：文本布局走的是这条路径
+        return (rendered as? JComponent)?.getInsets(Insets(0, 0, 0, 0))?.right ?: -1
+    }
+
+    /** 布局后数据类型下拉是否贴住元信息行右缘（箭头不再占位）。 */
+    internal fun kindComboFlushRightForTest(): Boolean {
+        val area = (metaPanel.layout as? BorderLayout)
+            ?.getLayoutComponent(BorderLayout.EAST) as? JPanel ?: return false
+        area.doLayout()
+        return kindCombo.x + kindCombo.width == area.width
+    }
+
     /** 下拉箭头按钮数量；平台 ComboBox 的箭头是组件里的 JButton。 */
     internal fun kindArrowButtonCountForTest(): Int = kindArrowButtons().size
 
-    /** 箭头按钮宽度；应不大于图标宽度，保证与类型文字贴得足够近。 */
+    /** 箭头的可见性；箭头已隐藏，类型文字成为最右侧元素。 */
+    internal fun kindArrowButtonVisibleForTest(): Boolean =
+        kindArrowButtons().firstOrNull()?.isVisible ?: false
+
+    /** 箭头按钮宽度；隐藏后应不占宽度。 */
     internal fun kindArrowButtonWidthForTest(): Int =
         kindArrowButtons().firstOrNull()?.preferredSize?.width ?: 0
 
@@ -2126,40 +2127,6 @@ internal class DebugResultView(
         }
     }
 
-    /** 表达式入口图标：选中时用胶囊同款底色标出当前展开状态。 */
-    private class ExpressionToggleLabel : JBLabel(AllIcons.Nodes.Function) {
-        private var selected = false
-
-        init {
-            isOpaque = false
-            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-            border = JBUI.Borders.empty(1, 3)
-        }
-
-        fun setSelected(value: Boolean) {
-            if (selected == value) {
-                return
-            }
-            selected = value
-            repaint()
-        }
-
-        override fun paintComponent(g: Graphics) {
-            if (selected) {
-                val g2 = g.create() as Graphics2D
-                try {
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                    g2.color = EXPRESSION_TOGGLE_BACKGROUND
-                    val arc = height
-                    g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-                } finally {
-                    g2.dispose()
-                }
-            }
-            super.paintComponent(g)
-        }
-    }
-
     /**
      * 数据类型下拉项渲染：与右上角当前类型同字体、同图标、同颜色。
      *
@@ -2188,12 +2155,22 @@ internal class DebugResultView(
                 // ComboBox 绘制当前值时会调用 setForeground 覆盖类型色，
                 // 这里固定返回类型色，保证切换数据类型后颜色不丢
                 override fun getForeground(): Color = visual.color
+
+                // 平台绘制当前值时会清空 JLabel 的 border，内边距必须由 insets 提供；
+                // BasicLabelUI 排文本只走带参 getInsets(Insets)，而 JComponent 无 border 时
+                // 该实现会把 insets 归零，所以两个版本都要覆写，右侧留白才真正生效
+                override fun getInsets(): Insets = JBUI.insets(0, 4, 0, 6)
+
+                override fun getInsets(insets: Insets?): Insets =
+                    (insets ?: Insets(0, 0, 0, 0)).apply { set(0, JBUI.scale(4), 0, JBUI.scale(6)) }
             }.apply {
                 icon = visual.icon
                 font = pillFont
                 iconTextGap = JBUI.scale(3)
-                border = JBUI.Borders.empty(0, 4, 0, 0)
-                if (index >= 0 && list != null) {
+                if (index < 0) {
+                    // 折叠显示铺满整个下拉宽度，右对齐才能让文字贴住元信息行右缘
+                    horizontalAlignment = SwingConstants.RIGHT
+                } else if (list != null) {
                     // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
                     isOpaque = true
                     background = if (selected) list.selectionBackground else list.background
@@ -2364,8 +2341,17 @@ internal class DebugResultView(
         /** 泛型参数链接色：紫色，和容器类明确区分。 */
         private val TYPE_ARGUMENT_LINK_COLOR = JBColor(Color(0x7B3FBF), Color(0xC9A0FF))
 
-        /** 表达式入口选中底色：与表达式胶囊同色。 */
-        private val EXPRESSION_TOGGLE_BACKGROUND = JBColor(Color(0xEAF1FE), Color(0x2B3A4F))
+        /** 收起态：括号中性灰，`#` 用高对比中性色，小尺寸下也能看清。 */
+        private val EXPRESSION_ICON_NORMAL = SpelExpressionIcon(
+            bracket = JBColor(Color(0x6C707E), Color(0xCED0D6)),
+            hash = JBColor(Color(0x2B2D30), Color(0xF2F3F5))
+        )
+
+        /** 展开态：括号用 SpEL 紫，`#` 用提亮的定界符橙，呼应编辑器里的表达式配色。 */
+        private val EXPRESSION_ICON_SELECTED = SpelExpressionIcon(
+            bracket = JBColor(Color(0x7B3FBF), Color(0xC9A0FF)),
+            hash = JBColor(Color(0xB35C00), Color(0xFF9F45))
+        )
 
         /** 类型胶囊配色：淡紫底 + 深紫字，与蓝色容器类、紫色参数呼应。 */
         private val TYPE_PILL_PALETTE = BadgePalette(
@@ -2403,7 +2389,8 @@ internal class DebugResultView(
         private const val HTML_SNIFF_CHARS = 256
 
         /** 正文被 launcher 截断时数据类型下拉的悬停提示。 */
-        private const val TRUNCATED_HINT = "响应体过大，仅展示开头部分，HTML 预览可能不完整"
+        private const val TRUNCATED_HINT =
+            "The body is too large; only the beginning is shown, so the HTML preview may be incomplete"
 
         private val SUCCESS_PALETTE = BadgePalette(
             JBColor(Color(0xE6F4EA), Color(0x1E3A24)),
@@ -2455,5 +2442,68 @@ private object SingleLineIcon : Icon {
         } finally {
             g2.dispose()
         }
+    }
+}
+
+/**
+ * SpEL 表达式图标：`#{}` 语法符号。
+ *
+ * 平台 `AllIcons.Nodes.Function` 是个带圆圈的 f(x)，与「展开表达式输入栏」
+ * 的动作关联弱。这里按 SpEL 自身的书写顺序写 `#{}`：`#` 在左，一对花括号
+ * 在右，一眼能读出是可编辑的 SpEL 表达式。
+ *
+ * 与工具栏 `[#]` 字段注释图标同款：18px 画布 + SansSerif Bold 10px 文本。
+ * 按字形墨水边界排版：字符 advance 自带左右留白，直接 drawString 会让
+ * `#` 看起来偏离花括号中心；`#` 与 `{}` 的墨水垂直中心都对齐画布中线。
+ * 两类颜色由调用方传入：收起用中性灰，展开后换成 SpEL 紫与定界符橙。
+ */
+private class SpelExpressionIcon(
+    private val bracket: Color,
+    private val hash: Color
+) : Icon {
+
+    override fun getIconWidth(): Int = JBUI.scale(18)
+
+    override fun getIconHeight(): Int = JBUI.scale(18)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(
+                RenderingHints.KEY_TEXT_ANTIALIASING,
+                RenderingHints.VALUE_TEXT_ANTIALIAS_ON
+            )
+            g2.font = Font(Font.SANS_SERIF, Font.BOLD, JBUI.scale(10))
+            val frc = g2.fontRenderContext
+            val hashGlyph = g2.font.createGlyphVector(frc, HASH)
+            val braceGlyph = g2.font.createGlyphVector(frc, BRACES)
+            val hashBounds = hashGlyph.getPixelBounds(frc, 0f, 0f)
+            val braceBounds = braceGlyph.getPixelBounds(frc, 0f, 0f)
+            // 以墨水宽度排版，两端不留白；`#` 比花括号矮，垂直中心也要对齐
+            val gap = JBUI.scale(1.5f)
+            val total = hashBounds.width + gap + braceBounds.width
+            val left = (iconWidth - total) / 2f
+            val centerY = iconHeight / 2f
+            g2.color = hash
+            g2.drawGlyphVector(
+                hashGlyph,
+                x + left - hashBounds.x,
+                y + centerY - hashBounds.height / 2f - hashBounds.y
+            )
+            g2.color = bracket
+            g2.drawGlyphVector(
+                braceGlyph,
+                x + left + hashBounds.width + gap - braceBounds.x,
+                y + centerY - braceBounds.height / 2f - braceBounds.y
+            )
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private companion object {
+        /** 井号与花括号分开绘制，才能分别着色。 */
+        const val HASH = "#"
+        const val BRACES = "{}"
     }
 }

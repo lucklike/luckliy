@@ -101,6 +101,15 @@ class SpelReferenceSearcher :
         if (!project.isInitialized || request.name.isEmpty()) {
             return true
         }
+        // 文本搜索会顺带解析命中文件的注入语言，IntelliLang 的
+        // ConcatenationInjector 在解析 `@Language` 拼接时按变量再次发起
+        // ReferencesSearch，重入本搜索器后又执行一次文本搜索，形成
+        // 搜索 → 注入解析 → ReferencesSearch → 搜索 的无限递归直到
+        // StackOverflowError。内层查询只是为注解变量找 Java 用法，不需要
+        // SpEL 结果，同线程重入时直接跳过。
+        if (SEARCHING_IN_THREAD.get() == true) {
+            return true
+        }
         val processor = object : TextOccurenceProcessor {
             override fun execute(element: PsiElement, offsetInElement: Int): Boolean {
                 val literal = element as? PsiLiteralExpression
@@ -120,13 +129,19 @@ class SpelReferenceSearcher :
                 return true
             }
         }
-        return PsiSearchHelper.getInstance(project).processElementsWithWord(
-            processor,
-            scope,
-            request.name,
-            UsageSearchContext.ANY,
-            true
-        )
+        SEARCHING_IN_THREAD.set(true)
+        return try {
+            PsiSearchHelper.getInstance(project).processElementsWithWord(
+                processor,
+                scope,
+                request.name,
+                UsageSearchContext.ANY,
+                true
+            )
+        } finally {
+            // 池化线程要清理标记，避免影响线程上的后续任务
+            SEARCHING_IN_THREAD.remove()
+        }
     }
 
     private fun searchScopeOf(
@@ -213,5 +228,10 @@ class SpelReferenceSearcher :
 
     companion object {
         private const val FUNCTION_ALIAS = "com.luckyframework.httpclient.proxy.spel.FunctionAlias"
+
+        /**
+         * 当前线程是否正在执行文本搜索，用于阻断注入解析触发的重入递归。
+         */
+        private val SEARCHING_IN_THREAD = ThreadLocal<Boolean>()
     }
 }

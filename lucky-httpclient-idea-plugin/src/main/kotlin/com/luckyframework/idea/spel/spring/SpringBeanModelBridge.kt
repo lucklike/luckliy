@@ -4,15 +4,12 @@ import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.module.Module
-import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.util.Key
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiElement
-import com.intellij.psi.util.CachedValue
-import com.intellij.psi.util.CachedValueProvider
-import com.intellij.psi.util.CachedValuesManager
 import com.intellij.psi.util.PsiModificationTracker
+import com.luckyframework.idea.spel.activation.ModuleResolver
 import javax.swing.Icon
 
 /**
@@ -49,9 +46,9 @@ internal class SpringBeanDefinition(
  * `@Bean` 方法名、`@Bean("name")`/`@Bean(name = {...})`、`@Component("name")`、
  * 别名集合与 XML Bean，并能拿到真实的 Bean 类型与声明 PSI。
  *
- * 返回值约定：`null` 表示桥接不可用（没有 Spring 插件、模块没有 Spring 模型、
- * dumb mode 或读取失败），调用方应回退内置启发式；空列表表示模型存在，
- * 但模块里确实没有可识别的 Bean。
+ * 返回值约定：`null` 表示桥接不可用或无法给出任何 Bean（没有 Spring 插件、
+ * 模块没有 Spring 模型、dumb mode、读取失败），调用方应回退内置启发式；
+ * 非空列表是模型与兜底索引的合并结果。空列表不会从这里返回。
  */
 internal object SpringBeanModelBridge {
 
@@ -68,8 +65,17 @@ internal object SpringBeanModelBridge {
         runCatching { service<SpringBeanModelAccess>() }.getOrNull()
     }
 
-    private val cacheKey: Key<CachedValue<List<SpringBeanDefinition>?>> =
-        Key.create("lucky.spring.bean.model")
+    /** 按模块缓存的 Spring 模型扁平化结果：只保存成功读取到的非空模型。 */
+    private class SpringModelEntry(
+        val beans: List<SpringBeanDefinition>,
+        val stamp: Long
+    )
+
+    /**
+     * 缓存放模块的 user data 而不是静态 Map：模块被卸载后条目随模块一起释放，
+     * 不会在插件类加载器里长期持有 `Module` 引用。
+     */
+    private val modelKey: Key<SpringModelEntry> = Key.create("lucky.spring.bean.model")
 
     /** Spring 插件可用时才尝试桥接；单个模块的读取失败在 [beansOf] 内转为 null。 */
     val isAvailable: Boolean
@@ -109,48 +115,76 @@ internal object SpringBeanModelBridge {
             .distinctBy { it.qualifiedName }
     }
 
-    /** 当前元素所属模块；跨模块的 YAML/Java 文本都以所在模块的模型为准。 */
+    /**
+     * 当前元素所属模块；跨模块的 YAML/Java 文本都以所在模块的模型为准。
+     *
+     * 不能用 `ModuleUtilCore.findModuleForPsiElement`：它依赖 ProjectFileIndex，
+     * 文件刚打开、索引尚未就绪时会返回 null，导致 Bean 查找退化为类名猜测；
+     * [ModuleResolver] 只读模块模型与内容根，任何线程与索引阶段都稳定。
+     */
     fun moduleOf(anchor: PsiElement?): Module? =
-        anchor?.let { runCatching { ModuleUtilCore.findModuleForPsiElement(it) }.getOrNull() }
+        anchor?.let { runCatching { ModuleResolver.moduleOf(it) }.getOrNull() }
 
     /**
-     * Spring 模型本身按 PSI 版本缓存，这里再缓存「扁平化后的 Bean 列表」，
-     * 避免每次补全都重新遍历整个模型；PSI 变化后由平台丢弃缓存。
+     * Spring 模型是首选来源；Lucky 组件与 `@Bean` 方法索引按运行期规则补充。
      *
-     * Lucky 的 `@HttpClient`/`@LuckyComponent` 接口不是 Spring 静态模型里的
-     * Bean（运行期由 `ImportBeanDefinitionRegistrar` 注册），这里按注册规则
-     * 合并 [LuckyBeanIndex] 的结果：Spring 模型没有该 Bean 时补充，已有同名
-     * Bean 时不重复添加；没有 Spring 插件时也返回 Lucky 组件，让 `@Bean`
-     * 检查与补全在社区版同样可用。
+     * Lucky 的 `@HttpClient`/`@LuckyComponent` 接口由
+     * `ImportBeanDefinitionRegistrar` 注册，`@Bean` 方法名/自定义名也无法由
+     * 类名反推，官方模型都可能暂时看不到：Spring 模型没有的名字由兜底索引
+     * 补充，已有同名 Bean 时不重复添加；没有 Spring 插件时也返回兜底结果，
+     * 让 `@Bean` 检查与补全在社区版同样可用。
+     *
+     * 返回值约定：`null` 表示模型与兜底索引都无法给出任何 Bean，调用方可以
+     * 回退类名启发式；空列表不在这里出现。
      */
     private fun beansOf(module: Module): List<SpringBeanDefinition>? {
         val springBeans = springBeansOf(module)
-        val luckyBeans = LuckyBeanIndex.beansOf(module)
+        val fallbackBeans = fallbackBeansOf(module)
         if (springBeans == null) {
-            return luckyBeans.ifEmpty { null }
+            // Spring 模型暂时不可判定（未建模/读取失败）：兜底索引仍是可用的
+            // 解析目标，模型就绪后下一次访问重新合并
+            return fallbackBeans.ifEmpty { null }
         }
-        if (luckyBeans.isEmpty()) {
-            return springBeans
-        }
-        val names = springBeans.mapTo(HashSet()) { it.name }
-        return springBeans + luckyBeans.filter { it.name !in names }
+        return merge(springBeans, fallbackBeans)
     }
 
+    private fun fallbackBeansOf(module: Module): List<SpringBeanDefinition> =
+        merge(LuckyBeanIndex.beansOf(module), SpringBeanConfigIndex.beansOf(module))
+
+    /** 主来源优先；补充来源只添加主名与别名都不冲突的 Bean。 */
+    private fun merge(
+        primary: List<SpringBeanDefinition>,
+        extra: List<SpringBeanDefinition>
+    ): List<SpringBeanDefinition> {
+        if (extra.isEmpty()) {
+            return primary
+        }
+        val names = primary.flatMapTo(HashSet()) { it.names }
+        return primary + extra.filter { bean -> bean.names.none { it in names } }
+    }
+
+    /**
+     * Spring 模型的扁平化结果，按 PSI 版本缓存。
+     *
+     * 只缓存成功读取到的非空模型：项目刚打开时模型可能暂时为空，若把空结果
+     * 也缓存住，`@Bean` 名字会在整个会话里被误报为未解析，直到用户编辑触发
+     * PSI 计数变化；空结果直接返回 null，下一次访问重新读取模型。
+     */
     private fun springBeansOf(module: Module): List<SpringBeanDefinition>? {
         val access = access ?: return null
         if (DumbService.isDumb(module.project)) {
             return null
         }
-        return CachedValuesManager.getManager(module.project).getCachedValue(
-            module,
-            cacheKey,
-            CachedValueProvider<List<SpringBeanDefinition>?> {
-                CachedValueProvider.Result.create(
-                    runCatching { access.beans(module) }.getOrNull(),
-                    PsiModificationTracker.MODIFICATION_COUNT
-                )
-            },
-            false
-        )
+        val stamp = PsiModificationTracker.getInstance(module.project).modificationCount
+        val cached = module.getUserData(modelKey)
+        if (cached != null && cached.stamp == stamp) {
+            return cached.beans
+        }
+        val beans = runCatching { access.beans(module) }.getOrNull() ?: return null
+        if (beans.isEmpty()) {
+            return null
+        }
+        module.putUserData(modelKey, SpringModelEntry(beans, stamp))
+        return beans
     }
 }

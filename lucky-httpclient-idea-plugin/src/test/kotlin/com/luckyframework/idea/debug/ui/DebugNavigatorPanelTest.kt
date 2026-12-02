@@ -2,16 +2,26 @@ package com.luckyframework.idea.debug.ui
 
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.ide.highlighter.JavaFileType
+import com.intellij.json.JsonFileType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.ex.EditorEx
+import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
+import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.platform.backend.documentation.DocumentationTarget
+import com.intellij.psi.PsiFile
+import com.intellij.psi.impl.ResolveScopeManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.JBSplitter
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
@@ -25,6 +35,7 @@ import java.awt.BorderLayout
 import java.awt.Color
 import java.io.File
 import java.util.Base64
+import javax.swing.SwingConstants
 
 class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
@@ -1077,6 +1088,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val view = panel.resultViewForTest()
             assertEquals(
                 listOf(
+                    "SpEL Expression",
                     "Preview HTML",
                     "Show Field Comments",
                     "Format Result",
@@ -1757,12 +1769,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 val autoOption = view.kindOptionVisualForTest(null)!!
                 assertEquals("Auto (Html)", autoOption.first)
                 assertEquals(kindFont, autoOption.second)
-                // 箭头按钮能被找到，间隙收紧才会生效
-                assertTrue("下拉箭头按钮应存在", view.kindArrowButtonCountForTest() > 0)
-                assertTrue(
-                    "箭头按钮宽度应不大于图标宽度",
-                    view.kindArrowButtonWidthForTest() <= view.kindIconForTest()!!.iconWidth
-                )
+                // 箭头已隐藏：类型文字贴整行最右侧，点击文字弹出下拉
+                assertTrue("下拉箭头按钮应仍可被找到", view.kindArrowButtonCountForTest() > 0)
+                assertFalse("下拉箭头应隐藏", view.kindArrowButtonVisibleForTest())
+                assertEquals("隐藏后箭头不应占宽度", 0, view.kindArrowButtonWidthForTest())
+                assertEquals("数据类型文字应贴到最右边缘", 0, view.kindAreaRightGapForTest())
                 // 平台绘制当前值时会把前景色改成 ComboBox 默认色，类型色不能被冲掉
                 assertEquals(
                     "下拉文字应保留类型色",
@@ -1930,13 +1941,414 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test more menu hosts argument switches`() {
+    fun `test more menu hosts header switches only`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
+            // 参数模式已移到 Args 行右侧的下拉框，不再进入「更多」菜单
             assertEquals(
-                listOf("Show method path", "JSON arguments", "Web server"),
+                listOf("Show method path", "Web server"),
                 panel.moreOptionsForTest()
             )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test argument mode combo sits on the args header right`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            assertEquals(listOf("Form", "Json", "Label"), panel.argumentModeOptionsForTest())
+            assertTrue(
+                "mode combo should sit at the args header right",
+                panel.argumentModeComboOnHeaderRightForTest()
+            )
+            // 箭头已去掉：模式文字贴 Args 行最右侧，点击文字展开下拉
+            assertTrue("mode combo arrow should be hidden", panel.argumentModeComboArrowHiddenForTest())
+            assertEquals("模式文字应贴到最右边缘", 0, panel.argumentModeRightGapForTest())
+            // 简单参数默认表单模式
+            assertEquals("Form", panel.argumentModeComboSelectedForTest())
+            assertFalse(panel.isJsonModeForTest())
+            assertTrue(panel.argumentModeComboEnabledForTest())
+
+            // 下拉选择 JSON：参数卡片与内部状态同步切换
+            panel.selectArgumentModeForTest(1)
+            assertTrue(panel.isJsonModeForTest())
+            assertEquals("Json", panel.argumentModeComboSelectedForTest())
+
+            panel.selectArgumentModeForTest(0)
+            assertFalse(panel.isJsonModeForTest())
+            assertEquals("Form", panel.argumentModeComboSelectedForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test argument mode combo follows the default json mode`() {
+        val panel = panel(requestParameter())
+        try {
+            // 对象参数默认整段 JSON 编辑，下拉框应直接显示 Json
+            assertTrue(panel.isJsonModeForTest())
+            assertEquals("Json", panel.argumentModeComboSelectedForTest())
+
+            // 内部切回表单时，下拉框跟随更新
+            panel.switchJsonModeForTest(false)
+            assertEquals("Form", panel.argumentModeComboSelectedForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label mode replaces args tab with per parameter tabs`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            // 下拉选择 Label：每个方法参数抽成一枚标签
+            panel.selectArgumentModeForTest(2)
+            assertTrue(panel.isLabelModeForTest())
+            assertEquals("Label", panel.argumentModeComboSelectedForTest())
+            assertEquals(listOf("token", "count"), panel.labelTabLabelsForTest())
+            // Args 胶囊隐藏，参数标签从原 Args 位置开始
+            assertTrue(panel.argsTabHiddenInLabelModeForTest())
+            assertTrue(
+                "parameter tabs should take the args tab position",
+                panel.labelTabsOnArgsRowForTest()
+            )
+
+            // 默认选中第一个参数：下方显示该参数的代码编辑器
+            assertEquals(0, panel.selectedLabelIndexForTest())
+            assertTrue(panel.labelTabSelectedForTest(0))
+            assertFalse(panel.labelTabSelectedForTest(1))
+            assertEquals(0, panel.shownLabelEditorForTest())
+            assertTrue(panel.labelEditorTextForTest(0)!!.isNotEmpty())
+
+            // 点击第二个参数标签：编辑器跟着切换
+            panel.selectLabelTabForTest(1)
+            assertEquals(1, panel.selectedLabelIndexForTest())
+            assertTrue(panel.labelTabSelectedForTest(1))
+            assertEquals(1, panel.shownLabelEditorForTest())
+
+            // 切回表单：Args 胶囊恢复显示
+            panel.selectArgumentModeForTest(0)
+            assertFalse(panel.argsTabHiddenInLabelModeForTest())
+            assertFalse(panel.isLabelModeForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label editor shows line numbers in the logs font`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.setLabelEditorTextForTest(0, "\"中文参数\"")
+            var font: String? = null
+            var lineNumbers: Boolean? = null
+            var editorBackground: Color? = null
+            ApplicationManager.getApplication().invokeAndWait {
+                font = panel.labelEditorFontFamilyForTest(0)
+                lineNumbers = panel.labelEditorLineNumbersForTest(0)
+                editorBackground = panel.labelEditorBackgroundForTest(0)
+            }
+            // 字体与 Logs 窗口、编辑器 scheme 完全一致；中文由编辑器文本层回退显示
+            assertEquals(panel.logFontFamilyForTest(), font)
+            assertEquals(EditorColorsManager.getInstance().globalScheme.editorFontName, font)
+            assertEquals(panel.logBackgroundForTest(), editorBackground)
+            assertTrue("label editor should show line numbers", lineNumbers == true)
+            // 中文按原样保存与读取，不经过任何编码转换，不会乱码
+            assertEquals("\"中文参数\"", panel.labelEditorTextForTest(0))
+            assertEquals("中文参数", panel.labelValuesForTest()["token"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test code parameter defaults to label mode with java editor`() {
+        val panel = panel(
+            requestParameter(),
+            parameter("listener", "demo.EventListener", DebugParameterKind.CODE)
+        )
+        try {
+            // 含 Java 代码参数时直接进 Label，避免用户先在 Form/Json 里碰壁
+            assertTrue("code parameter should open in Label mode", panel.isLabelModeForTest())
+            assertEquals("Label", panel.argumentModeComboSelectedForTest())
+            assertEquals(JavaFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(1))
+            // 补全与错误波浪线由 daemon 提供，daemon 只处理物理 PSI 文件
+            assertTrue(panel.labelEditorHasPsiFileForTest(1))
+            assertTrue(panel.labelEditorPhysicalForTest(1))
+            // 物理文件名必须与骨架的 public 类同名，否则会多出一条文件名告警
+            assertEquals("LuckyDebugArg1.java", panel.labelEditorVirtualFileForTest(1)?.name)
+            assertEquals(true, panel.labelEditorLineNumbersForTest(1))
+            ApplicationManager.getApplication().runReadAction {
+                val codePsi = panel.labelEditorPsiFileForTest(1)
+                assertNotNull(codePsi)
+                // daemon 只为物理 PSI 提供高亮，这是错误波浪线生效的前提
+                assertTrue(DaemonCodeAnalyzer.getInstance(project).isHighlightingAvailable(codePsi!!))
+                // 补全初始化会复制文件并断言副本带 original；物理文件 clone 时自动带上
+                val copy = codePsi.copy() as PsiFile
+                assertSame(codePsi, copy.originalFile)
+                // 临时文件不在模块内：resolve scope 扩展点必须返回项目全量 scope；
+                // 默认的 fileScope 不搜索库，System 等 java.lang 类与项目类都无法解析
+                val scope = ResolveScopeManager.getInstance(project).getResolveScope(codePsi)
+                assertTrue(
+                    "parameter file must use a project-wide resolve scope",
+                    scope.isSearchInLibraries
+                )
+            }
+            // JSON 参数仍使用 JSON 编辑器
+            assertEquals(JsonFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(0))
+
+            val source = panel.labelEditorTextForTest(1).orEmpty()
+            // 物理文件名与骨架类名一致，编辑器能按 Java 源码高亮
+            assertTrue(source, source.contains("public class LuckyDebugArg1"))
+            assertTrue(source, source.contains("public static EventListener create()"))
+            // 对象参数照旧从 JSON 模板继承字段
+            val request = panel.labelEditorTextForTest(0).orEmpty()
+            assertTrue(request, request.contains("\"city\""))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test code label editor survives mode switches`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            val source = "public class LuckyDebugArg0 {\n" +
+                "    public static demo.EventListener create() { return null; }\n" +
+                "}"
+            panel.setLabelEditorTextForTest(0, source)
+
+            // Form 里代码参数只有禁用提示；切回 Label 时不能丢代码
+            panel.selectArgumentModeForTest(0)
+            panel.selectArgumentModeForTest(2)
+            assertEquals(source, panel.labelEditorTextForTest(0))
+            // 提交给编码器时原样返回，交给 launcher 编译
+            assertEquals(source, panel.labelValuesForTest()["listener"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test code label editor runs the java daemon channel`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            var javaTokens = 0
+            var daemonEditor: TextEditor? = null
+            ApplicationManager.getApplication().invokeAndWait {
+                val editor = panel.labelEditorForTest(0)
+                assertNotNull("code editor should be created", editor)
+                // 文件类型是 Java，EditorTextField 先建 lexer 高亮器（关键字着色）
+                val ex = editor as EditorEx
+                assertTrue(
+                    "expected a lexer highlighter: ${ex.highlighter.javaClass.name}",
+                    ex.highlighter is LexerEditorHighlighter
+                )
+                val iterator = ex.highlighter.createIterator(0)
+                while (!iterator.atEnd()) {
+                    javaTokens++
+                    iterator.advance()
+                }
+                // daemon 只处理带 background highlighter 的 TextEditor：
+                // 安装后必须拿到 DaemonBackedTextEditor，而不是默认的 EditorWrapper
+                daemonEditor = TextEditorProvider.getInstance().getTextEditor(editor)
+                assertNotNull(
+                    "daemon background highlighter is required for error waves",
+                    daemonEditor!!.getBackgroundHighlighter()
+                )
+            }
+            assertTrue("expected java lexer tokens, got $javaTokens", javaTokens > 10)
+            assertTrue(
+                "code editor must be registered on the daemon channel: ${daemonEditor!!.javaClass.name}",
+                daemonEditor is DaemonBackedTextEditor
+            )
+            // daemon 分析的目标是物理参数文件
+            assertEquals("LuckyDebugArg0.java", daemonEditor!!.file?.name)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json label editor keeps the default text editor wrapper`() {
+        val panel = panel(requestParameter())
+        try {
+            // 对象参数默认 JSON 模式；切到 Label 才会创建内嵌编辑器
+            panel.selectArgumentModeForTest(2)
+            var daemonEditor: TextEditor? = null
+            ApplicationManager.getApplication().invokeAndWait {
+                val editor = panel.labelEditorForTest(0)
+                assertNotNull("json editor should be created", editor)
+                daemonEditor = TextEditorProvider.getInstance().getTextEditor(editor!!)
+            }
+            // 虚拟 JSON 文件不装 daemon 包装：保持平台默认包装（PsiAwareEditorWrapper，
+            // 其 highlighter 指向虚拟文件，daemon 的 isHighlightingAvailable 会返回 false，
+            // 不会产生分析结果），文件仍是虚拟 JSON 而非临时物理文件
+            assertFalse(
+                "json editor must keep the default wrapper: ${daemonEditor!!.javaClass.name}",
+                daemonEditor is DaemonBackedTextEditor
+            )
+            assertEquals("lucky-argument-0.json", daemonEditor!!.file?.name)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test code argument temp file is removed with the panel`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        val codeFile = panel.labelEditorVirtualFileForTest(0)
+        assertNotNull("code parameter should have a physical file", codeFile)
+        assertTrue(codeFile!!.isValid)
+        Disposer.dispose(panel)
+        // 删除文件是慢操作，面板销毁后由后台线程完成，轮询等待文件失效再断言
+        val deadline = System.currentTimeMillis() + 5_000
+        while (codeFile.isValid && System.currentTimeMillis() < deadline) {
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            Thread.sleep(20)
+        }
+        // 临时文件随面板销毁，不在磁盘上留下垃圾
+        assertFalse("the temp file must be deleted with the panel", codeFile.isValid)
+    }
+
+    fun `test label page seeds object parameter from the json template`() {
+        val panel = panel(
+            requestParameter(),
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            // 对象参数默认 JSON，切到 Label 后每个参数页继承同名 JSON 值
+            panel.switchJsonModeForTest(true)
+            panel.selectArgumentModeForTest(2)
+            assertTrue(panel.isLabelModeForTest())
+            assertEquals(0, panel.selectedLabelIndexForTest())
+
+            val requestText = panel.labelEditorTextForTest(0).orEmpty()
+            assertTrue("object page should keep its fields: $requestText", requestText.contains("\"city\""))
+            assertTrue("object page should keep nested fields: $requestText", requestText.contains("\"lat\""))
+
+            // 页面内容转回表单值后仍是合法 JSON 对象，与 Form 共用同一套编码
+            val values = panel.labelValuesForTest()
+            val request = JsonParser.parseString(values.getValue("request")).asJsonObject
+            assertTrue(request.has("city"))
+            assertTrue(request.getAsJsonObject("location").has("lat"))
+            assertEquals("", values["token"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test switching modes keeps typed form values`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            panel.setInputValueForTest("token", "lucky")
+            panel.setInputValueForTest("count", "42")
+
+            // Form → Json：整段 JSON 带上已输入的参数值
+            panel.selectArgumentModeForTest(1)
+            val json = JsonParser.parseString(panel.jsonTemplateForTest()).asJsonObject
+            assertEquals("lucky", json["token"].asString)
+            assertEquals(42, json["count"].asInt)
+
+            // Json → Form：值回到表单输入框
+            panel.selectArgumentModeForTest(0)
+            assertEquals("lucky", panel.formValuesForTest()["token"])
+            assertEquals("42", panel.formValuesForTest()["count"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test switching to label keeps typed values and back`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            panel.setInputValueForTest("token", "中文参数")
+            panel.setInputValueForTest("count", "7")
+
+            // Form → Label：每个参数页拿到该参数已输入的值
+            panel.selectArgumentModeForTest(2)
+            assertEquals("\"中文参数\"", panel.labelEditorTextForTest(0))
+            assertEquals("7", panel.labelEditorTextForTest(1)?.trim())
+
+            // Label → Form：编辑器里改过的值带回来
+            panel.setLabelEditorTextForTest(1, "8")
+            panel.selectArgumentModeForTest(0)
+            assertEquals("中文参数", panel.formValuesForTest()["token"])
+            assertEquals("8", panel.formValuesForTest()["count"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test switching from json fills form fields and round trips`() {
+        val panel = panel(
+            requestParameter(),
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            val json = """{"request":{"city":"上海","location":{"lat":31.5}},"token":"abc"}"""
+            panel.switchJsonModeForTest(true)
+            panel.setJsonTextForTest(json)
+
+            // Json → Form：对象字段拆回表单输入框
+            panel.selectArgumentModeForTest(0)
+            val values = panel.formValuesForTest()
+            assertEquals("abc", values["token"])
+            val request = JsonParser.parseString(values.getValue("request")).asJsonObject
+            assertEquals("上海", request["city"].asString)
+            assertEquals(31.5, request.getAsJsonObject("location")["lat"].asDouble, 0.0)
+
+            // Form → Json：未改动的值原样带回，手写格式与注释不被重排
+            panel.selectArgumentModeForTest(1)
+            assertEquals(json, panel.jsonTemplateForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test untouched object form keeps the json template`() {
+        val panel = panel(requestParameter())
+        try {
+            // 对象参数默认 JSON；切到 Form 后不填任何字段
+            panel.selectArgumentModeForTest(0)
+            assertEquals("{}", panel.formValuesForTest()["request"])
+
+            // 切回 JSON：空表单不覆盖模板骨架
+            panel.selectArgumentModeForTest(1)
+            val request = JsonParser.parseString(panel.jsonTemplateForTest())
+                .asJsonObject.getAsJsonObject("request")
+            assertTrue(request.has("city"))
+            assertTrue(request.getAsJsonObject("location").has("lat"))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test argument mode fold display is flush right`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            // 折叠显示右对齐 + 箭头布局宽度为 0，文字才能真的贴到行右缘；
+            // 右侧留出内边距，避免最后一个字符被组件边缘裁掉
+            assertEquals(SwingConstants.RIGHT, panel.argumentModeFoldedAlignmentForTest())
+            assertEquals(0, panel.argumentModeComboArrowWidthAfterLayoutForTest())
+            assertEquals(JBUI.scale(6), panel.argumentModeFoldedRightInsetForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test result kind fold display is flush right`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            val view = panel.resultViewForTest()
+            assertEquals(SwingConstants.RIGHT, view.kindFoldedAlignmentForTest())
+            // 文字贴右但留出内边距，最后一个字符不会被组件边缘裁掉
+            assertEquals(JBUI.scale(6), view.kindFoldedRightInsetForTest())
+            assertTrue("kind combo should touch the right edge", view.kindComboFlushRightForTest())
         } finally {
             Disposer.dispose(panel)
         }

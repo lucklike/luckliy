@@ -120,7 +120,7 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
             ApplicationManager.getApplication().invokeAndWait {
                 view.showSuccess("demo.PageResult", "json", json, 3)
                 assertTrue("JSON 结果应显示表达式图标", view.expressionToggleVisibleForTest())
-                assertTrue(view.expressionToggleBesideKindForTest())
+                assertTrue("表达式图标应排在右侧工具栏第一个", view.expressionToggleFirstOnToolbarForTest())
                 assertTrue("数据类型文字仍在最右侧", view.kindLabelOnRightForTest())
                 assertFalse("表达式栏默认收起", view.expressionBarVisibleForTest())
 

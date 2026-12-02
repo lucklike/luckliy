@@ -46,6 +46,12 @@
         <!-- SpringSpELConvert 的 ${key} 环境变量占位符：与 SpEL 分开着色、检查与预览 -->
         <annotator language="JAVA"
                    implementationClass="com.luckyframework.idea.spel.environment.SpringPlaceholderAnnotator"/>
+        <!-- @Async/@AsyncExecutor 的线程池属性：备用池名着色与补全 -->
+        <annotator language="JAVA"
+                   implementationClass="com.luckyframework.idea.async.AsyncExecutorAnnotator"/>
+        <completion.contributor language="JAVA" order="first"
+                                implementationClass="com.luckyframework.idea.async.AsyncExecutorCompletionContributor"/>
+        <typedHandler implementation="com.luckyframework.idea.async.AsyncExecutorAutoPopupHandler"/>
         <colorSettingsPage implementation="com.luckyframework.idea.spel.highlight.SpelColorSettingsPage"/>
         <additionalTextAttributes scheme="Default" file="colorSettings/Default.xml"/>
         <additionalTextAttributes scheme="Darcula" file="colorSettings/Darcula.xml"/>
@@ -77,6 +83,9 @@
                                   implementation="com.luckyframework.idea.spel.reference.SpelReferenceContributor"/>
         <psi.referenceContributor language="JAVA"
                                   implementation="com.luckyframework.idea.spel.environment.SpringPlaceholderReferenceContributor"/>
+        <!-- @Async/@AsyncExecutor 的备用池名：跳转到配置声明或注册调用 -->
+        <psi.referenceContributor language="JAVA"
+                                  implementation="com.luckyframework.idea.async.AsyncExecutorReferenceContributor"/>
         <!-- ${key} 默认折叠为当前环境的解析值，展开后回到原表达式 -->
         <lang.foldingBuilder language="JAVA"
                              implementationClass="com.luckyframework.idea.spel.environment.SpringPlaceholderFoldingBuilder"/>
@@ -90,7 +99,13 @@
                                         implementationClass="com.luckyframework.idea.navigator.LuckyDebugLineMarkerProvider"/>
         <gotoDeclarationHandler
                 implementation="com.luckyframework.idea.std.StdConfigGotoDeclarationHandler"/>
+        <!-- 配置文件的池名键反向跳转到 Java 注解使用处与注册调用；
+             只处理池名键，属性行与其它配置键不接管 -->
+        <gotoDeclarationHandler
+                implementation="com.luckyframework.idea.async.AsyncExecutorConfigGotoDeclarationHandler"/>
         <referencesSearch implementation="com.luckyframework.idea.spel.reference.SpelReferenceSearcher"/>
+        <!-- @Async/@AsyncExecutor 备用池名：重命名时按池名文本收集注解引用 -->
+        <referencesSearch implementation="com.luckyframework.idea.async.AsyncExecutorPoolReferenceSearcher"/>
         <!-- 平台对方法的 Find Usages 与 unused 判定走 MethodReferencesSearch，
              不会执行 referencesSearch 扩展点；缺此注册时已被 SpEL 引用的方法仍会灰化 -->
         <methodReferencesSearch implementation="com.luckyframework.idea.spel.reference.SpelMethodReferenceSearcher"/>
@@ -100,11 +115,27 @@
                                    implementation="com.luckyframework.idea.spel.refactoring.SpelMethodRenameProcessor"/>
         <!-- @FunctionAlias/@SpELImport 字符串内的名字：显式声明 Rename 动作可用 -->
         <renameHandler implementation="com.luckyframework.idea.spel.refactoring.SpelAliasRenameHandler"/>
+        <!-- @Async/@AsyncExecutor 备用池名：重命名注解值、配置键与注册调用 -->
+        <renamePsiElementProcessor order="first"
+                                   implementation="com.luckyframework.idea.async.AsyncExecutorPoolRenameProcessor"/>
+        <renameHandler implementation="com.luckyframework.idea.async.AsyncExecutorPoolRenameHandler"/>
+        <!-- 2024.1 起 Rename 动作只汇总 renamerFactory 产出的动作：
+             配置文件里的池名键由这里提供可用性，点击后走同一套重命名流程 -->
+        <renamerFactory implementation="com.luckyframework.idea.async.AsyncExecutorPoolRenamerFactory"/>
+        <!-- 池名位置屏蔽平台默认的重命名入口，避免与插件入口重复弹选择框 -->
+        <vetoRenameCondition implementation="com.luckyframework.idea.async.AsyncExecutorPoolRenameVetoCondition"/>
         <lang.documentationProvider language="JAVA"
                                    implementationClass="com.luckyframework.idea.spel.documentation.SpelDocumentationProvider"/>
+        <!-- @Async/@AsyncExecutor 备用池名的悬停文档：旧版文档链的兜底 -->
+        <lang.documentationProvider language="JAVA"
+                                   implementationClass="com.luckyframework.idea.async.AsyncExecutorDocumentationProvider"/>
         <!-- JSON 参数编辑器：悬停 key 展示字段类型与 Javadoc 说明（旧版文档链） -->
         <lang.documentationProvider language="JSON"
                                    implementationClass="com.luckyframework.idea.debug.invoke.DebugJsonDocumentationProvider"/>
+        <!-- Label 模式 Java 代码参数的临时文件不在模块内，平台默认 resolve scope
+             只含文件自身；这里给它项目全量 scope，恢复补全与错误检查 -->
+        <resolveScopeProvider
+                implementation="com.luckyframework.idea.debug.ui.DebugCodeResolveScopeProvider"/>
         <applicationConfigurable parentId="tools"
                                  id="lucky.httpclient.spel.settings"
                                  displayName="Lucky HttpClient"
@@ -168,6 +199,12 @@
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelInjectionTypeInspection"/>
+        <localInspection shortName="AsyncExecutorPool"
+                         displayName="未定义的备用线程池"
+                         groupName="Lucky HttpClient"
+                         enabledByDefault="true"
+                         level="ERROR"
+                         implementationClass="com.luckyframework.idea.async.AsyncExecutorPoolInspection"/>
         <intentionAction>
             <className>com.luckyframework.idea.spel.intention.SpelWrapIntention</className>
         </intentionAction>
@@ -202,5 +239,8 @@
         <!-- JSON 参数编辑器：2026.3 悬停主路径，按 key 偏移产出字段文档目标 -->
         <documentation.targetProvider
                 implementation="com.luckyframework.idea.debug.invoke.DebugJsonDocumentationTargetProvider"/>
+        <!-- @Async/@AsyncExecutor 备用池名：悬停展示池参数与配置来源 -->
+        <documentation.targetProvider
+                implementation="com.luckyframework.idea.async.AsyncExecutorDocumentationTargetProvider"/>
     </extensions>
 </idea-plugin>

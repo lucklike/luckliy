@@ -10,7 +10,7 @@ import com.luckyframework.idea.spel.LuckyIcons
 import javax.swing.Icon
 
 /**
- * 颜色设置页：分别配置 17 类 SpEL 与 Spring 环境变量语法元素的文本样式（design D8）。
+ * 颜色设置页：分别配置 SpEL、Spring 环境变量与备用线程池语法元素的文本样式（design D8）。
  */
 class SpelColorSettingsPage : ColorSettingsPage {
 
@@ -65,7 +65,8 @@ class SpelColorSettingsPage : ColorSettingsPage {
             AttributesDescriptor("SpEL parentheses", SpelTextAttributes.PARENTHESES),
             AttributesDescriptor("Spring environment placeholder", SpelTextAttributes.SPRING_PLACEHOLDER),
             AttributesDescriptor("Spring environment placeholder default value", SpelTextAttributes.SPRING_PLACEHOLDER_DEFAULT),
-            AttributesDescriptor("Spring environment placeholder delimiter", SpelTextAttributes.SPRING_PLACEHOLDER_DELIMITER)
+            AttributesDescriptor("Spring environment placeholder delimiter", SpelTextAttributes.SPRING_PLACEHOLDER_DELIMITER),
+            AttributesDescriptor("Async executor pool name", SpelTextAttributes.ASYNC_EXECUTOR_POOL)
         )
     }
 }

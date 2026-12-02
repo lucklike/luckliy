@@ -10,7 +10,7 @@ class ColorSettingsPageTest : BasePlatformTestCase() {
     fun testDescriptorsAndDemoText() {
         val page = SpelColorSettingsPage()
 
-        assertEquals(17, page.attributeDescriptors.size)
+        assertEquals(18, page.attributeDescriptors.size)
         assertTrue(page.displayName.isNotBlank())
         assertTrue(page.demoText.isNotBlank())
         assertTrue(page.demoText.contains("#{"))

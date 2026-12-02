@@ -77,6 +77,10 @@ final class DebugArgumentBinder {
         }
 
         Class<?> raw = rawClass(type);
+        if ("java".equals(kind)) {
+            // Label 模式手写的 Java 代码：编译并调用 create() 得到接口/抽象类实例
+            return DebugCodeArgumentCompiler.create(DebugJson.text(node, "source", ""), raw);
+        }
         if ("string".equals(kind)) {
             return DebugJson.text(node, "value", "");
         }

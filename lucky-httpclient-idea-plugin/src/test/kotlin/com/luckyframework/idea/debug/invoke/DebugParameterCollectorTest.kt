@@ -31,6 +31,7 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         // 否则 PsiClassType.resolve() 返回 null，类型名会退化为短名
         myFixture.addFileToProject("java/lang/String.java", "package java.lang; public class String {}")
         myFixture.addFileToProject("java/lang/Number.java", "package java.lang; public abstract class Number {}")
+        myFixture.addFileToProject("java/lang/CharSequence.java", "package java.lang; public interface CharSequence {}")
         myFixture.addFileToProject("java/util/List.java", "package java.util; public interface List<E> {}")
         myFixture.addFileToProject("java/util/Map.java", "package java.util; public interface Map<K, V> {}")
         myFixture.addFileToProject("java/io/InputStream.java", "package java.io; public abstract class InputStream {}")
@@ -393,6 +394,119 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
 
         // 参数表单不能出现 getter 计算属性，否则用户会填一个不可反序列化的键
         assertEquals(listOf("pageSize"), parameter.fields.map { it.name })
+    }
+
+    fun testInterfaceParameterUsesCodeArgument() {
+        configure(
+            """
+            package p;
+
+            interface EventListener {
+                void onEvent(String data);
+            }
+
+            class Api {
+                void chatStream(Object body, EventListener listener) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("chatStream")
+
+        // 接口无法由 Jackson 反序列化，方法参数标记为 Java 代码参数
+        assertEquals(DebugParameterKind.CODE, parameters[1].kind)
+        assertEquals("p.EventListener", parameters[1].typeName)
+        assertTrue(parameters[1].fields.isEmpty())
+    }
+
+    fun testAbstractClassParameterUsesCodeArgument() {
+        configure(
+            """
+            package p;
+
+            abstract class BaseListener {
+                abstract void onEvent(String data);
+            }
+
+            class Api {
+                void listen(BaseListener listener) {
+                }
+            }
+            """
+        )
+
+        assertEquals(DebugParameterKind.CODE, collect("listen").single().kind)
+    }
+
+    fun testJsonCapableInterfacesStayJsonArguments() {
+        configure(
+            """
+            package p;
+
+            import java.lang.CharSequence;
+            import java.lang.Number;
+            import java.util.List;
+
+            class Api {
+                void accept(CharSequence text, Number number, List<String> ids) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("accept")
+
+        // CharSequence/Number 能由文本或 Jackson 转换，不应当成代码参数；List 仍按列表处理
+        assertEquals(DebugParameterKind.OBJECT, parameters[0].kind)
+        assertEquals(DebugParameterKind.OBJECT, parameters[1].kind)
+        assertEquals(DebugParameterKind.LIST, parameters[2].kind)
+    }
+
+    fun testInterfaceReturnTypeStaysJsonObject() {
+        configure(
+            """
+            package p;
+
+            interface Result {
+            }
+
+            class Api {
+                Result query() {
+                    return null;
+                }
+            }
+            """
+        )
+
+        // 返回值不参与传参，接口不能被标成 CODE，否则 Result 页会误引导到 Label
+        assertEquals(DebugParameterKind.OBJECT, collectReturnType("query").kind)
+    }
+
+    fun testInterfaceFieldStaysJsonObject() {
+        configure(
+            """
+            package p;
+
+            interface Listener {
+            }
+
+            class Request {
+                private Listener listener;
+            }
+
+            class Api {
+                void send(Request request) {
+                }
+            }
+            """
+        )
+
+        val parameter = collect("send").single()
+
+        assertEquals(DebugParameterKind.OBJECT, parameter.kind)
+        // 字段由 JSON 组装，不提供 Java 代码入口
+        assertEquals(DebugParameterKind.OBJECT, parameter.fields.single().kind)
     }
 
     private fun configure(text: String) {

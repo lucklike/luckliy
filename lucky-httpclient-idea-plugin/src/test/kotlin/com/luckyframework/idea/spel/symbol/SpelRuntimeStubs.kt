@@ -538,6 +538,14 @@ public class HttpClientProxyObjectFactory {
 
     public void addSpringElFunctionClass(ClassStaticElement element) {
     }
+
+    public void addAlternativeAsyncExecutor(
+            String poolName, java.util.concurrent.Executor alternativeExecutor) {
+    }
+
+    public void addAlternativeAsyncExecutor(
+            String poolName, java.util.function.Supplier<java.util.concurrent.Executor> supplier) {
+    }
 }
 """
 

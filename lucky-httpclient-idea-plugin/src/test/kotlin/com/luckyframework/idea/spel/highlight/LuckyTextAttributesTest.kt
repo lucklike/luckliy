@@ -7,11 +7,11 @@ import com.intellij.testFramework.fixtures.BasePlatformTestCase
  */
 class LuckyTextAttributesTest : BasePlatformTestCase() {
 
-    fun testSeventeenKeysWithDefaults() {
+    fun testEighteenKeysWithDefaults() {
         val keys = SpelTextAttributes.all()
 
-        assertEquals(17, keys.size)
-        assertEquals(17, keys.map { it.externalName }.toSet().size)
+        assertEquals(18, keys.size)
+        assertEquals(18, keys.map { it.externalName }.toSet().size)
         for (key in keys) {
             // 普通 token 继承平台颜色，`${...}` 三个键直接携带约定样式
             assertTrue(
