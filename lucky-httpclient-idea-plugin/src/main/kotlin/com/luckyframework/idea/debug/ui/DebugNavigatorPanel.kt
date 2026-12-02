@@ -798,12 +798,13 @@ class DebugNavigatorPanel(
     private val labelCodeFiles = LinkedHashMap<Int, DebugCodeFile>()
 
     /**
-     * Label 模式每个参数的代码编辑器；内容是该参数的 JSON 值。
+     * Label 模式每个参数的编辑器；内容是该参数的 JSON 值或 Java 源码。
      *
-     * 与 Logs 共用全局编辑器 scheme（字体、行号、配色），
-     * 中文由编辑器文本层回退显示，与日志窗口一致不乱码。
+     * JSON 参数用 [TextFieldLabelEditor]，虚拟 PSI 足够支撑 JSON 补全；
+     * Java 代码参数用 [CodeLabelEditor]，背后是平台真实文件编辑器，
+     * 语法高亮、inspection 与补全都按“编辑器 → 文件 → PSI”的平台链路取上下文。
      */
-    private val labelEditors = LinkedHashMap<Int, EditorTextField>()
+    private val labelEditors = LinkedHashMap<Int, LabelEditor>()
 
     /** Label 模式编辑器卡片：切换参数标签时只切换显示的编辑器。 */
     private val labelEditorCards = JPanel(CardLayout())
@@ -1544,7 +1545,7 @@ class DebugNavigatorPanel(
     internal fun labelEditorHasPsiFileForTest(index: Int): Boolean =
         labelEditors[index]?.let { PsiDocumentManager.getInstance(project).getPsiFile(it.document) != null } ?: false
 
-    /** 某个参数的 Label 编辑器是否挂在物理文件上；补全与错误波浪线依赖物理 PSI。 */
+    /** 某个参数的 Label 编辑器是否满足 daemon 的检查条件：PSI 物理且文档可寻。 */
     internal fun labelEditorPhysicalForTest(index: Int): Boolean =
         labelEditors[index]?.let { editor ->
             val document = editor.document
@@ -1552,7 +1553,7 @@ class DebugNavigatorPanel(
                 FileDocumentManager.getInstance().getFile(document) != null
         } ?: false
 
-    /** 某个参数背后的物理临时文件；用于核对文件名与面板销毁后的清理。 */
+    /** 某个参数背后的虚拟源码文件；用于核对文件名与面板销毁后的失效。 */
     internal fun labelEditorVirtualFileForTest(index: Int): VirtualFile? =
         labelCodeFiles[index]?.virtualFile
 
@@ -1562,19 +1563,19 @@ class DebugNavigatorPanel(
 
     /** 某个参数的 Label 编辑器是否显示行号。 */
     internal fun labelEditorLineNumbersForTest(index: Int): Boolean? =
-        labelEditors[index]?.getEditor(true)?.settings?.isLineNumbersShown
+        labelEditors[index]?.currentEditor(true)?.settings?.isLineNumbersShown
 
     /** 某个参数的 Label 编辑器底层 Editor；用于验证语法高亮与 daemon 通道。 */
     internal fun labelEditorForTest(index: Int): com.intellij.openapi.editor.Editor? =
-        labelEditors[index]?.getEditor(true)
+        labelEditors[index]?.currentEditor(true)
 
     /** 某个参数的 Label 编辑器字体族；应与 Logs 窗口完全一致。 */
     internal fun labelEditorFontFamilyForTest(index: Int): String? =
-        labelEditors[index]?.getEditor(true)?.colorsScheme?.editorFontName
+        labelEditors[index]?.currentEditor(true)?.colorsScheme?.editorFontName
 
     /** 某个参数的 Label 编辑器背景；应与 Logs 窗口同一 scheme。 */
     internal fun labelEditorBackgroundForTest(index: Int): Color? =
-        labelEditors[index]?.getEditor(true)?.colorsScheme?.defaultBackground
+        labelEditors[index]?.currentEditor(true)?.colorsScheme?.defaultBackground
 
     /** 模拟在某个参数的 Label 编辑器里输入文本。 */
     internal fun setLabelEditorTextForTest(index: Int, text: String) {
@@ -2311,7 +2312,7 @@ class DebugNavigatorPanel(
         jsonWrapLines = value
         jsonEditor.getEditor(false)?.settings?.isUseSoftWraps = value
         // Label 页与 Json 页保持同一种换行习惯
-        labelEditors.values.forEach { it.getEditor(false)?.settings?.isUseSoftWraps = value }
+        labelEditors.values.forEach { it.setSoftWraps(value) }
         jsonToolbar.updateActionsAsync()
     }
 
@@ -3072,13 +3073,15 @@ class DebugNavigatorPanel(
      * 与 Logs 窗口完全一致；编辑内容是该参数的 JSON 值。
      *
      * 接口/抽象类参数（[DebugParameterKind.CODE]）编辑的是要交给 launcher
-     * 编译的 Java 源码，背后是物理临时文件：补全与错误波浪线都由 daemon
-     * 提供，daemon 只处理 `isPhysical()` 的 PSI 文件；平台补全复制文件时
-     * 还要求副本带有 original，物理文件的事件视图提供者会在 clone() 时
-     * 自动满足。不能改挂虚拟 Java 文件再手工绑定 original：2026.3 会沿
-     * 自指的 PsiJavaFile 取语言级别，无限递归到栈溢出。
+     * 编译的 Java 源码，背后是 [DebugCodeFile] 的虚拟 Java 文件：补全与错误
+     * 波浪线都由 daemon 提供。daemon 只处理 `isPhysical()` 的 PSI（平台实现
+     * 为视图提供者是否发送 PSI 事件），因此该文件以 eventSystemEnabled=true
+     * 创建，虚拟文件同样可被检查、文档可提交；平台补全复制文件时还要求副本
+     * 带有 original，`clone()` 会自动把副本指回原文件。不能手工把 PSI 的
+     * original 绑定成自身：2026.3 会沿自指的 PsiJavaFile 取语言级别，无限
+     * 递归到栈溢出。
      */
-    private fun ensureLabelEditor(parameter: DebugParameter): EditorTextField {
+    private fun ensureLabelEditor(parameter: DebugParameter): LabelEditor {
         labelEditors[parameter.index]?.let { return it }
         val code = parameter.kind == DebugParameterKind.CODE
         val fileType = if (code) JavaFileType.INSTANCE else JsonFileType.INSTANCE
@@ -3090,21 +3093,30 @@ class DebugNavigatorPanel(
             )
             val document = codeFile?.psiFile?.viewProvider?.document
             if (codeFile == null || document == null) {
-                // 临时目录不可写时退回纯文本：仍能编辑与提交，只是没有补全
+                // 虚拟文件创建失败时退回纯文本：仍能编辑与提交，只是没有补全
                 codeFile?.release()
-                val fallback = newLabelEditor(null, null, parameter, fileType)
+                val fallback = TextFieldLabelEditor(newLabelEditor(null, parameter, fileType), fileType)
                 labelEditors[parameter.index] = fallback
-                labelEditorCards.add(fallback, labelCardName(parameter.index))
+                labelEditorCards.add(fallback.component, labelCardName(parameter.index))
                 return fallback
             }
             labelCodeFiles[parameter.index] = codeFile
-            val field = newLabelEditor(document, codeFile.virtualFile, parameter, fileType).apply {
-                toolTipText = parameter.typeName +
-                    " — compiled by the debug launcher; keep the class name and the static create() method"
+            val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
+            if (host == null) {
+                // 编辑器创建失败时保留虚拟文档，至少还能编辑与提交
+                val fallback = TextFieldLabelEditor(newLabelEditor(document, parameter, fileType), fileType)
+                labelEditors[parameter.index] = fallback
+                labelEditorCards.add(fallback.component, labelCardName(parameter.index))
+                return fallback
             }
-            labelEditors[parameter.index] = field
-            labelEditorCards.add(field, labelCardName(parameter.index))
-            return field
+            // 真实文件编辑器随面板销毁；TextEditorImpl.dispose 会释放底层 Editor
+            Disposer.register(alarmDisposable, host)
+            val codeEditor = CodeLabelEditor(host, fileType)
+            host.component.toolTipText = parameter.typeName +
+                " — compiled by the debug launcher; keep the class name and the static create() method"
+            labelEditors[parameter.index] = codeEditor
+            labelEditorCards.add(codeEditor.component, labelCardName(parameter.index))
+            return codeEditor
         }
         val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
             LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
@@ -3117,24 +3129,24 @@ class DebugNavigatorPanel(
         // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
         DebugJsonPsiCopySupport.bindOriginalFile(psiFile)
         labelPsiFiles[parameter.index] = psiFile
-        val field = newLabelEditor(psiFile.viewProvider.document, null, parameter, fileType)
-        labelEditors[parameter.index] = field
-        labelEditorCards.add(field, labelCardName(parameter.index))
-        return field
+        val labelEditor = TextFieldLabelEditor(
+            newLabelEditor(psiFile.viewProvider.document, parameter, fileType),
+            fileType
+        )
+        labelEditors[parameter.index] = labelEditor
+        labelEditorCards.add(labelEditor.component, labelCardName(parameter.index))
+        return labelEditor
     }
 
     /**
-     * Label 编辑器的公共外观：编辑器 scheme、行号、换行与滚动条与 Logs 一致，
+     * JSON 参数的 Label 编辑器外观：编辑器 scheme、行号、换行与滚动条与 Logs 一致，
      * 销毁跟随面板。
      *
      * [document] 为 null 时退化为纯文本文档，用于临时文件创建失败的场景。
-     * [virtualFile] 非 null 表示编辑的是物理 Java 参数文件：把编辑器注册成
-     * daemon 可检查的 TextEditor（错误波浪线、inspection）；虚拟 JSON 参数
-     * 文件没有 daemon 通道，传 null 保持默认包装。
+     * Java 代码参数走 [DebugCodeEditorHost] 的真实文件编辑器，不经过这里。
      */
     private fun newLabelEditor(
         document: Document?,
-        virtualFile: VirtualFile?,
         parameter: DebugParameter,
         fileType: FileType
     ): EditorTextField {
@@ -3163,9 +3175,6 @@ class DebugNavigatorPanel(
                 // EditorTextField 默认隐藏滚动条；参数值较长时需要能滚动
                 editor.setVerticalScrollbarVisible(true)
                 editor.setHorizontalScrollbarVisible(true)
-                if (virtualFile != null) {
-                    DebugCodeDaemonSupport.install(project, editor, virtualFile)
-                }
             }
             setDisposedWith(alarmDisposable)
         }
@@ -3305,7 +3314,7 @@ class DebugNavigatorPanel(
         Disposer.dispose(alarmDisposable)
         resultView.dispose()
         logView.dispose()
-        // 编辑器已随 alarmDisposable 销毁，物理临时文件要在之后删除
+        // 编辑器已随 alarmDisposable 销毁，虚拟参数文件最后置为失效
         labelCodeFiles.values.forEach { it.release() }
         labelCodeFiles.clear()
         labelPsiFiles.clear()

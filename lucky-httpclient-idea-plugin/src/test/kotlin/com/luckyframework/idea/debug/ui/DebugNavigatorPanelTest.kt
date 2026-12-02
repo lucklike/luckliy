@@ -15,8 +15,10 @@ import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.platform.backend.documentation.DocumentationTarget
 import com.intellij.psi.PsiFile
+import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.impl.ResolveScopeManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -43,6 +45,16 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
     override fun setUp() {
         super.setUp()
+        // 测试虚拟文件系统的允许根不包含系统临时目录；真实文件编辑器创建时
+        // LineStatusTracker 会校验路径。Label 参数已是虚拟文件，这里仍放行
+        // 临时目录，避免其它调试组件使用真实临时文件时被拒。
+        // macOS 的 /var 是 /private/var 的符号链接，两种形式都要放行。
+        val tempDir = File(System.getProperty("java.io.tmpdir"))
+        VfsRootAccess.allowRootAccess(
+            testRootDisposable,
+            tempDir.path,
+            runCatching { tempDir.canonicalPath }.getOrDefault(tempDir.path)
+        )
         val settings = LuckyHttpClientSettings.getInstance()
         originalSettings = settings.getState().copy()
         settings.loadState(LuckyHttpClientSettings.State())
@@ -2074,10 +2086,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertTrue("code parameter should open in Label mode", panel.isLabelModeForTest())
             assertEquals("Label", panel.argumentModeComboSelectedForTest())
             assertEquals(JavaFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(1))
-            // 补全与错误波浪线由 daemon 提供，daemon 只处理物理 PSI 文件
+            // 补全与错误波浪线由 daemon 提供；daemon 只分析物理 PSI，
+            // eventSystemEnabled 的虚拟文件同样满足
             assertTrue(panel.labelEditorHasPsiFileForTest(1))
             assertTrue(panel.labelEditorPhysicalForTest(1))
-            // 物理文件名必须与骨架的 public 类同名，否则会多出一条文件名告警
+            // 虚拟文件名必须与骨架的 public 类同名，否则会多出一条文件名告警
             assertEquals("LuckyDebugArg1.java", panel.labelEditorVirtualFileForTest(1)?.name)
             assertEquals(true, panel.labelEditorLineNumbersForTest(1))
             ApplicationManager.getApplication().runReadAction {
@@ -2085,10 +2098,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 assertNotNull(codePsi)
                 // daemon 只为物理 PSI 提供高亮，这是错误波浪线生效的前提
                 assertTrue(DaemonCodeAnalyzer.getInstance(project).isHighlightingAvailable(codePsi!!))
-                // 补全初始化会复制文件并断言副本带 original；物理文件 clone 时自动带上
+                // 补全初始化会复制文件并断言副本带 original；
+                // eventSystemEnabled 的文件 clone() 时自动带上
                 val copy = codePsi.copy() as PsiFile
                 assertSame(codePsi, copy.originalFile)
-                // 临时文件不在模块内：resolve scope 扩展点必须返回项目全量 scope；
+                // 参数文件不在模块内：resolve scope 扩展点必须返回项目全量 scope；
                 // 默认的 fileScope 不搜索库，System 等 java.lang 类与项目类都无法解析
                 val scope = ResolveScopeManager.getInstance(project).getResolveScope(codePsi)
                 assertTrue(
@@ -2100,7 +2114,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertEquals(JsonFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(0))
 
             val source = panel.labelEditorTextForTest(1).orEmpty()
-            // 物理文件名与骨架类名一致，编辑器能按 Java 源码高亮
+            // 虚拟文件名与骨架类名一致，编辑器能按 Java 源码高亮
             assertTrue(source, source.contains("public class LuckyDebugArg1"))
             assertTrue(source, source.contains("public static EventListener create()"))
             // 对象参数照旧从 JSON 模板继承字段
@@ -2138,19 +2152,22 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             ApplicationManager.getApplication().invokeAndWait {
                 val editor = panel.labelEditorForTest(0)
                 assertNotNull("code editor should be created", editor)
-                // 文件类型是 Java，EditorTextField 先建 lexer 高亮器（关键字着色）
+                // 编辑器是平台真实文件编辑器：自带 Java lexer 高亮器（关键字着色）
                 val ex = editor as EditorEx
                 assertTrue(
                     "expected a lexer highlighter: ${ex.highlighter.javaClass.name}",
                     ex.highlighter is LexerEditorHighlighter
                 )
+                // 关键：编辑器必须绑定物理参数文件。263 的语言上下文、补全数据与
+                // inspection 都按“编辑器 → 文件 → PSI”取，没有文件绑定就会静默失效
+                assertEquals("LuckyDebugArg0.java", ex.virtualFile?.name)
                 val iterator = ex.highlighter.createIterator(0)
                 while (!iterator.atEnd()) {
                     javaTokens++
                     iterator.advance()
                 }
                 // daemon 只处理带 background highlighter 的 TextEditor：
-                // 安装后必须拿到 DaemonBackedTextEditor，而不是默认的 EditorWrapper
+                // 安装后必须拿到 DaemonBackedTextEditor，而不是默认包装
                 daemonEditor = TextEditorProvider.getInstance().getTextEditor(editor)
                 assertNotNull(
                     "daemon background highlighter is required for error waves",
@@ -2193,20 +2210,36 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test code argument temp file is removed with the panel`() {
+    fun `test code argument virtual file is invalidated with the panel`() {
         val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
         val codeFile = panel.labelEditorVirtualFileForTest(0)
-        assertNotNull("code parameter should have a physical file", codeFile)
+        assertNotNull("code parameter should have a virtual file", codeFile)
         assertTrue(codeFile!!.isValid)
         Disposer.dispose(panel)
-        // 删除文件是慢操作，面板销毁后由后台线程完成，轮询等待文件失效再断言
-        val deadline = System.currentTimeMillis() + 5_000
-        while (codeFile.isValid && System.currentTimeMillis() < deadline) {
-            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
-            Thread.sleep(20)
+        // 虚拟文件随面板销毁置为失效，不会在磁盘上留下临时文件
+        assertFalse("the virtual file must be invalidated with the panel", codeFile.isValid)
+    }
+
+    fun `test code label editor psi copy keeps original without self reference`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            ApplicationManager.getApplication().runReadAction {
+                val codePsi = panel.labelEditorPsiFileForTest(0) as? PsiJavaFile
+                assertNotNull(codePsi)
+                // daemon 只分析物理 PSI；eventSystemEnabled 的虚拟文件满足该条件
+                assertTrue(codePsi!!.isPhysical)
+                // original 没有被手工绑定成自身，语言级别可正常解析；
+                // 自指 original 会让 2026.3 的 getLanguageLevelInner 无限递归
+                assertSame(codePsi, codePsi.originalFile)
+                assertNotNull(codePsi.languageLevel)
+                // 补全初始化复制文件时要求副本的 original 指回原文件，
+                // 平台 clone() 会为事件系统开启的文件自动建立该引用
+                val copy = codePsi.copy() as PsiFile
+                assertSame(codePsi, copy.originalFile)
+            }
+        } finally {
+            Disposer.dispose(panel)
         }
-        // 临时文件随面板销毁，不在磁盘上留下垃圾
-        assertFalse("the temp file must be deleted with the panel", codeFile.isValid)
     }
 
     fun `test label page seeds object parameter from the json template`() {

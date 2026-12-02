@@ -3,116 +3,82 @@ package com.luckyframework.idea.debug.ui
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
-import com.intellij.psi.PsiManager
-import com.intellij.util.concurrency.AppExecutorUtil
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.Path
-import java.util.concurrent.Callable
-import java.util.concurrent.TimeUnit
+import com.intellij.psi.PsiFileFactory
+import com.intellij.testFramework.LightVirtualFile
 
 /**
- * Label 模式 Java 代码参数背后的物理临时文件。
+ * Label 模式 Java 代码参数背后的虚拟源码文件。
  *
- * 补全与错误波浪线都由平台的 daemon 提供，而 daemon 只对
- * `isPhysical()` 为 true 的 PSI 文件工作；`PsiFileFactory.createFileFromText`
- * 创建的 LightVirtualFile 既不是物理文件，文档也无法提交，还会让 2026.3 的
- * `PsiJavaFileBaseImpl.getLanguageLevelInner` 在自指 original 上无限递归。
+ * daemon 只处理 `isPhysical()` 为 true 的 PSI；2024.1 与 2026.3 里该判断都
+ * 是“视图提供者是否会发送 PSI 事件”。[PsiFileFactory.createFileFromText]
+ * 的默认重载关闭事件系统：PSI 不是物理文件、文档也无法提交，daemon 会静默
+ * 跳过。这里显式打开 `eventSystemEnabled`，让虚拟 Java 文件获得与磁盘文件
+ * 一致的 daemon 语义：
+ *  - PSI `isPhysical()` 为 true，语法检查与错误波浪线可用；
+ *  - 文档由 [PsiDocumentManager] 正常提交；
+ *  - `PsiFileImpl.clone()` 会把副本的 original 指回原文件，平台补全的
+ *    “副本必须带 original”断言自然通过。
  *
- * 这里在系统临时目录创建真实文件，用 [PsiManager] 取得 Java PSI，
- * 编辑器挂它的文档；面板销毁时保存并删除文件与目录。
+ * 注意不要手工把 PSI 的 `myOriginalFile` 绑定成自身：2026.3 的
+ * `PsiJavaFileBaseImpl.getLanguageLevelInner` 会把自指 original 当成另一个
+ * `PsiJavaFile` 继续取语言级别，无限递归直到 StackOverflowError。本方案的
+ * PSI original 保持为空，由平台在复制文件时自然建立引用。
  */
 internal class DebugCodeFile private constructor(
+    private val project: Project,
     val virtualFile: VirtualFile,
-    val psiFile: PsiFile,
-    private val directory: Path
+    val psiFile: PsiFile
 ) {
 
     /**
-     * 保存未提交的编辑内容并删除临时文件；清理失败只记录，不影响面板关闭。
+     * 让虚拟文件随面板失效：先提交未保存的编辑（避免残留文档卡住全局
+     * daemon 的待提交队列），再把文件标记为无效。
      *
-     * 删除文件与刷新 VFS 都是平台慢操作，禁止在 EDT 执行，所以交给后台线程；
-     * 面板关闭不等待清理完成。
+     * 虚拟文件没有磁盘内容需要清理，但提交涉及 PSI 修改，统一放进写操作；
+     * 失败只记录，不影响面板关闭。
      */
     fun release() {
-        AppExecutorUtil.getAppExecutorService().execute {
-            // 2026.3 允许后台线程申请写锁；2024.1 等旧锁模型要求写操作在 EDT，
-            // 后台删除失败时回退到 EDT 重试（生产新平台不会走到这里）。
-            if (!deleteNow()) {
-                runCatching {
-                    ApplicationManager.getApplication().invokeLater { deleteNow() }
+        runCatching {
+            ApplicationManager.getApplication().runWriteAction {
+                FileDocumentManager.getInstance().getDocument(virtualFile)?.let {
+                    PsiDocumentManager.getInstance(project).commitDocument(it)
                 }
+                (virtualFile as? LightVirtualFile)?.setValid(false)
             }
+        }.onFailure {
+            LOG.warn("Cannot invalidate the code argument file ${virtualFile.path}", it)
         }
     }
-
-    private fun deleteNow(): Boolean = runCatching {
-        ApplicationManager.getApplication().runWriteAction {
-            FileDocumentManager.getInstance().getDocument(virtualFile)?.let {
-                FileDocumentManager.getInstance().saveDocument(it)
-            }
-            if (virtualFile.isValid) {
-                virtualFile.delete(this)
-            }
-        }
-        directory.toFile().deleteRecursively()
-        true
-    }.onFailure {
-        LOG.warn("Cannot delete the code argument file ${virtualFile.path}", it)
-    }.getOrDefault(false)
 
     companion object {
 
         private val LOG = Logger.getInstance(DebugCodeFile::class.java)
 
-        /** 临时目录前缀：daemon 的 resolve scope 提供者按它识别参数文件。 */
-        internal const val TEMP_DIRECTORY_PREFIX = "lucky-debug-args-"
-
         /**
-         * 创建临时 Java 文件并返回对应的物理 PSI。
+         * 创建 daemon 可分析的虚拟 Java 文件；文件名须与骨架的 public 类同名。
          *
-         * 创建文件与刷新 VFS 都是慢操作，平台禁止在 EDT 执行（会刷
-         * SlowOperations 错误日志）；面板构建在 EDT，所以提交到后台线程后同步
-         * 等待结果。任务只做文件与 PSI 操作，不回调 EDT，不会与等待方死锁。
-         * 失败（临时目录不可写、VFS 刷新失败等）时返回 null，调用方回退到纯文本。
+         * `eventSystemEnabled=true` 是 daemon（isPhysical）、文档提交与补全
+         * original 断言共同的前提；`markAsCopy=false` 避免整棵树被标记为
+         * 生成代码。创建失败时返回 null，调用方回退到纯文本编辑器。
          */
-        fun create(project: Project, fileName: String, content: String): DebugCodeFile? {
-            val future = AppExecutorUtil.getAppExecutorService().submit(
-                Callable { createOnBackground(project, fileName, content) }
+        fun create(project: Project, fileName: String, content: String): DebugCodeFile? = runCatching {
+            val fileType = FileTypeManager.getInstance().getFileTypeByFileName(fileName)
+            val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
+                fileName,
+                fileType,
+                content,
+                System.currentTimeMillis(),
+                true,
+                false
             )
-            return try {
-                future.get(CREATE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            } catch (t: Throwable) {
-                future.cancel(true)
-                LOG.warn("Cannot create the code argument file $fileName", t)
-                null
-            }
-        }
-
-        private fun createOnBackground(project: Project, fileName: String, content: String): DebugCodeFile? {
-            var directory: Path? = null
-            return try {
-                directory = Files.createTempDirectory(TEMP_DIRECTORY_PREFIX)
-                val file = directory.resolve(fileName)
-                Files.write(file, content.toByteArray(StandardCharsets.UTF_8))
-                val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file.toFile())
-                    ?: error("Cannot find the created file: $file")
-                val psiFile = ApplicationManager.getApplication().runReadAction<PsiFile?> {
-                    PsiManager.getInstance(project).findFile(virtualFile)
-                } ?: error("Cannot create PSI for the file: $file")
-                DebugCodeFile(virtualFile, psiFile, directory)
-            } catch (t: Throwable) {
-                LOG.warn("Cannot create the code argument file $fileName", t)
-                runCatching { directory?.toFile()?.deleteRecursively() }
-                null
-            }
-        }
-
-        /** 后台等待的上限；超过说明文件系统异常，回退纯文本避免卡住 EDT。 */
-        private const val CREATE_TIMEOUT_SECONDS = 10L
+            DebugCodeFile(project, psiFile.virtualFile, psiFile)
+        }.onFailure {
+            LOG.warn("Cannot create the code argument file $fileName", it)
+        }.getOrNull()
     }
 }
