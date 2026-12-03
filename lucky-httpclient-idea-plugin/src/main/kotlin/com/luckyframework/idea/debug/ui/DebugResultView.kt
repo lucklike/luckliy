@@ -51,6 +51,7 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
+import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultExpressionRegistry
 import com.luckyframework.idea.debug.expr.ResultJsonModel
 import com.luckyframework.idea.debug.expr.SpringResultExpressionEvaluator
@@ -834,6 +835,10 @@ internal class DebugResultView(
      *
      * 求值交给注入的执行器；返回时用代次校验丢弃过期结果，
      * 失败保留输入并弹窗提示错误。
+     *
+     * 求值与序列化可能抛出 Error（例如 Gson 反射访问 JDK 内部结构失败）：
+     * 必须在进入异步执行前转成失败结果，否则回调不会到达，
+     * 输入框会一直停在 busy 的禁用态（文本变灰且无法编辑）。
      */
     private fun applyExpression(expression: String) {
         val original = originalJsonBody ?: return
@@ -845,31 +850,56 @@ internal class DebugResultView(
         expressionBar.setBusy(true)
         val generation = ++expressionGeneration
         val module = moduleProvider()
-        expressionExecutor(
-            Runnable {
-                val outcome = expressionEvaluator.evaluate(expression, rootJson, module)
-                ApplicationManager.getApplication().invokeLater {
-                    if (disposed || project.isDisposed || generation != expressionGeneration) {
-                        return@invokeLater
-                    }
-                    expressionBusy = false
-                    expressionBar.setBusy(false)
-                    val json = outcome.json
-                    if (!outcome.isSuccess || json == null) {
-                        expressionErrorReporter(outcome.error ?: "表达式求值失败")
-                        // 弹窗关闭后回到输入框，方便直接修改失败表达式
-                        expressionBar.requestInputFocus()
-                        return@invokeLater
-                    }
-                    appliedExpressions += AppliedExpression(expression, json)
-                    expressionBar.setApplied(appliedExpressions.map { it.expression })
-                    expressionBar.clearInput()
-                    // 回车提交会重建编辑器（setBusy），求值完成主动交回焦点
-                    expressionBar.requestInputFocus()
-                    showExpressionResult(json)
-                }
+        val task = Runnable {
+            val outcome = runCatching {
+                expressionEvaluator.evaluate(expression, rootJson, module)
+            }.getOrElse { error ->
+                ResultExpressionOutcome.failure(errorMessageOf(error))
             }
-        )
+            ApplicationManager.getApplication().invokeLater {
+                if (disposed || project.isDisposed || generation != expressionGeneration) {
+                    return@invokeLater
+                }
+                expressionBusy = false
+                expressionBar.setBusy(false)
+                val json = outcome.json
+                if (!outcome.isSuccess || json == null) {
+                    expressionErrorReporter(outcome.error ?: "表达式求值失败")
+                    // 弹窗关闭后回到输入框，方便直接修改失败表达式
+                    expressionBar.requestInputFocus()
+                    return@invokeLater
+                }
+                appliedExpressions += AppliedExpression(expression, json)
+                expressionBar.setApplied(appliedExpressions.map { it.expression })
+                expressionBar.clearInput()
+                // 回车提交会重建编辑器（setBusy），求值完成主动交回焦点
+                expressionBar.requestInputFocus()
+                showExpressionResult(json)
+            }
+        }
+        try {
+            expressionExecutor(task)
+        } catch (t: Throwable) {
+            // 执行器本身拒绝任务（如应用关闭）时同样要复位 busy
+            expressionBusy = false
+            expressionBar.setBusy(false)
+            expressionErrorReporter(errorMessageOf(t))
+            expressionBar.requestInputFocus()
+        }
+    }
+
+    /** 异常转提示：取第一个带消息的异常，没有消息时退化为类名。 */
+    private fun errorMessageOf(error: Throwable): String {
+        var current: Throwable? = error
+        while (current != null) {
+            val message = current.message
+            if (!message.isNullOrBlank()) {
+                return message
+            }
+            val cause = current.cause
+            current = if (cause === current) null else cause
+        }
+        return error.javaClass.simpleName
     }
 
     /**

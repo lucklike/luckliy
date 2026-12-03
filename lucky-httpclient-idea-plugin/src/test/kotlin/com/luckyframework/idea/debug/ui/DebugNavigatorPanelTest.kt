@@ -39,6 +39,7 @@ import java.awt.BorderLayout
 import java.awt.Color
 import java.io.File
 import java.util.Base64
+import javax.swing.JMenuItem
 import javax.swing.SwingConstants
 
 class DebugNavigatorPanelTest : BasePlatformTestCase() {
@@ -414,6 +415,19 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
             panel.setBusyForTest(false)
             assertFalse(panel.executeSpinningForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test execute button offers restart and run on right click`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            // 右键菜单只有「重启容器+执行方法」一项，固定英文，不支持切换
+            assertEquals(
+                listOf("Restart Container and Run Method"),
+                panel.executeMenuTextsForTest()
+            )
         } finally {
             Disposer.dispose(panel)
         }
@@ -844,24 +858,6 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             assertFalse("result view should default to single line", panel.resultViewForTest().wrapLinesEnabled)
-        } finally {
-            Disposer.dispose(panel)
-        }
-    }
-
-    fun `test start hint is one line and starts plus runs the method`() {
-        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
-        try {
-            assertTrue("start hint should be laid out in one row", panel.startHintSingleRowForTest())
-            assertEquals(
-                "Container is not running. Click ▶ to start it and run this method.",
-                panel.startHintTextForTest()
-            )
-            assertEquals(
-                "the hint icon should start the container and run the method",
-                "Start the container and run this method",
-                panel.startHintButtonTooltipForTest()
-            )
         } finally {
             Disposer.dispose(panel)
         }

@@ -248,13 +248,33 @@ class DebugNavigatorPanel(
     /** 执行中的转圈图标；尺寸与纸飞机一致，忙碌时临时替换图标。 */
     private val busySpinner = BusySpinnerIcon(LuckyIcons.Send.iconWidth)
 
-    /** 执行当前接口方法：容器未就绪时在 Result 页提示并提供启动图标。 */
+    /** 执行按钮右键菜单项：先重启容器，成功后运行当前方法。 */
+    private val restartAndRunItem = JMenuItem("Restart Container and Run Method").apply {
+        addActionListener { restartContainerAndRun() }
+    }
+
+    /** 执行按钮的右键菜单；弹出时按当前状态决定菜单项是否可用。 */
+    private val executeMenu = JPopupMenu().apply {
+        add(restartAndRunItem)
+        addPopupMenuListener(object : PopupMenuListener {
+            override fun popupMenuWillBecomeVisible(e: PopupMenuEvent) {
+                restartAndRunItem.isEnabled = canRestartContainer()
+            }
+
+            override fun popupMenuWillBecomeInvisible(e: PopupMenuEvent) = Unit
+
+            override fun popupMenuCanceled(e: PopupMenuEvent) = Unit
+        })
+    }
+
+    /** 执行当前接口方法：容器未就绪时先自动启动容器，再运行方法。 */
     private val executeButton = iconButton(
         LuckyIcons.Send,
-        "Invoke the selected method; the container must be running first"
+        "Invoke the selected method; the container starts automatically when not running"
     ).apply {
         accessibleContext.accessibleName = "Execute"
         addActionListener { execute() }
+        componentPopupMenu = executeMenu
     }
 
     /** 候选方法下拉：三角常驻，单方法时也可以打开列表确认当前目标。 */
@@ -1171,39 +1191,8 @@ class DebugNavigatorPanel(
     /** Result 正文：只读编辑器（与 Logs 同字体），JSON 带行号、高亮与折叠。 */
     private val resultView = DebugResultView(project, moduleProvider = { module })
 
-    /** Result 页顶部的容器未启动提示；执行前容器未就绪时显示。 */
-    private val startHintLabel = JBLabel("Container is not running. Click").apply {
-        foreground = UIUtil.getLabelForeground()
-    }
-
-    /** 提示条中的启动图标（平台运行图标），点击后启动当前模块容器并运行当前方法。 */
-    private val startHintButton = iconButton(AllIcons.Actions.Execute, "Start the container and run this method").apply {
-        accessibleContext.accessibleName = "Start container and run this method"
-        addActionListener { startContainerFromHint() }
-    }
-
-    /** 启动图标后的说明：与前置说明、图标拼成完整的一句话。 */
-    private val startHintSuffixLabel = JBLabel("to start it and run this method.").apply {
-        foreground = UIUtil.getLabelForeground()
-    }
-
-    /**
-     * Result 页顶部的容器未启动提示：单行展示
-     * 「Container is not running. Click ▶ to start it and run this method.」，
-     * 启动图标夹在文字中间；提示只在提示条展示一次，Result 文本区不再重复。
-     */
-    private val startHintPanel = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0)).apply {
-        isOpaque = false
-        border = JBUI.Borders.empty(4, 6, 4, 6)
-        add(startHintLabel)
-        add(startHintButton)
-        add(startHintSuffixLabel)
-        isVisible = false
-    }
-
-    /** Result 页：顶部是容器未启动提示，下方是只读结果视图。 */
+    /** Result 页：只读结果视图；容器未启动时由执行按钮自动启动，不再单独提示。 */
     private val resultPage = JPanel(BorderLayout()).apply {
-        add(startHintPanel, BorderLayout.NORTH)
         add(resultView.component, BorderLayout.CENTER)
     }
 
@@ -1770,17 +1759,11 @@ class DebugNavigatorPanel(
 
     internal fun resultViewForTest(): DebugResultView = resultView
 
-    /** Result 提示条是否单行：一行文字 + 启动图标 + 后置说明。 */
-    internal fun startHintSingleRowForTest(): Boolean =
-        (startHintPanel.layout as? FlowLayout)?.alignment == FlowLayout.LEFT &&
-            startHintPanel.componentCount == 3 &&
-            startHintPanel.getComponent(1) === startHintButton
-
-    /** Result 提示条完整文案；启动图标以 ▶ 占位。 */
-    internal fun startHintTextForTest(): String = "${startHintLabel.text} ▶ ${startHintSuffixLabel.text}"
-
-    /** 提示条启动图标的 tooltip：说明点击后启动容器并运行当前方法。 */
-    internal fun startHintButtonTooltipForTest(): String? = startHintButton.toolTipText
+    /** 执行按钮右键菜单的菜单项文字；没有菜单时为空。 */
+    internal fun executeMenuTextsForTest(): List<String> =
+        (executeButton.componentPopupMenu?.components ?: emptyArray())
+            .filterIsInstance<JMenuItem>()
+            .map { it.text }
 
     internal fun resultFontFamilyForTest(): String? = resultView.fontFamilyForTest()
 
@@ -2722,11 +2705,6 @@ class DebugNavigatorPanel(
             showMessage("Java code parameters are only supported in Label mode.")
             return
         }
-        if (containerState() != DebugContainerService.State.READY) {
-            // 容器未启动：不自动拉起，提示用户用提示条上的图标启动并运行当前方法
-            showContainerNotRunning()
-            return
-        }
         val jsonMode = argumentMode == ArgumentMode.JSON
         val labelMode = argumentMode == ArgumentMode.LABEL
         // 对象参数在这里组装 JSON，字段格式错误需要直接提示，不能带到后台线程；
@@ -2751,6 +2729,12 @@ class DebugNavigatorPanel(
                 showMessage("参数格式错误\n\n${e.message}")
                 return
             }
+        }
+
+        if (containerState() != DebugContainerService.State.READY) {
+            // 容器未就绪：点击执行即先启动容器，启动成功后自动执行当前方法
+            startContainerAndRun(current)
+            return
         }
 
         // 每次执行只展示本次请求的日志：先丢弃上一轮窗口与输出，再开本次窗口
@@ -2782,38 +2766,48 @@ class DebugNavigatorPanel(
     private fun containerState(): DebugContainerService.State? =
         service.statuses().firstOrNull { it.moduleName == target.moduleName }?.state
 
-    /** 容器未就绪时点击执行：Result 页顶部提示先启动，并提供一键启动并运行的图标。 */
-    private fun showContainerNotRunning() {
-        startHintPanel.isVisible = true
-        startHintPanel.revalidate()
-        tabs.selectedIndex = 0
-        // 完整提示只留在顶部提示条，文本区不再写重复内容
-        resultView.clear()
-    }
-
-    /** Result 页提示条上的启动图标：容器未就绪时先启动，随后直接运行当前方法。 */
-    private fun startContainerFromHint() {
-        val current = module ?: return
-        if (busy) {
+    /**
+     * 容器未就绪时点击执行：先启动容器，启动成功后直接运行当前方法。
+     */
+    private fun startContainerAndRun(current: Module) {
+        if (!canRestartContainer()) {
             return
         }
-        val state = containerState()
-        if (state == DebugContainerService.State.STARTING ||
-            state == DebugContainerService.State.RESTARTING ||
-            state == DebugContainerService.State.STOPPING
-        ) {
-            return
-        }
-        // 容器已在运行：直接运行当前方法，避免 service.start 先停后启带来的重启与重新编译
-        if (state == DebugContainerService.State.READY) {
+        // 点击后刚好就绪的竞态：直接执行，避免 service.start 先停后启
+        if (containerState() == DebugContainerService.State.READY) {
             execute()
             return
         }
+        startContainer(current, "Starting container…")
+    }
+
+    /** 右键菜单：不区分当前状态，先重启容器（重新编译并启动），成功后执行当前方法。 */
+    private fun restartContainerAndRun() {
+        if (!canRestartContainer()) {
+            return
+        }
+        val current = module ?: return
+        startContainer(current, "Restarting container…")
+    }
+
+    /** 忙碌或容器处于过渡态时不允许再次启动，避免并发 start 先停后启打断启动。 */
+    private fun canRestartContainer(): Boolean {
+        if (busy || module == null) {
+            return false
+        }
+        val state = containerState()
+        return state != DebugContainerService.State.STARTING &&
+            state != DebugContainerService.State.RESTARTING &&
+            state != DebugContainerService.State.STOPPING
+    }
+
+    /** 启动或重启容器，成功后自动执行当前方法；失败时在 Result 页展示原因。 */
+    private fun startContainer(current: Module, message: String) {
         val webServer = webServerCheckBox.isSelected
         webServerHint = null
-        startHintPanel.isVisible = false
-        setBusy(true, "Starting container…")
-        resultView.showLoading("Starting container…", current.name)
+        tabs.selectedIndex = 0
+        setBusy(true, message)
+        resultView.showLoading(message, current.name)
         AppExecutorUtil.getAppExecutorService().execute {
             val result = try {
                 service.start(current, programArgs = DebugContainerService.programArgsFor(webServer))
@@ -3008,10 +3002,6 @@ class DebugNavigatorPanel(
             return
         }
         syncControls(snapshot.state)
-        if (snapshot.state == DebugContainerService.State.READY) {
-            // 容器已就绪（包括从提示条启动成功）：撤掉 Result 页的未启动提示
-            startHintPanel.isVisible = false
-        }
         // 启动失败可能发生在后台线程；即使 start() 尚未返回，也要先撤掉
         // “Starting container…”，让用户知道失败已经发生。
         setStatusHint(

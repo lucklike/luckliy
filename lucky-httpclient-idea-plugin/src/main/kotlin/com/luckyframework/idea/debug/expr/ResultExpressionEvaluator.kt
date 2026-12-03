@@ -100,8 +100,34 @@ class SpringResultExpressionEvaluator(
         } finally {
             executor.shutdownNow()
         }
-        return ResultExpressionOutcome.success(toJson(value))
+        return outcomeOf(value)
     }
+
+    /**
+     * 结果转 JSON；Gson 无法序列化时（Stream 的 JDK 内部字段不可反射、
+     * 含 `Class` 等特殊值）退回 `toString()` 文本，保证表达式仍能出结果。
+     *
+     * 兜底必须覆盖所有 Throwable：异常漏到执行器线程会让回调丢失，
+     * 表达式栏会一直停在禁用（busy）状态。
+     */
+    internal fun outcomeOf(value: Any?): ResultExpressionOutcome {
+        if (value == null) {
+            return ResultExpressionOutcome.success("null")
+        }
+        return try {
+            ResultExpressionOutcome.success(toJson(value))
+        } catch (e: Throwable) {
+            fallbackToString(value, e)
+        }
+    }
+
+    /** 退化为 `toString()`；`toString()` 也失败时才报序列化错误。 */
+    private fun fallbackToString(value: Any, cause: Throwable): ResultExpressionOutcome =
+        try {
+            ResultExpressionOutcome.success(toJson(value.toString()))
+        } catch (e: Throwable) {
+            ResultExpressionOutcome.failure("结果无法序列化为 JSON：${messageOf(cause)}")
+        }
 
     /** 结果统一按 JSON 展示：null 也序列化为 `null`，避免空白面板。 */
     private fun toJson(value: Any?): String {

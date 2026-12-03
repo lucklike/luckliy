@@ -493,35 +493,83 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 MethodMember("isEmpty", "", BOOLEAN_NODE),
                 MethodMember("get", "Object key", valuesNode),
                 MethodMember("containsKey", "Object key", BOOLEAN_NODE),
+                MethodMember("containsValue", "Object value", BOOLEAN_NODE),
                 MethodMember("keySet", "", ArrayNode(STRING_NODE)),
                 MethodMember("values", "", ArrayNode(valuesNode)),
                 MethodMember("entrySet", "", null),
+                MethodMember("getOrDefault", "Object key, Object defaultValue", valuesNode),
+                MethodMember("toJson", "", STRING_NODE),
+                MethodMember("toJsonPretty", "", STRING_NODE),
+                MethodMember("jsonPath", "String path", Unknown),
+                MethodMember("md5", "", STRING_NODE),
+                MethodMember("sha256", "", STRING_NODE),
                 MethodMember("toString", "", STRING_NODE),
                 MethodMember("hashCode", "", NUMBER_NODE)
             )
         }
 
         /**
-         * 数组在求值时是 Gson 解析出的 ArrayList，因此除 List 操作外，
-         * Collection 的 stream/forEach/iterator 等方法也能直接调用；
-         * 它们的返回值无法映射回 JSON 结构，只用于补全方法名与展示类型。
+         * 数组在求值时是 Gson 解析出的 ArrayList，除 List 操作外还提供
+         * Result 表达式专属的开箱方法（见 [com.luckyframework.idea.spel.evaluator.SpringEvaluatorEngine]）。
+         *
+         * `stream()`/`forEach()` 依赖 lambda 或匿名内部类，SpEL 无法书写，
+         * 不再展示；聚合、排序、去重、分组等直接以集合方法提供。
          */
-        private fun arrayMethods(node: ArrayNode): List<MethodMember> = listOf(
-            MethodMember("size", "", NUMBER_NODE),
-            MethodMember("isEmpty", "", BOOLEAN_NODE),
-            MethodMember("get", "int index", node.element),
-            MethodMember("contains", "Object element", BOOLEAN_NODE),
-            MethodMember("containsAll", "Collection coll", BOOLEAN_NODE),
-            MethodMember("indexOf", "Object element", NUMBER_NODE),
-            MethodMember("lastIndexOf", "Object element", NUMBER_NODE),
-            MethodMember("subList", "int fromIndex, int toIndex", node),
-            MethodMember("stream", "", null, "Stream"),
-            MethodMember("parallelStream", "", null, "Stream"),
-            MethodMember("forEach", "Consumer action", null, "void"),
-            MethodMember("iterator", "", null, "Iterator"),
-            MethodMember("toString", "", STRING_NODE),
-            MethodMember("hashCode", "", NUMBER_NODE)
-        )
+        private fun arrayMethods(node: ArrayNode): List<MethodMember> = buildList {
+            add(MethodMember("size", "", NUMBER_NODE))
+            add(MethodMember("isEmpty", "", BOOLEAN_NODE))
+            add(MethodMember("get", "int index", node.element))
+            add(MethodMember("contains", "Object element", BOOLEAN_NODE))
+            add(MethodMember("containsAll", "Collection coll", BOOLEAN_NODE))
+            add(MethodMember("indexOf", "Object element", NUMBER_NODE))
+            add(MethodMember("lastIndexOf", "Object element", NUMBER_NODE))
+            add(MethodMember("subList", "int fromIndex, int toIndex", node))
+            add(MethodMember("count", "", NUMBER_NODE))
+            add(MethodMember("distinct", "", node))
+            add(MethodMember("distinct", "String... fields", node))
+            add(MethodMember("order", "", node))
+            add(MethodMember("order", "String... fields", node))
+            add(MethodMember("orderDesc", "", node))
+            add(MethodMember("orderDesc", "String... fields", node))
+            add(MethodMember("orderBy", "String... fields", node))
+            add(MethodMember("orderByDesc", "String... fields", node))
+            add(MethodMember("distinctBy", "String... fields", node))
+            add(MethodMember("groupBy", "String... fields", ObjectNode(emptyMap())))
+            add(MethodMember("first", "", node.element))
+            add(MethodMember("last", "", node.element))
+            add(MethodMember("reverse", "", node))
+            add(MethodMember("limit", "int count", node))
+            add(MethodMember("skip", "int count", node))
+            add(MethodMember("join", "String separator", STRING_NODE))
+            add(MethodMember("takeLast", "int count", node))
+            add(MethodMember("dropLast", "int count", node))
+            add(MethodMember("elementAt", "int index", node.element))
+            add(MethodMember("chunk", "int size", ArrayNode(ArrayNode(node.element))))
+            add(MethodMember("sumBy", "String field", NUMBER_NODE))
+            add(MethodMember("averageBy", "String field", NUMBER_NODE))
+            add(MethodMember("maxBy", "String field", node.element))
+            add(MethodMember("minBy", "String field", node.element))
+            add(MethodMember("countBy", "String field", ObjectNode(emptyMap())))
+            add(MethodMember("union", "Collection other", node))
+            add(MethodMember("intersect", "Collection other", node))
+            add(MethodMember("difference", "Collection other", node))
+            add(MethodMember("jsonPath", "String path", Unknown))
+            add(MethodMember("toJsonPretty", "", STRING_NODE))
+            add(MethodMember("flatten", "", (node.element as? ArrayNode)?.let { ArrayNode(it.element) } ?: node))
+            add(MethodMember("toJson", "", STRING_NODE))
+            if (isNumeric(node.element)) {
+                add(MethodMember("sum", "", NUMBER_NODE))
+                add(MethodMember("average", "", NUMBER_NODE))
+                add(MethodMember("max", "", node.element))
+                add(MethodMember("min", "", node.element))
+            }
+            add(MethodMember("toString", "", STRING_NODE))
+            add(MethodMember("hashCode", "", NUMBER_NODE))
+        }
+
+        /** 数值元素的判定：只对纯数字标量数组提供聚合补全。 */
+        private fun isNumeric(node: Node?): Boolean =
+            node is ScalarNode && node.kinds.size == 1 && ScalarKind.NUMBER in node.kinds
 
         private fun scalarMethods(kind: ScalarKind): List<MethodMember> = when (kind) {
             ScalarKind.STRING -> listOf(
@@ -540,12 +588,72 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 MethodMember("indexOf", "String str", NUMBER_NODE),
                 MethodMember("lastIndexOf", "String str", NUMBER_NODE),
                 MethodMember("replace", "CharSequence target, CharSequence replacement", STRING_NODE),
+                MethodMember("replaceAll", "String regex, String replacement", STRING_NODE),
+                MethodMember("replaceFirst", "String regex, String replacement", STRING_NODE),
                 MethodMember("matches", "String regex", BOOLEAN_NODE),
                 MethodMember("split", "String regex", ArrayNode(STRING_NODE)),
                 MethodMember("charAt", "int index", STRING_NODE),
                 MethodMember("concat", "String str", STRING_NODE),
                 MethodMember("repeat", "int count", STRING_NODE),
                 MethodMember("equalsIgnoreCase", "String anotherString", BOOLEAN_NODE),
+                // 截取、补齐、大小写与子串
+                MethodMember("take", "int count", STRING_NODE),
+                MethodMember("takeLast", "int count", STRING_NODE),
+                MethodMember("drop", "int count", STRING_NODE),
+                MethodMember("dropLast", "int count", STRING_NODE),
+                MethodMember("padStart", "int length, String pad", STRING_NODE),
+                MethodMember("padEnd", "int length, String pad", STRING_NODE),
+                MethodMember("removePrefix", "String prefix", STRING_NODE),
+                MethodMember("removeSuffix", "String suffix", STRING_NODE),
+                MethodMember("capitalize", "", STRING_NODE),
+                MethodMember("uncapitalize", "", STRING_NODE),
+                MethodMember("normalizeSpace", "", STRING_NODE),
+                MethodMember("toCamel", "", STRING_NODE),
+                MethodMember("toSnake", "", STRING_NODE),
+                MethodMember("toKebab", "", STRING_NODE),
+                MethodMember("containsIgnoreCase", "String text", BOOLEAN_NODE),
+                MethodMember("startsWithIgnoreCase", "String prefix", BOOLEAN_NODE),
+                MethodMember("endsWithIgnoreCase", "String suffix", BOOLEAN_NODE),
+                MethodMember("find", "String regex", STRING_NODE),
+                MethodMember("findAll", "String regex", ArrayNode(STRING_NODE)),
+                MethodMember("extract", "String regex", STRING_NODE),
+                MethodMember("extract", "String regex, int group", STRING_NODE),
+                MethodMember("isEmail", "", BOOLEAN_NODE),
+                MethodMember("isUrl", "", BOOLEAN_NODE),
+                MethodMember("reverse", "", STRING_NODE),
+                MethodMember("substringBefore", "String delimiter", STRING_NODE),
+                MethodMember("substringAfter", "String delimiter", STRING_NODE),
+                MethodMember("substringBeforeLast", "String delimiter", STRING_NODE),
+                MethodMember("substringAfterLast", "String delimiter", STRING_NODE),
+                MethodMember("count", "String text", NUMBER_NODE),
+                MethodMember("truncate", "int maxLength", STRING_NODE),
+                // 类型转换与格式化
+                MethodMember("toInt", "", NUMBER_NODE),
+                MethodMember("toLong", "", NUMBER_NODE),
+                MethodMember("toDouble", "", NUMBER_NODE),
+                MethodMember("toDecimal", "", NUMBER_NODE),
+                MethodMember("toBoolean", "", BOOLEAN_NODE),
+                MethodMember("isNumber", "", BOOLEAN_NODE),
+                MethodMember("formatNumber", "String pattern", STRING_NODE),
+                MethodMember("formatTime", "String pattern", STRING_NODE),
+                MethodMember("formatTime", "String pattern, String inputPattern", STRING_NODE),
+                MethodMember("toTimestamp", "", NUMBER_NODE),
+                MethodMember("toDateString", "", STRING_NODE),
+                MethodMember("toDateTimeString", "", STRING_NODE),
+                MethodMember("toTimeString", "", STRING_NODE),
+                MethodMember("prettyJson", "", STRING_NODE),
+                MethodMember("jsonPath", "String path", Unknown),
+                // JSON / Base64 / URL 编解码与摘要签名
+                MethodMember("toJson", "", STRING_NODE),
+                MethodMember("fromJson", "", Unknown),
+                MethodMember("base64", "", STRING_NODE),
+                MethodMember("base64Decode", "", STRING_NODE),
+                MethodMember("urlEncode", "", STRING_NODE),
+                MethodMember("urlDecode", "", STRING_NODE),
+                MethodMember("md5", "", STRING_NODE),
+                MethodMember("sha1", "", STRING_NODE),
+                MethodMember("sha256", "", STRING_NODE),
+                MethodMember("hex", "", STRING_NODE),
                 MethodMember("toString", "", STRING_NODE),
                 MethodMember("hashCode", "", NUMBER_NODE)
             )
@@ -558,6 +666,32 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 MethodMember("shortValue", "", NUMBER_NODE),
                 MethodMember("byteValue", "", NUMBER_NODE),
                 MethodMember("abs", "", NUMBER_NODE),
+                MethodMember("negate", "", NUMBER_NODE),
+                // 取整与格式化
+                MethodMember("round", "", NUMBER_NODE),
+                MethodMember("round", "int scale", NUMBER_NODE),
+                MethodMember("roundUp", "int scale", NUMBER_NODE),
+                MethodMember("roundDown", "int scale", NUMBER_NODE),
+                MethodMember("floor", "", NUMBER_NODE),
+                MethodMember("ceil", "", NUMBER_NODE),
+                MethodMember("truncate", "", NUMBER_NODE),
+                MethodMember("clamp", "Number min, Number max", NUMBER_NODE),
+                MethodMember("between", "Number min, Number max", BOOLEAN_NODE),
+                MethodMember("isInteger", "", BOOLEAN_NODE),
+                MethodMember("toPlainString", "", STRING_NODE),
+                MethodMember("thousands", "", STRING_NODE),
+                MethodMember("toFixed", "int scale", STRING_NODE),
+                MethodMember("format", "String pattern", STRING_NODE),
+                MethodMember("percent", "", STRING_NODE),
+                MethodMember("percent", "int scale", STRING_NODE),
+                MethodMember("pow", "int exponent", NUMBER_NODE),
+                MethodMember("sqrt", "", NUMBER_NODE),
+                MethodMember("sign", "", NUMBER_NODE),
+                MethodMember("formatTime", "String pattern", STRING_NODE),
+                MethodMember("toTimestamp", "", NUMBER_NODE),
+                MethodMember("toDateString", "", STRING_NODE),
+                MethodMember("toDateTimeString", "", STRING_NODE),
+                MethodMember("toTimeString", "", STRING_NODE),
                 MethodMember("toString", "", STRING_NODE),
                 MethodMember("hashCode", "", NUMBER_NODE)
             )

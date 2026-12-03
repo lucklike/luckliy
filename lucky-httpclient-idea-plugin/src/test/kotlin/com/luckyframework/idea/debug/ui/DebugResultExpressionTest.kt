@@ -595,6 +595,36 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
+    /**
+     * 求值器抛出 Error（如 Gson 反射访问 Stream 内部字段失败）时，
+     * 输入框必须从 busy 的禁用态恢复，不能变成灰色不可编辑。
+     */
+    fun `test evaluator crash restores input instead of leaving it disabled`() {
+        var calls = 0
+        val evaluator = ResultExpressionEvaluator { _, _, _ ->
+            calls++
+            throw StackOverflowError("模拟流序列化失败")
+        }
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            submit(view, "#root.stream()")
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("求值异常应转成弹窗提示", listOf("模拟流序列化失败"), expressionErrors)
+                assertEquals("失败时保留输入便于修改", "#root.stream()", view.expressionInputForTest())
+                assertTrue(
+                    "输入框必须恢复可编辑，不能停在 busy 的禁用态",
+                    view.ensureExpressionEditorForTest()?.contentComponent?.isEnabled == true
+                )
+            }
+            // busy 已复位：再次提交仍会进入求值，而不是被丢弃
+            submit(view, "#root.stream()")
+            assertEquals("第二次提交不应被 busy 吞掉", 2, calls)
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test input border follows focus success and error states`() {
         val view = createView(FakeEvaluator())
         try {
@@ -675,10 +705,41 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         val collectionMethods = ResultJsonModel.methodsOf(records).map { it.name }
         assertTrue("集合应补全 List 方法", "size" in collectionMethods)
         assertTrue("集合应补全 List 方法", "get" in collectionMethods)
-        // 运行时是 ArrayList：Collection 的 stream/forEach/iterator 也能调用
-        assertTrue("集合应补全 Collection 方法", "stream" in collectionMethods)
-        assertTrue("集合应补全 Collection 方法", "forEach" in collectionMethods)
-        assertTrue("集合应补全 Collection 方法", "iterator" in collectionMethods)
+        // stream/forEach 依赖 lambda 或匿名内部类，SpEL 无法书写，不再出现在补全里
+        assertFalse("不应补全依赖 lambda 的 stream", "stream" in collectionMethods)
+        assertFalse("不应补全依赖 lambda 的 parallelStream", "parallelStream" in collectionMethods)
+        assertFalse("不应补全依赖 lambda 的 forEach", "forEach" in collectionMethods)
+        assertFalse("不应补全无法继续链式取值的 iterator", "iterator" in collectionMethods)
+        assertTrue("集合应补全开箱方法 count", "count" in collectionMethods)
+        assertTrue("集合应补全开箱方法 distinct", "distinct" in collectionMethods)
+        assertTrue("集合应补全开箱方法 order", "order" in collectionMethods)
+        assertTrue("集合应补全开箱方法 orderDesc", "orderDesc" in collectionMethods)
+        assertTrue("集合应补全开箱方法 groupBy", "groupBy" in collectionMethods)
+        assertTrue("集合应补全开箱方法 orderBy", "orderBy" in collectionMethods)
+        assertTrue("集合应补全开箱方法 orderByDesc", "orderByDesc" in collectionMethods)
+        assertTrue("集合应补全开箱方法 distinctBy", "distinctBy" in collectionMethods)
+        assertTrue("集合应补全开箱方法 first", "first" in collectionMethods)
+        assertTrue("集合应补全开箱方法 last", "last" in collectionMethods)
+        assertTrue("集合应补全开箱方法 join", "join" in collectionMethods)
+        assertTrue("集合应补全开箱方法 reverse", "reverse" in collectionMethods)
+        assertTrue("集合应补全开箱方法 limit", "limit" in collectionMethods)
+        assertTrue("集合应补全开箱方法 skip", "skip" in collectionMethods)
+        assertTrue("集合应补全开箱方法 flatten", "flatten" in collectionMethods)
+        assertTrue("集合应补全 toJson", "toJson" in collectionMethods)
+        assertTrue("集合应补全 sumBy", "sumBy" in collectionMethods)
+        assertTrue("集合应补全 averageBy", "averageBy" in collectionMethods)
+        assertTrue("集合应补全 maxBy", "maxBy" in collectionMethods)
+        assertTrue("集合应补全 minBy", "minBy" in collectionMethods)
+        assertTrue("集合应补全 countBy", "countBy" in collectionMethods)
+        assertTrue("集合应补全 takeLast", "takeLast" in collectionMethods)
+        assertTrue("集合应补全 dropLast", "dropLast" in collectionMethods)
+        assertTrue("集合应补全 elementAt", "elementAt" in collectionMethods)
+        assertTrue("集合应补全 chunk", "chunk" in collectionMethods)
+        assertTrue("集合应补全 union", "union" in collectionMethods)
+        assertTrue("集合应补全 intersect", "intersect" in collectionMethods)
+        assertTrue("集合应补全 difference", "difference" in collectionMethods)
+        assertTrue("集合应补全 jsonPath", "jsonPath" in collectionMethods)
+        assertTrue("集合应补全 toJsonPretty", "toJsonPretty" in collectionMethods)
 
         val first = model.resolve("#root.records[0]")
         assertTrue(first is ResultJsonModel.ObjectNode)
@@ -699,14 +760,146 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         assertTrue(projected is ResultJsonModel.ArrayNode)
         assertTrue((projected as ResultJsonModel.ArrayNode).element is ResultJsonModel.ObjectNode)
 
+        // 数值投影可直接聚合，无需 stream()
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.![id].sum()"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.![id].average()"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.![id].max()"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.![id].min()"))
+        assertTrue(model.resolve("records.order()") is ResultJsonModel.ArrayNode)
+        assertTrue(model.resolve("records.orderDesc()") is ResultJsonModel.ArrayNode)
+        assertTrue(model.resolve("records.orderBy('id')") is ResultJsonModel.ArrayNode)
+        assertTrue("排序/分页后仍是集合", model.resolve("records.limit(2)") is ResultJsonModel.ArrayNode)
+        assertTrue("首元素应是对象", model.resolve("records.first()") is ResultJsonModel.ObjectNode)
+        assertTrue(model.resolve("records.distinct()") is ResultJsonModel.ArrayNode)
+        assertTrue(
+            "多字段排序仍返回集合",
+            model.resolve("records.order('id', 'projectName')") is ResultJsonModel.ArrayNode
+        )
+        assertTrue(
+            "多字段降序仍返回集合",
+            model.resolve("records.orderDesc('id', 'projectName')") is ResultJsonModel.ArrayNode
+        )
+        assertTrue(
+            "多字段去重仍返回集合",
+            model.resolve("records.distinct('id', 'projectName')") is ResultJsonModel.ArrayNode
+        )
+        assertTrue("分组结果是 Map", model.resolve("records.groupBy('projectName')") is ResultJsonModel.ObjectNode)
+        assertTrue(
+            "多字段分组结果仍是 Map",
+            model.resolve("records.groupBy('id', 'projectName')") is ResultJsonModel.ObjectNode
+        )
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            model.resolve("records.join(',')"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            model.resolve("records.toJson()"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.sumBy('id')"))
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.averageBy('id')"))
+        assertTrue("maxBy 应返回元素对象", model.resolve("records.maxBy('id')") is ResultJsonModel.ObjectNode)
+        assertTrue("最终值仍是元素对象", model.resolve("records.minBy('id')") is ResultJsonModel.ObjectNode)
+        assertTrue("elementAt 应返回元素对象", model.resolve("records.elementAt(1)") is ResultJsonModel.ObjectNode)
+        assertTrue("分块结果仍是集合", model.resolve("records.chunk(2)") is ResultJsonModel.ArrayNode)
+        assertTrue(
+            "chunk 的元素也是集合",
+            (model.resolve("records.chunk(2)") as ResultJsonModel.ArrayNode).element is ResultJsonModel.ArrayNode
+        )
+        assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("records.maxBy('id').id"))
+
+        // 流方法依赖 lambda，模型不再识别，避免补全误导（运行时仍兼容旧表达式）
+        assertNull("模型不应再识别 stream()", model.resolve("records.![id].stream()"))
+        assertNull(
+            "字符串投影不应补全数值聚合",
+            model.resolve("records.![projectName].sum()")
+        )
+
         val stringNode = ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING))
         val stringMethods = ResultJsonModel.methodsOf(stringNode).map { it.name }
         assertTrue("字符串应补全 JDK 方法", "substring" in stringMethods)
         assertTrue("字符串应补全 JDK 方法", "toUpperCase" in stringMethods)
+        assertTrue("字符串应补全 toJson", "toJson" in stringMethods)
+        assertTrue("字符串应补全 fromJson", "fromJson" in stringMethods)
+        assertTrue("字符串应补全 base64", "base64" in stringMethods)
+        assertTrue("字符串应补全 base64Decode", "base64Decode" in stringMethods)
+        assertTrue("字符串应补全 urlEncode", "urlEncode" in stringMethods)
+        assertTrue("字符串应补全 urlDecode", "urlDecode" in stringMethods)
+        assertTrue("字符串应补全 md5", "md5" in stringMethods)
+        assertTrue("字符串应补全 sha1", "sha1" in stringMethods)
+        assertTrue("字符串应补全 sha256", "sha256" in stringMethods)
+        assertTrue("字符串应补全 hex", "hex" in stringMethods)
+        assertTrue("字符串应补全 take", "take" in stringMethods)
+        assertTrue("字符串应补全 substringAfter", "substringAfter" in stringMethods)
+        assertTrue("字符串应补全 replaceAll", "replaceAll" in stringMethods)
+        assertTrue("字符串应补全 toInt", "toInt" in stringMethods)
+        assertTrue("字符串应补全 formatNumber", "formatNumber" in stringMethods)
+        assertTrue("字符串应补全 formatTime", "formatTime" in stringMethods)
+        assertTrue("字符串应补全 toTimestamp", "toTimestamp" in stringMethods)
+        assertTrue("字符串应补全 drop", "drop" in stringMethods)
+        assertTrue("字符串应补全 toCamel", "toCamel" in stringMethods)
+        assertTrue("字符串应补全 find", "find" in stringMethods)
+        assertTrue("字符串应补全 findAll", "findAll" in stringMethods)
+        assertTrue("字符串应补全 extract", "extract" in stringMethods)
+        assertTrue("字符串应补全 isEmail", "isEmail" in stringMethods)
+        assertTrue("字符串应补全 toDateString", "toDateString" in stringMethods)
+        assertTrue("字符串应补全 prettyJson", "prettyJson" in stringMethods)
+        assertTrue("字符串应补全 jsonPath", "jsonPath" in stringMethods)
+        assertTrue(
+            "findAll 应返回字符串数组",
+            model.resolve("#root.records[0].projectName.findAll('a')") is ResultJsonModel.ArrayNode
+        )
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            model.resolve("#root.records[0].projectName.take(1)")
+        )
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            model.resolve("#root.records[0].projectName.formatTime('yyyy')")
+        )
+
+        val numberMethods = ResultJsonModel.methodsOf(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER))
+        ).map { it.name }
+        assertTrue("数值应补全取整方法 round", "round" in numberMethods)
+        assertTrue("数值应补全取整方法 floor", "floor" in numberMethods)
+        assertTrue("数值应补全取整方法 ceil", "ceil" in numberMethods)
+        assertTrue("数值应补全取整方法 truncate", "truncate" in numberMethods)
+        assertTrue("数值应补全格式方法 toFixed", "toFixed" in numberMethods)
+        assertTrue("数值应补全格式方法 percent", "percent" in numberMethods)
+        assertTrue("数值应补全时间格式化", "formatTime" in numberMethods)
+        assertTrue("数值应补全绝对值 abs", "abs" in numberMethods)
+        assertTrue("数值应补全区间 clamp", "clamp" in numberMethods)
+        assertTrue("数值应补全取整方向 roundUp", "roundUp" in numberMethods)
+        assertTrue("数值应补全取整方向 roundDown", "roundDown" in numberMethods)
+        assertTrue("数值应补全整数判定 isInteger", "isInteger" in numberMethods)
+        assertTrue("数值应补全 toPlainString", "toPlainString" in numberMethods)
+        assertTrue("数值应补全千分位 thousands", "thousands" in numberMethods)
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.BOOLEAN)),
+            model.resolve("#root.records[0].id.between(1, 10)")
+        )
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("#root.records[0].id.round()")
+        )
 
         val mapMethods = ResultJsonModel.methodsOf(model.root).map { it.name }
         assertTrue("Map 应补全 JDK 方法", "keySet" in mapMethods)
         assertTrue("Map 应补全 JDK 方法", "containsKey" in mapMethods)
+        assertTrue("Map 应补全 getOrDefault", "getOrDefault" in mapMethods)
+        assertTrue("Map 应补全 toJson", "toJson" in mapMethods)
+        assertTrue("Map 应补全 md5", "md5" in mapMethods)
+        assertTrue("Map 应补全 containsValue", "containsValue" in mapMethods)
+        assertTrue("Map 应补全 jsonPath", "jsonPath" in mapMethods)
+        assertTrue("Map 应补全 toJsonPretty", "toJsonPretty" in mapMethods)
+        assertTrue(
+            "jsonPath 的返回结构无法静态推断",
+            model.resolve("#root.jsonPath('$.records[0].id')") is ResultJsonModel.Unknown
+        )
     }
 
     fun `test type parenthesis and type reference are recognized`() {
@@ -808,6 +1001,45 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
             assertTrue("应补全静态常量 PI，实际：$strings", "PI" in strings)
             assertTrue("应补全静态方法 max，实际：$strings", "max" in strings)
             assertFalse("实例方法不应出现，实际：$strings", "getClass" in strings)
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test collection completion offers builtin methods and hides stream`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            replaceInput(editor!!, "#root.records.")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("records. 后应弹出集合补全", lookup)
+            val strings = lookup!!.items.map { it.lookupString }
+            assertTrue("应补全 order，实际：$strings", "order" in strings)
+            assertTrue("应补全 orderDesc，实际：$strings", "orderDesc" in strings)
+            assertTrue("应补全 orderBy，实际：$strings", "orderBy" in strings)
+            assertTrue("应补全 orderByDesc，实际：$strings", "orderByDesc" in strings)
+            assertTrue("应补全 first，实际：$strings", "first" in strings)
+            assertTrue("应补全 join，实际：$strings", "join" in strings)
+            assertTrue("应补全 limit，实际：$strings", "limit" in strings)
+            assertTrue("应补全 distinct，实际：$strings", "distinct" in strings)
+            assertTrue("应补全 count，实际：$strings", "count" in strings)
+            assertTrue("应补全 groupBy，实际：$strings", "groupBy" in strings)
+            assertTrue("应补全 sumBy，实际：$strings", "sumBy" in strings)
+            assertTrue("应补全 chunk，实际：$strings", "chunk" in strings)
+            assertTrue("应补全 jsonPath，实际：$strings", "jsonPath" in strings)
+            assertTrue("应补全 toJsonPretty，实际：$strings", "toJsonPretty" in strings)
+            assertTrue("应补全 toJson，实际：$strings", "toJson" in strings)
+            assertFalse("不应补全依赖 lambda 的 stream，实际：$strings", "stream" in strings)
+            assertFalse("不应补全依赖 lambda 的 forEach，实际：$strings", "forEach" in strings)
             ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
         } finally {
             disposeView(view)
