@@ -630,6 +630,58 @@ class DebugArgumentCodecTest {
         assertFalse(root.has("count"))
     }
 
+    @Test
+    fun `label json text fills empty fields from template`() {
+        val request = parameter(
+            "request",
+            "demo.ChatRequest",
+            DebugParameterKind.OBJECT,
+            fields = listOf(
+                parameter("model", "java.lang.String", DebugParameterKind.STRING),
+                parameter(
+                    "messages",
+                    "java.util.List<demo.Message>",
+                    DebugParameterKind.LIST,
+                    element = parameter(
+                        "element",
+                        "demo.Message",
+                        DebugParameterKind.OBJECT,
+                        fields = listOf(
+                            parameter("role", "java.lang.String", DebugParameterKind.STRING),
+                            parameter("content", "java.lang.String", DebugParameterKind.STRING)
+                        )
+                    )
+                ),
+                parameter("stream", "java.lang.Boolean", DebugParameterKind.BOOLEAN),
+                parameter(
+                    "thinking",
+                    "demo.Thinking",
+                    DebugParameterKind.OBJECT,
+                    fields = listOf(parameter("type", "java.lang.String", DebugParameterKind.STRING))
+                ),
+                parameter("reasoning_effort", "java.lang.String", DebugParameterKind.STRING),
+                parameter("max_tokens", "java.lang.Integer", DebugParameterKind.INT)
+            )
+        )
+        // 表单会跳过留空字段，只给出 messages；模板要补齐其余字段并保留表单值
+        val text = DebugArgumentCodec.labelJsonTextOfFormValue(
+            request,
+            """{"messages":[{"role":"user","content":"hi"}]}"""
+        )
+        val json = JsonParser.parseString(text).asJsonObject
+        assertEquals(
+            setOf("model", "messages", "stream", "thinking", "reasoning_effort", "max_tokens"),
+            json.keySet()
+        )
+        assertEquals("", json["model"].asString)
+        assertFalse(json["stream"].asBoolean)
+        assertEquals("", json["thinking"].asJsonObject["type"].asString)
+        assertEquals(0, json["max_tokens"].asInt)
+        val message = json["messages"].asJsonArray[0].asJsonObject
+        assertEquals("user", message["role"].asString)
+        assertEquals("hi", message["content"].asString)
+    }
+
     private fun parameter(
         name: String,
         typeName: String,

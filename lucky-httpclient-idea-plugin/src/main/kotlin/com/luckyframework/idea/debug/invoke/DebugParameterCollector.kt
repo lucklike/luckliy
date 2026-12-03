@@ -34,7 +34,8 @@ import java.beans.Introspector
  * 把 PsiMethod 的参数转换成调试侧的类型模型。
  *
  * 参数名与运行期对齐：优先 @Param 合并值，缺失时回退到编译期参数名。
- * 类型名使用擦除泛型后的全限定名，供 launcher 定位重载方法。
+ * typeName 使用擦除泛型后的全限定名，供 launcher 定位重载方法；
+ * genericTypeName 保留泛型实参，供 Label 模式的 Java 代码骨架使用。
  *
  * 对象参数会递归展开非静态字段（record 用 record component），列表记录元素结构，
  * 供表单直接生成子输入框、JSON 模式生成带注释的骨架；展开有深度与环检测，
@@ -115,6 +116,7 @@ class DebugParameterCollector(
             index = index,
             name = name,
             typeName = erasedName(type),
+            genericTypeName = genericNameOf(type),
             kind = kind,
             enumConstants = enumConstantsOf(enumClass),
             required = required,
@@ -548,8 +550,11 @@ class DebugParameterCollector(
     }
 
     /**
-     * 擦除泛型后的类型名。
+     * 擦除泛型后的运行期类型名。
      *
+     * 嵌套类输出 binary name（`p.Outer$Inner`），与 launcher 侧
+     * `Class#getTypeName()` 的比对规则对齐；源码骨架使用 [genericNameOf]
+     * 的规范名（`p.Outer.Inner`），两者不能混用。
      * 数组保留 `[]` 后缀，可变参数与数组同样处理；
      * 类型变量与通配符一律退化为 Object，由 launcher 按 JSON 转换。
      */
@@ -561,9 +566,66 @@ class DebugParameterCollector(
             // 类型变量在 PSI 中是解析到 PsiTypeParameter 的 PsiClassType，
             // qualifiedName 为 null，必须在这里优先擦除为 Object
             is PsiTypeParameter -> "java.lang.Object"
-            else -> resolved?.qualifiedName ?: type.canonicalText.substringBefore('<')
+            else -> resolved?.let { binaryNameOf(it) } ?: type.canonicalText.substringBefore('<')
         }
         is PsiWildcardType -> type.extendsBound?.let { erasedName(it) } ?: "java.lang.Object"
+        is PsiTypeParameter -> "java.lang.Object"
+        else -> type.canonicalText.substringBefore('<')
+    }
+
+    /**
+     * PSI 规范名（`p.Outer.Inner`）→ 运行期 binary name（`p.Outer$Inner`）。
+     *
+     * launcher 用 `Class#getTypeName()` 比对参数类型，嵌套类在 class 文件里
+     * 以 `$` 连接外部类；Java 源码的 import 仍用规范名，两者不能混用。
+     * 匿名类/局部类没有稳定的 binary name，返回 null 让调用方退回 canonicalText。
+     */
+    private fun binaryNameOf(psiClass: PsiClass): String? {
+        val names = ArrayList<String>()
+        var root: PsiClass? = null
+        var current: PsiClass? = psiClass
+        while (current != null) {
+            names.add(0, current.name ?: return null)
+            root = current
+            current = current.containingClass
+        }
+        val rootQualifiedName = root?.qualifiedName ?: return null
+        val rootName = root.name ?: return null
+        // 默认包没有包名前缀；顶层类名与 qualifiedName 相同时无法 removeSuffix
+        val packageName = rootQualifiedName.removeSuffix(".$rootName")
+            .takeIf { it != rootQualifiedName }
+            .orEmpty()
+        val binaryName = names.joinToString("$")
+        return if (packageName.isEmpty()) binaryName else "$packageName.$binaryName"
+    }
+
+    /**
+     * 带泛型实参的全限定类型名，只用于显示与 Label 模式的 Java 代码骨架。
+     *
+     * 与 [erasedName] 相对：类类型保留实际类型实参，通配符保留 `? extends`/
+     * `? super` 结构；类型变量仍然擦除为 Object，否则生成的源码无法编译。
+     */
+    private fun genericNameOf(type: PsiType): String = when (type) {
+        is PsiPrimitiveType -> type.canonicalText
+        is PsiEllipsisType -> genericNameOf(type.componentType) + "[]"
+        is PsiArrayType -> genericNameOf(type.componentType) + "[]"
+        is PsiClassType -> when (val resolved = type.resolve()) {
+            is PsiTypeParameter -> "java.lang.Object"
+            else -> {
+                val raw = resolved?.qualifiedName ?: type.canonicalText.substringBefore('<')
+                val arguments = type.parameters
+                if (arguments.isEmpty()) {
+                    raw
+                } else {
+                    arguments.joinToString(", ", "$raw<", ">") { genericNameOf(it) }
+                }
+            }
+        }
+        is PsiWildcardType -> when {
+            type.canonicalText == "?" -> "?"
+            type.isSuper -> "? super " + (type.superBound?.let(::genericNameOf) ?: "java.lang.Object")
+            else -> "? extends " + genericNameOf(type.extendsBound)
+        }
         is PsiTypeParameter -> "java.lang.Object"
         else -> type.canonicalText.substringBefore('<')
     }

@@ -59,6 +59,54 @@ object DebugArgumentCodec {
     }
 
     /**
+     * Label 模式编码：每个参数按自己选择的传参方式转换。
+     *
+     * SIMPLE 直接按类型编码字面量（字符串不加引号），JSON 解析编辑器里的
+     * JSON 值，JAVA 交给 launcher 编译执行。空值规则与 [encodeForm] 一致：
+     * 非字符串的必填参数留空时报错，字符串留空按空串提交。
+     */
+    fun encodeLabel(inputs: List<DebugLabelInput>, parameters: List<DebugParameter>): JsonArray {
+        val byIndex = inputs.associateBy { it.index }
+        val result = JsonArray()
+        for (parameter in parameters) {
+            if (parameter.kind == DebugParameterKind.UNSUPPORTED) {
+                throw CodecException("参数 ${parameter.name} 暂不支持：${parameter.unsupportedReason ?: "类型不支持"}")
+            }
+            val input = byIndex[parameter.index]
+            val mode = input?.mode ?: parameter.defaultLabelMode
+            val text = input?.text.orEmpty()
+            if (mode == DebugLabelMode.JAVA) {
+                if (text.isBlank()) {
+                    throw CodecException("参数 ${parameter.name} 需要 Java 代码")
+                }
+                result.add(DebugCodeArguments.javaNode(text))
+                continue
+            }
+            // 接口/抽象类只能用代码实例化，Simple/Json 无法表达
+            if (parameter.kind == DebugParameterKind.CODE) {
+                throw CodecException("参数 ${parameter.name} 是接口或抽象类，请使用 Java 模式")
+            }
+            if (text.isBlank()) {
+                if (parameter.required && parameter.kind != DebugParameterKind.STRING) {
+                    throw CodecException("参数 ${parameter.name} 不能为空")
+                }
+                result.add(
+                    if (parameter.kind == DebugParameterKind.STRING) stringNode("") else nullNode()
+                )
+                continue
+            }
+            result.add(
+                if (mode == DebugLabelMode.SIMPLE) {
+                    encodeText(text, parameter)
+                } else {
+                    encodeElement(parseJson(text, parameter), parameter)
+                }
+            )
+        }
+        return result
+    }
+
+    /**
      * 表单空值的输入提示。
      *
      * 只描述该类型可接受的字面量形态，不参与编码；UI 放在 label 的
@@ -113,6 +161,59 @@ object DebugArgumentCodec {
     fun labelTemplateOf(parameter: DebugParameter): String = renderValue(parameter, "", false)
 
     /**
+     * Simple 模式的初始文本：标量给类型示例，字符串类不带引号。
+     *
+     * 与 [labelTemplateOf] 的区别是编辑器内容就是最终提交的字面量，
+     * 字符串不需要再包一层 JSON 引号；容器仍沿用 JSON 骨架。
+     */
+    fun simpleTemplateOf(parameter: DebugParameter): String = when (parameter.kind) {
+        DebugParameterKind.STRING,
+        DebugParameterKind.FILE,
+        DebugParameterKind.BYTES,
+        DebugParameterKind.CODE -> ""
+        DebugParameterKind.CHAR -> "a"
+        DebugParameterKind.BOOLEAN -> "false"
+        DebugParameterKind.INT,
+        DebugParameterKind.LONG,
+        DebugParameterKind.DOUBLE,
+        DebugParameterKind.DECIMAL,
+        DebugParameterKind.BIGINT -> "0"
+        DebugParameterKind.ENUM -> parameter.enumConstants.firstOrNull().orEmpty()
+        else -> labelTemplateOf(parameter)
+    }
+
+    /** Simple 文本 → JSON 模式文本：字符串类补引号，其余保留字面量。 */
+    fun jsonTextOfSimpleText(parameter: DebugParameter, simpleText: String): String = when {
+        isTextKind(parameter) -> quote(simpleText)
+        else -> simpleText
+    }
+
+    /**
+     * JSON 模式文本 → Simple 文本：标量取字面量，容器原样保留 JSON 文本。
+     *
+     * 切换模式不能因编辑器内容不完整而阻断：解析失败时原样返回。
+     */
+    fun simpleTextOfJsonText(parameter: DebugParameter, jsonText: String): String {
+        if (parameter.kind == DebugParameterKind.LIST ||
+            parameter.kind == DebugParameterKind.MAP ||
+            parameter.kind == DebugParameterKind.OBJECT
+        ) {
+            // 容器在两种模式下都是 JSON 文本，保留缩进与手写注释
+            return jsonText
+        }
+        val text = jsonText.trim()
+        if (text.isEmpty()) {
+            return ""
+        }
+        val element = runCatching { JsonParser.parseString(stripComments(text)) }.getOrNull()
+            ?: return text
+        if (element.isJsonNull) {
+            return ""
+        }
+        return if (element.isJsonPrimitive) element.asString else element.toString()
+    }
+
+    /**
      * 表单值 → Label 编辑器文本。
      *
      * 字符串类参数补 JSON 引号，容器与数字/布尔直接沿用表单文本；
@@ -127,6 +228,39 @@ object DebugArgumentCodec {
             DebugParameterKind.BYTES -> quote(formValue)
             else -> formValue
         }
+
+    /**
+     * 表单值 → Label JSON 编辑器文本：以完整字段模板为底，用表单已有值覆盖。
+     *
+     * 表单会跳过留空字段，直接使用表单 JSON 会让参数对应的 JSON 缺少字段；
+     * 这里先渲染完整骨架，再把表单值合并进去，保证覆盖参数的所有字段。
+     */
+    fun labelJsonTextOfFormValue(parameter: DebugParameter, formValue: String): String {
+        if (parameter.kind != DebugParameterKind.OBJECT) {
+            return labelTextOfFormValue(parameter, formValue)
+        }
+        val template = runCatching { JsonParser.parseString(labelTemplateOf(parameter)) }.getOrNull()
+            ?: return labelTextOfFormValue(parameter, formValue)
+        val actual = runCatching { JsonParser.parseString(stripComments(formValue)) }.getOrNull()
+            ?: return labelTextOfFormValue(parameter, formValue)
+        if (!template.isJsonObject || !actual.isJsonObject) {
+            return labelTextOfFormValue(parameter, formValue)
+        }
+        return SAMPLE_GSON.toJson(mergeInto(template.deepCopy(), actual))
+    }
+
+    /** 模板与表单值合并：表单里已有的键覆盖模板，模板独有的键保留。 */
+    private fun mergeInto(template: JsonElement, actual: JsonElement): JsonElement {
+        if (template.isJsonObject && actual.isJsonObject) {
+            val result = template.asJsonObject
+            for ((key, value) in actual.asJsonObject.entrySet()) {
+                val existing = result.get(key)
+                result.add(key, if (existing != null) mergeInto(existing, value) else value)
+            }
+            return result
+        }
+        return actual
+    }
 
     /**
      * Label 编辑器文本 → 表单值：容器保留 JSON 文本，标量取字面量文本。
@@ -339,7 +473,7 @@ object DebugArgumentCodec {
 
     /** 注释一行：类型 + 文档说明；没有文档时保留类型，骨架依旧可读。 */
     private fun commentOf(parameter: DebugParameter): String {
-        val type = parameter.typeName.substringAfterLast('.')
+        val type = parameter.simpleTypeName
         val description = parameter.description
             ?.replace(Regex("\\s+"), " ")
             ?.trim()

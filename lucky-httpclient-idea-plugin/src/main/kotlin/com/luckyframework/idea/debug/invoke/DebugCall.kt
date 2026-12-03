@@ -108,13 +108,15 @@ class DebugCallExecutor(
         target: DebugTarget,
         formValues: Map<String, String> = emptyMap(),
         jsonArguments: String? = null,
+        labelArguments: List<DebugLabelInput>? = null,
         timeoutMillis: Long = DebugProtocol.DEFAULT_TIMEOUT_MILLIS
     ): DebugCallOutcome {
         val arguments = try {
-            if (jsonArguments != null) {
-                DebugArgumentCodec.encodeJson(jsonArguments, target.parameters)
-            } else {
-                DebugArgumentCodec.encodeForm(formValues, target.parameters)
+            when {
+                // Label 模式每个参数各自选择 Simple/Json/Java，编码器按模式分派
+                labelArguments != null -> DebugArgumentCodec.encodeLabel(labelArguments, target.parameters)
+                jsonArguments != null -> DebugArgumentCodec.encodeJson(jsonArguments, target.parameters)
+                else -> DebugArgumentCodec.encodeForm(formValues, target.parameters)
             }
         } catch (e: DebugArgumentCodec.CodecException) {
             return DebugCallOutcome.Failure(DebugErrorCode.UNKNOWN, "参数格式错误", e.message)

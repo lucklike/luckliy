@@ -123,7 +123,7 @@ object DebugJsonDocumentation {
     /** Quick Doc 正文：字段名 + 简单类型 + 全限定名 + 文档说明。 */
     fun htmlOf(parameter: DebugParameter): String {
         val name = StringUtil.escapeXmlEntities(parameter.name)
-        val type = StringUtil.escapeXmlEntities(parameter.typeName.substringAfterLast('.'))
+        val type = StringUtil.escapeXmlEntities(parameter.simpleTypeName)
         val qualified = StringUtil.escapeXmlEntities(parameter.typeName)
         val description = descriptionOf(parameter)
         return buildString {
@@ -144,7 +144,7 @@ object DebugJsonDocumentation {
 
     /** 单行摘要：悬停预览与文档标题共用，避免两处格式漂移。 */
     fun hintOf(parameter: DebugParameter): String {
-        val type = parameter.typeName.substringAfterLast('.')
+        val type = parameter.simpleTypeName
         val description = descriptionOf(parameter)
         return if (description == null) "$type ${parameter.name}" else "$type ${parameter.name} · $description"
     }

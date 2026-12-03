@@ -12,6 +12,7 @@ import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
+import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
@@ -28,6 +29,7 @@ import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentationTargetProvider
+import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugTarget
@@ -527,11 +529,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 listOf(
                     "Show Field Comments",
                     "Format JSON",
+                    "Reset JSON",
                     "Copy JSON",
                     "Insert File Path",
                     "Insert File as Base64",
-                    "Wrap Lines",
-                    "Reset JSON"
+                    "Wrap Lines"
                 ),
                 actions.map { it.templatePresentation.text }
             )
@@ -2033,7 +2035,10 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertTrue(panel.labelTabSelectedForTest(0))
             assertFalse(panel.labelTabSelectedForTest(1))
             assertEquals(0, panel.shownLabelEditorForTest())
-            assertTrue(panel.labelEditorTextForTest(0)!!.isNotEmpty())
+            // String 与 int 都是简单类型，默认进入 Simple 模式；int 的示例值为 0
+            assertEquals(DebugLabelMode.SIMPLE, panel.labelArgumentModeForTest(0))
+            assertEquals(DebugLabelMode.SIMPLE, panel.labelArgumentModeForTest(1))
+            assertEquals("0", panel.labelEditorTextForTest(1)?.trim())
 
             // 点击第二个参数标签：编辑器跟着切换
             panel.selectLabelTabForTest(1)
@@ -2054,7 +2059,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             panel.selectArgumentModeForTest(2)
-            panel.setLabelEditorTextForTest(0, "\"中文参数\"")
+            panel.setLabelEditorTextForTest(0, "中文参数")
             var font: String? = null
             var lineNumbers: Boolean? = null
             var editorBackground: Color? = null
@@ -2068,8 +2073,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertEquals(EditorColorsManager.getInstance().globalScheme.editorFontName, font)
             assertEquals(panel.logBackgroundForTest(), editorBackground)
             assertTrue("label editor should show line numbers", lineNumbers == true)
-            // 中文按原样保存与读取，不经过任何编码转换，不会乱码
-            assertEquals("\"中文参数\"", panel.labelEditorTextForTest(0))
+            // 中文按原样保存与读取，不经过任何编码转换，不会乱码；
+            // Simple 模式直接输入字面量，不需要 JSON 引号
+            assertEquals("中文参数", panel.labelEditorTextForTest(0))
             assertEquals("中文参数", panel.labelValuesForTest()["token"])
         } finally {
             Disposer.dispose(panel)
@@ -2304,7 +2310,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
             // Form → Label：每个参数页拿到该参数已输入的值
             panel.selectArgumentModeForTest(2)
-            assertEquals("\"中文参数\"", panel.labelEditorTextForTest(0))
+            // token 是 String，默认 Simple：直接拿到字面量，不补 JSON 引号
+            assertEquals("中文参数", panel.labelEditorTextForTest(0))
             assertEquals("7", panel.labelEditorTextForTest(1)?.trim())
 
             // Label → Form：编辑器里改过的值带回来
@@ -2312,6 +2319,126 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             panel.selectArgumentModeForTest(0)
             assertEquals("中文参数", panel.formValuesForTest()["token"])
             assertEquals("8", panel.formValuesForTest()["count"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label page modes default by type and can be switched`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "java.lang.Integer", DebugParameterKind.INT),
+            parameter("listener", "demo.EventListener", DebugParameterKind.CODE)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            // String 默认 Simple；包装类 Integer 默认 Json；接口/抽象类默认 Java
+            assertEquals(DebugLabelMode.SIMPLE, panel.labelArgumentModeForTest(0))
+            assertEquals(DebugLabelMode.JSON, panel.labelArgumentModeForTest(1))
+            assertEquals(DebugLabelMode.JAVA, panel.labelArgumentModeForTest(2))
+            assertEquals(PlainTextFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(0))
+            assertEquals(JsonFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(1))
+            assertEquals(JavaFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(2))
+            // 页头（类型 + 模式下拉）已移除，模式入口改到参数标签上的图标
+            assertFalse(panel.labelPageHasModeHeaderForTest(0))
+            val simpleIcon = panel.labelTabModeIconForTest(0)
+            assertNotNull("Simple tab should carry the mode icon", simpleIcon)
+            assertNotNull("Json tab should carry the mode icon", panel.labelTabModeIconForTest(1))
+            assertNotNull("Java tab should carry the mode icon", panel.labelTabModeIconForTest(2))
+            // Json 模式自带右侧工具栏；Simple 模式隐藏
+            assertFalse(panel.labelJsonToolbarVisibleForTest(0))
+            assertTrue(panel.labelJsonToolbarVisibleForTest(1))
+            assertTrue(panel.labelJsonToolbarOnRightForTest(1))
+
+            // Simple → Json：字面量自动补引号，工具栏出现
+            panel.setLabelEditorTextForTest(0, "lucky")
+            panel.selectLabelArgumentModeForTest(0, DebugLabelMode.JSON)
+            assertEquals("\"lucky\"", panel.labelEditorTextForTest(0))
+            // 标签图标跟随模式切换
+            assertNotSame(simpleIcon, panel.labelTabModeIconForTest(0))
+            assertTrue(panel.labelJsonToolbarVisibleForTest(0))
+            assertTrue(panel.labelJsonToolbarOnRightForTest(0))
+
+            // Json → Simple：去引号回到字面量，工具栏隐藏
+            panel.selectLabelArgumentModeForTest(0, DebugLabelMode.SIMPLE)
+            assertEquals("lucky", panel.labelEditorTextForTest(0))
+            assertFalse(panel.labelJsonToolbarVisibleForTest(0))
+
+            // Java 与值模式之间切换不丢已写代码
+            val skeleton = panel.labelEditorTextForTest(2).orEmpty()
+            assertTrue(skeleton, skeleton.contains("public static EventListener create()"))
+            panel.selectLabelArgumentModeForTest(2, DebugLabelMode.SIMPLE)
+            panel.selectLabelArgumentModeForTest(2, DebugLabelMode.JAVA)
+            assertEquals(skeleton, panel.labelEditorTextForTest(2))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label mode menu shows icons and colored text`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.selectArgumentModeForTest(2)
+            val items = panel.labelModeListItemsForTest()
+            assertEquals(listOf("Simple", "Json", "Java"), items.map { it.text })
+            // 每项都带模式图标，文字保留各自的模式色（Simple 灰 / Json 紫 / Java 蓝）；
+            // 列表项是带图标的标签，不再显示复选框
+            assertTrue("every mode item should show its icon", items.all { it.icon != null })
+            assertEquals(3, items.map { it.foreground }.distinct().size)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label json template covers all object fields`() {
+        val panel = panel(
+            parameter(
+                "request",
+                "demo.ChatRequest",
+                DebugParameterKind.OBJECT,
+                fields = listOf(
+                    parameter("model", "java.lang.String", DebugParameterKind.STRING),
+                    parameter(
+                        "messages",
+                        "java.util.List<demo.Message>",
+                        DebugParameterKind.LIST,
+                        element = parameter(
+                            "element",
+                            "demo.Message",
+                            DebugParameterKind.OBJECT,
+                            fields = listOf(
+                                parameter("role", "java.lang.String", DebugParameterKind.STRING),
+                                parameter("content", "java.lang.String", DebugParameterKind.STRING)
+                            )
+                        )
+                    ),
+                    parameter("stream", "java.lang.Boolean", DebugParameterKind.BOOLEAN),
+                    parameter(
+                        "thinking",
+                        "demo.Thinking",
+                        DebugParameterKind.OBJECT,
+                        fields = listOf(parameter("type", "java.lang.String", DebugParameterKind.STRING))
+                    ),
+                    parameter("reasoning_effort", "java.lang.String", DebugParameterKind.STRING),
+                    parameter("max_tokens", "java.lang.Integer", DebugParameterKind.INT)
+                )
+            )
+        )
+        try {
+            // Form 组装对象时会跳过留空字段；Label 的 JSON 初始值必须用完整
+            // 模板补齐，而不是直接采用不完整的表单值
+            panel.selectArgumentModeForTest(2)
+            val json = JsonParser.parseString(panel.labelEditorTextForTest(0).orEmpty()).asJsonObject
+            assertEquals(
+                setOf("model", "messages", "stream", "thinking", "reasoning_effort", "max_tokens"),
+                json.keySet()
+            )
+            assertEquals("", json["model"].asString)
+            assertFalse(json["stream"].asBoolean)
+            assertEquals("", json["thinking"].asJsonObject["type"].asString)
+            assertEquals(0, json["max_tokens"].asInt)
+            val message = json["messages"].asJsonArray[0].asJsonObject
+            assertEquals(setOf("role", "content"), message.keySet())
         } finally {
             Disposer.dispose(panel)
         }

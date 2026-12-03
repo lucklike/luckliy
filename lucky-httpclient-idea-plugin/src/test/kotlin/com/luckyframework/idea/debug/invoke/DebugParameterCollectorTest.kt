@@ -31,6 +31,9 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         // 否则 PsiClassType.resolve() 返回 null，类型名会退化为短名
         myFixture.addFileToProject("java/lang/String.java", "package java.lang; public class String {}")
         myFixture.addFileToProject("java/lang/Number.java", "package java.lang; public abstract class Number {}")
+        myFixture.addFileToProject("java/lang/Integer.java", "package java.lang; public class Integer {}")
+        myFixture.addFileToProject("java/lang/Boolean.java", "package java.lang; public class Boolean {}")
+        myFixture.addFileToProject("java/math/BigDecimal.java", "package java.math; public class BigDecimal {}")
         myFixture.addFileToProject("java/lang/CharSequence.java", "package java.lang; public interface CharSequence {}")
         myFixture.addFileToProject("java/util/List.java", "package java.util; public interface List<E> {}")
         myFixture.addFileToProject("java/util/Map.java", "package java.util; public interface Map<K, V> {}")
@@ -96,7 +99,9 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
 
         val parameter = collect("paint").single()
 
-        assertEquals("p.Api.Color", parameter.typeName)
+        // 嵌套枚举的擦除名是 binary name，与 launcher 的 Class#getTypeName() 对齐
+        assertEquals("p.Api\$Color", parameter.typeName)
+        assertEquals("Color", parameter.simpleTypeName)
         assertEquals(DebugParameterKind.ENUM, parameter.kind)
         assertEquals(listOf("RED", "GREEN"), parameter.enumConstants)
     }
@@ -123,12 +128,17 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals(DebugParameterKind.OBJECT, parameters[0].kind)
         assertEquals("java.util.List", parameters[1].typeName)
         assertEquals(DebugParameterKind.LIST, parameters[1].kind)
+        // launcher 只能用擦除名，但代码骨架需要保留泛型实参
+        assertEquals("java.util.List<java.lang.String>", parameters[1].genericTypeName)
         assertEquals("java.util.Map", parameters[2].typeName)
         assertEquals(DebugParameterKind.MAP, parameters[2].kind)
         assertEquals("java.util.List", parameters[3].typeName)
         assertEquals(DebugParameterKind.LIST, parameters[3].kind)
+        assertEquals("java.util.List<? extends java.lang.Number>", parameters[3].genericTypeName)
         assertEquals("java.lang.Object[]", parameters[4].typeName)
         assertEquals(DebugParameterKind.LIST, parameters[4].kind)
+        // 类型变量无法出现在骨架里，仍按擦除结果处理
+        assertEquals("java.lang.Object[]", parameters[4].genericTypeName)
     }
 
     fun testTargetFactoryBuildsFromCollectedParameters() {
@@ -420,6 +430,193 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertTrue(parameters[1].fields.isEmpty())
     }
 
+    fun testCodeArgumentKeepsGenericTypeForSkeleton() {
+        configure(
+            """
+            package p;
+
+            interface ResultHandler<T> {
+                void handle(T result);
+            }
+
+            class Response {
+            }
+
+            class Api {
+                void handler(ResultHandler<Response> handler) {
+                }
+            }
+            """
+        )
+
+        val parameter = collect("handler").single()
+
+        // 擦除名用于 launcher 定位重载，泛型名用于 Label 模式的 Java 骨架
+        assertEquals(DebugParameterKind.CODE, parameter.kind)
+        assertEquals("p.ResultHandler", parameter.typeName)
+        assertEquals("p.ResultHandler<p.Response>", parameter.genericTypeName)
+    }
+
+    fun testGenericCodeSkeletonVariants() {
+        configure(
+            """
+            package p;
+
+            import java.util.List;
+
+            interface Handler<T> {
+                void handle(T value);
+            }
+
+            class Response {
+            }
+
+            class Result<T> {
+                private T data;
+            }
+
+            class Api {
+                void nested(Handler<Result<Response>> handler) {
+                }
+
+                void wildcards(Handler<? extends Response> extendsHandler,
+                               Handler<? super Response> superHandler,
+                               Handler<?> anyHandler) {
+                }
+
+                void arrays(Handler<Response[]> objectArray, Handler<String[]> stringArray,
+                            Handler<List<Response>[]> nestedArray) {
+                }
+            }
+            """
+        )
+
+        // 嵌套泛型：每一层类型都要 import，签名保留完整嵌套结构
+        val nested = collect("nested").single()
+        assertEquals("p.Handler", nested.typeName)
+        assertEquals("p.Handler<p.Result<p.Response>>", nested.genericTypeName)
+        val nestedSource = DebugCodeArguments.skeleton(nested)
+        assertTrue(nestedSource, nestedSource.contains("import p.Handler;"))
+        assertTrue(nestedSource, nestedSource.contains("import p.Response;"))
+        assertTrue(nestedSource, nestedSource.contains("import p.Result;"))
+        assertTrue(nestedSource, nestedSource.contains("public static Handler<Result<Response>> create()"))
+
+        // 通配符：extends/super/无界都保留在原位，只给边界类型加 import
+        val wildcards = collect("wildcards")
+        assertEquals("p.Handler<? extends p.Response>", wildcards[0].genericTypeName)
+        assertEquals("p.Handler<? super p.Response>", wildcards[1].genericTypeName)
+        assertEquals("p.Handler<?>", wildcards[2].genericTypeName)
+        val extendsSource = DebugCodeArguments.skeleton(wildcards[0])
+        assertTrue(extendsSource, extendsSource.contains("import p.Response;"))
+        assertTrue(extendsSource, extendsSource.contains("public static Handler<? extends Response> create()"))
+        val superSource = DebugCodeArguments.skeleton(wildcards[1])
+        assertTrue(superSource, superSource.contains("public static Handler<? super Response> create()"))
+        val anySource = DebugCodeArguments.skeleton(wildcards[2])
+        assertFalse(anySource, anySource.contains("import p.Response;"))
+        assertTrue(anySource, anySource.contains("public static Handler<?> create()"))
+
+        // 数组类型实参：保留 []，java.lang 组件不生成 import
+        val arrays = collect("arrays")
+        assertEquals("p.Handler<p.Response[]>", arrays[0].genericTypeName)
+        assertEquals("p.Handler<java.lang.String[]>", arrays[1].genericTypeName)
+        assertEquals("p.Handler<java.util.List<p.Response>[]>", arrays[2].genericTypeName)
+        val objectArraySource = DebugCodeArguments.skeleton(arrays[0])
+        assertTrue(objectArraySource, objectArraySource.contains("import p.Response;"))
+        assertTrue(objectArraySource, objectArraySource.contains("public static Handler<Response[]> create()"))
+        val stringArraySource = DebugCodeArguments.skeleton(arrays[1])
+        assertFalse(stringArraySource, stringArraySource.contains("import java.lang.String;"))
+        assertTrue(stringArraySource, stringArraySource.contains("public static Handler<String[]> create()"))
+        // 参数化类型的数组：[] 必须留在泛型实参末尾，不能被当成 <> 的闭合符
+        val nestedArraySource = DebugCodeArguments.skeleton(arrays[2])
+        assertTrue(nestedArraySource, nestedArraySource.contains("import java.util.List;"))
+        assertTrue(nestedArraySource, nestedArraySource.contains("public static Handler<List<Response>[]> create()"))
+        assertFalse(nestedArraySource, nestedArraySource.contains(">[;"))
+    }
+
+    fun testTargetErasesGenericCodeArgumentsForLauncherLookup() {
+        configure(
+            """
+            package p;
+
+            interface ResultHandler<T> {
+                void handle(T result);
+            }
+
+            class Response {
+            }
+
+            class Api {
+                void handler(ResultHandler<Response> handler, Response[] raw, String[] names) {
+                }
+            }
+            """
+        )
+
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { it.name == "handler" }
+        val module = ModuleManager.getInstance(project).modules.first()
+        val target = DebugTargetFactory.of(module, method)
+            ?: error("DebugTargetFactory returned null")
+
+        // launcher 用 Class#getTypeName() 对比：泛型必须擦除，数组保留 []
+        assertEquals(
+            listOf("p.ResultHandler", "p.Response[]", "java.lang.String[]"),
+            target.parameterTypes
+        )
+        assertEquals("handler(p.ResultHandler, p.Response[], java.lang.String[])", target.signature)
+    }
+
+    fun testNestedClassParametersUseBinaryNameForLauncherLookup() {
+        configure(
+            """
+            package p;
+
+            class Api {
+                interface Outer {
+                    interface InnerHandler {
+                        void handle(String data);
+                    }
+                }
+
+                static class NestedItem {
+                    private String name;
+                }
+
+                void handler(Outer.InnerHandler handler, NestedItem[] items) {
+                }
+            }
+            """
+        )
+
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { it.name == "handler" }
+        val module = ModuleManager.getInstance(project).modules.first()
+        val target = DebugTargetFactory.of(module, method)
+            ?: error("DebugTargetFactory returned null")
+
+        val handler = target.parameters[0]
+        // launcher 用 Class#getTypeName() 比对，嵌套类在运行期是 $ 连接的 binary name
+        assertEquals("p.Api\$Outer\$InnerHandler", handler.typeName)
+        assertEquals("InnerHandler", handler.simpleTypeName)
+        assertEquals(DebugParameterKind.CODE, handler.kind)
+        // 源码骨架用规范名，import 只接受 p.Outer.Inner 这种写法
+        assertEquals("p.Api.Outer.InnerHandler", handler.genericTypeName)
+        val source = DebugCodeArguments.skeleton(handler)
+        assertTrue(source, source.contains("import p.Api.Outer.InnerHandler;"))
+        assertTrue(source, source.contains("public static InnerHandler create() throws Throwable"))
+
+        // 嵌套类数组同样用 binary name，getTypeName() 的数组形式是 `类型名[]`
+        assertEquals("p.Api\$NestedItem[]", target.parameters[1].typeName)
+        assertEquals(
+            listOf("p.Api\$Outer\$InnerHandler", "p.Api\$NestedItem[]"),
+            target.parameterTypes
+        )
+        assertEquals(
+            "handler(p.Api\$Outer\$InnerHandler, p.Api\$NestedItem[])",
+            target.signature
+        )
+    }
+
     fun testAbstractClassParameterUsesCodeArgument() {
         configure(
             """
@@ -507,6 +704,45 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals(DebugParameterKind.OBJECT, parameter.kind)
         // 字段由 JSON 组装，不提供 Java 代码入口
         assertEquals(DebugParameterKind.OBJECT, parameter.fields.single().kind)
+    }
+
+    fun testLabelModesDefaultByParameterType() {
+        configure(
+            """
+            package p;
+
+            import java.math.BigDecimal;
+            import java.util.List;
+            import java.util.Map;
+
+            interface Listener {
+            }
+
+            abstract class BaseHandler {
+            }
+
+            class Api {
+                void send(int count, Integer boxed, boolean flag, Boolean boxedFlag,
+                          BigDecimal amount, String token, List<String> ids, Map<String, String> map,
+                          Listener listener, BaseHandler handler) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("send")
+
+        // 基本类型直接输入字面量；包装类与复杂类型给出 JSON 值；接口/抽象类写 Java 代码
+        assertEquals(DebugLabelMode.SIMPLE, parameters[0].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[1].defaultLabelMode)
+        assertEquals(DebugLabelMode.SIMPLE, parameters[2].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[3].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[4].defaultLabelMode)
+        assertEquals(DebugLabelMode.SIMPLE, parameters[5].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[6].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[7].defaultLabelMode)
+        assertEquals(DebugLabelMode.JAVA, parameters[8].defaultLabelMode)
+        assertEquals(DebugLabelMode.JAVA, parameters[9].defaultLabelMode)
     }
 
     private fun configure(text: String) {

@@ -33,6 +33,7 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.FileTypeManager
+import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
@@ -69,6 +70,8 @@ import com.luckyframework.idea.debug.invoke.DebugCodeArguments
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonPsiCopySupport
 import com.luckyframework.idea.debug.invoke.DebugJsonSyntax
+import com.luckyframework.idea.debug.invoke.DebugLabelInput
+import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugTarget
@@ -89,6 +92,7 @@ import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ItemEvent
@@ -494,8 +498,8 @@ class DebugNavigatorPanel(
         val document = editor.document
         if (document.textLength == 0 || editor.isDisposed) {
             refreshJsonSyntaxErrors(editor)
-            refreshJsonComments(editor)
-            jsonToolbar.updateActionsAsync()
+            jsonActions.refreshComments(editor)
+            jsonActions.update()
             return
         }
         val psiManager = PsiDocumentManager.getInstance(project)
@@ -538,26 +542,22 @@ class DebugNavigatorPanel(
             }
         )
         // 折叠区域装好后折叠/展开动作才可用
-        refreshJsonComments(editor)
-        jsonToolbar.updateActionsAsync()
+        jsonActions.refreshComments(editor)
+        jsonActions.update()
     }
 
-    /** 按开关重建 JSON 字段行尾注释；编辑器尚未创建时跳过。 */
-    private fun refreshJsonComments(editor: Editor? = jsonEditor.getEditor(false)) {
-        if (editor == null) {
-            return
-        }
-        JsonFieldComments.refresh(editor, jsonComments, jsonShowComments)
-    }
-
-    /** 切换字段注释：立即重建 inlay，并刷新工具栏图标状态。 */
+    /** 切换字段注释：立即重建所有 JSON 编辑器的 inlay，并刷新工具栏图标状态。 */
     private fun setJsonShowComments(value: Boolean) {
         if (jsonShowComments == value) {
             return
         }
         jsonShowComments = value
-        refreshJsonComments()
-        jsonToolbar.updateActionsAsync()
+        jsonActions.refreshComments()
+        jsonActions.update()
+        labelPages.values.forEach { page ->
+            page.refreshComments()
+            page.updateToolbar()
+        }
     }
 
     /** 文档变化后重建折叠区域；编辑器创建时直接调用 [installJsonFoldRegions]。 */
@@ -632,126 +632,245 @@ class DebugNavigatorPanel(
 
     // ===== JSON 工具栏动作：与 Result 的图标一致，另加两个插入文件动作 =====
 
-    private val jsonFormatAction = object : AnAction(
-        "Format JSON",
-        "Reformat the JSON with 2-space indentation; comments are kept",
-        AllIcons.Actions.ReformatCode
+    /**
+     * JSON 编辑器的图标工具栏。
+     *
+     * 主 JSON 页与 Label 页的 JSON 模式共用同一套动作：字段注释、格式化、重置、
+     * 复制、插入文件路径/Base64 与软换行。每个编辑器各持有一份动作与
+     * 工具栏，动作状态只跟随绑定的编辑器，互不干扰。
+     */
+    private inner class JsonEditorActions(
+        val editor: EditorTextField,
+        private val psiFile: () -> PsiFile?,
+        private val initialTemplate: () -> String,
+        private val comments: Map<String, String>,
+        toolbarId: String
     ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
-        override fun actionPerformed(e: AnActionEvent) = formatJson()
+        private val formatAction = object : AnAction(
+            "Format JSON",
+            "Reformat the JSON with 2-space indentation; comments are kept",
+            AllIcons.Actions.ReformatCode
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
-        override fun update(e: AnActionEvent) {
-            val available = jsonEditor.document.textLength > 0
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
+            override fun actionPerformed(e: AnActionEvent) = format()
+
+            override fun update(e: AnActionEvent) {
+                val available = editor.document.textLength > 0
+                e.presentation.isEnabled = available
+                e.presentation.isVisible = available
+            }
+        }
+
+        /** 字段注释开关：工具栏第一个图标，默认关闭。 */
+        private val commentAction = object : ToggleAction(
+            "Show Field Comments",
+            "Show Javadoc comments after JSON fields",
+            JsonFieldComments.icon()
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun isSelected(e: AnActionEvent): Boolean = jsonShowComments
+
+            override fun setSelected(e: AnActionEvent, state: Boolean) = setJsonShowComments(state)
+
+            override fun update(e: AnActionEvent) {
+                val available = editor.document.textLength > 0
+                e.presentation.isEnabled = available
+                e.presentation.isVisible = available
+                e.presentation.icon = JsonFieldComments.icon()
+            }
+        }
+
+        /** JSON 参数的单行/多行切换；与 Result/Logs 一致，默认单行。 */
+        private val wrapAction = object : ToggleAction(
+            "Wrap Lines",
+            "Wrap long JSON lines; disabled keeps one line and scrolls horizontally",
+            AllIcons.Actions.ToggleSoftWrap
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun isSelected(e: AnActionEvent): Boolean = jsonWrapLines
+
+            override fun setSelected(e: AnActionEvent, state: Boolean) = setJsonWrapLines(state)
+        }
+
+        private val copyAction = object : AnAction(
+            "Copy JSON",
+            "Copy the JSON arguments to the clipboard",
+            AllIcons.Actions.Copy
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) = copy()
+
+            override fun update(e: AnActionEvent) {
+                val available = editor.text.isNotEmpty()
+                e.presentation.isEnabled = available
+                e.presentation.isVisible = available
+            }
+        }
+
+        /** 插入本地文件路径：把绝对路径作为 JSON 字符串插入光标处。 */
+        private val insertPathAction = object : AnAction(
+            "Insert File Path",
+            "Choose a local file and insert its absolute path as a JSON string",
+            AllIcons.Actions.MenuOpen
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) {
+                chooseLocalFile("Select File")?.let { file ->
+                    insertText(JsonPrimitive(file.absolutePath).toString())
+                }
+            }
+        }
+
+        /** 插入文件内容：把文件读成 Base64 后作为 JSON 字符串插入光标处。 */
+        private val insertBase64Action = object : AnAction(
+            "Insert File as Base64",
+            "Choose a local file and insert its Base64 content as a JSON string",
+            AllIcons.FileTypes.Archive
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) {
+                val file = chooseLocalFile("Select File") ?: return
+                readInBackground(file) { base64 -> insertText(JsonPrimitive(base64).toString()) }
+            }
+        }
+
+        /** 重置参数：把编辑器恢复为按方法参数生成的初始模板。 */
+        private val resetAction = object : AnAction(
+            "Reset JSON",
+            "Restore the arguments to the initial template",
+            AllIcons.Actions.Rollback
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) = reset()
+
+            override fun update(e: AnActionEvent) {
+                // 内容已与初始模板一致时不需要重置
+                e.presentation.isEnabled = editor.text != initialTemplate()
+                e.presentation.isVisible = true
+            }
+        }
+
+        /** 工具栏动作顺序：注释 → 格式化 → 重置 → 复制 → 插入文件 → 换行。 */
+        val actions: List<AnAction> = listOf(
+            commentAction,
+            formatAction,
+            resetAction,
+            copyAction,
+            insertPathAction,
+            insertBase64Action,
+            wrapAction
+        )
+
+        /** 与 Logs 一样竖排在编辑器右侧。 */
+        val toolbar = ActionManager.getInstance()
+            .createActionToolbar(
+                toolbarId,
+                DefaultActionGroup().apply { actions.forEach { add(it) } },
+                false
+            )
+            .apply { setTargetComponent(editor) }
+
+        fun update() = toolbar.updateActionsAsync()
+
+        /** 按开关重建字段行尾注释；编辑器尚未创建时跳过。 */
+        fun refreshComments(target: Editor? = editor.getEditor(false)) {
+            if (target == null) {
+                return
+            }
+            JsonFieldComments.refresh(target, comments, jsonShowComments)
+        }
+
+        /** 在编辑器的光标/选区处插入文本。 */
+        fun insertText(text: String) {
+            val document = editor.document
+            val length = document.textLength
+            val selection = editor.editor?.selectionModel
+            val start = (selection?.selectionStart ?: length).coerceIn(0, length)
+            val end = (selection?.selectionEnd ?: start).coerceIn(start, length)
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.replaceString(start, end, text)
+            }
+            editor.editor?.caretModel?.moveToOffset(start + text.length)
+            editor.requestFocusInWindow()
+        }
+
+        /** 整段替换文本；文档修改要包在写命令里，才能进入撤销栈。 */
+        fun setText(text: String) {
+            WriteCommandAction.runWriteCommandAction(project) {
+                editor.document.setText(text)
+            }
+        }
+
+        /** 重置为初始模板。 */
+        fun reset() {
+            val template = initialTemplate()
+            if (editor.text == template) {
+                return
+            }
+            setText(template)
+            // 编辑器尚未创建时没有光标可移，直接跳过
+            editor.editor?.caretModel?.moveToOffset(0)
+            // 文档监听会排队重建折叠与语法错误，这里先刷新工具栏可用状态
+            update()
+        }
+
+        /**
+         * 格式化 JSON：交给平台格式化器，与编辑器里的 Reformat Code 同一套实现。
+         *
+         * 平台对带注释与不完整的 JSON 同样有效：已识别的对象/数组按标准缩进重排，
+         * 未闭合的字符串、数组或对象保持原样，不抛异常打断编辑。
+         */
+        fun format() {
+            val document = editor.document
+            if (document.textLength == 0) {
+                return
+            }
+            WriteCommandAction.runWriteCommandAction(project) {
+                val psiManager = PsiDocumentManager.getInstance(project)
+                psiManager.commitDocument(document)
+                psiFile()?.let { file ->
+                    CodeStyleManager.getInstance(project).reformatText(file, 0, document.textLength)
+                }
+                psiManager.commitDocument(document)
+            }
+            // 重排会改写偏移，光标回到开头，避免落在错位的位置
+            editor.editor?.caretModel?.moveToOffset(0)
+        }
+
+        /** 复制编辑器文本；注释与缩进原样保留。 */
+        fun copy() {
+            val text = editor.text
+            if (text.isEmpty()) {
+                return
+            }
+            CopyPasteManager.getInstance().setContents(StringSelection(text))
+        }
+
+        /** 切换软换行；默认单行，长行横向滚动。 */
+        fun setSoftWrap(value: Boolean) {
+            editor.getEditor(false)?.settings?.isUseSoftWraps = value
         }
     }
 
-    /** 字段注释开关：工具栏第一个图标，默认关闭。 */
-    private val jsonCommentAction = object : ToggleAction(
-        "Show Field Comments",
-        "Show Javadoc comments after JSON fields",
-        JsonFieldComments.icon()
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun isSelected(e: AnActionEvent): Boolean = jsonShowComments
-
-        override fun setSelected(e: AnActionEvent, state: Boolean) = setJsonShowComments(state)
-
-        override fun update(e: AnActionEvent) {
-            val available = jsonEditor.document.textLength > 0
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-            e.presentation.icon = JsonFieldComments.icon()
-        }
-    }
-
-    /** JSON 参数的单行/多行切换；与 Result/Logs 一致，默认单行。 */
-    private val jsonWrapAction = object : ToggleAction(
-        "Wrap Lines",
-        "Wrap long JSON lines; disabled keeps one line and scrolls horizontally",
-        AllIcons.Actions.ToggleSoftWrap
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun isSelected(e: AnActionEvent): Boolean = jsonWrapLines
-
-        override fun setSelected(e: AnActionEvent, state: Boolean) = setJsonWrapLines(state)
-    }
-
-    private val jsonCopyAction = object : AnAction(
-        "Copy JSON",
-        "Copy the JSON arguments to the clipboard",
-        AllIcons.Actions.Copy
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = copyJson()
-
-        override fun update(e: AnActionEvent) {
-            val available = jsonEditor.text.isNotEmpty()
-            e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-        }
-    }
-
-    /** 插入本地文件路径：把绝对路径作为 JSON 字符串插入光标处。 */
-    private val jsonInsertPathAction = object : AnAction(
-        "Insert File Path",
-        "Choose a local file and insert its absolute path as a JSON string",
-        AllIcons.Actions.MenuOpen
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = insertJsonFilePath()
-    }
-
-    /** 插入文件内容：把文件读成 Base64 后作为 JSON 字符串插入光标处。 */
-    private val jsonInsertBase64Action = object : AnAction(
-        "Insert File as Base64",
-        "Choose a local file and insert its Base64 content as a JSON string",
-        AllIcons.FileTypes.Archive
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = insertJsonFileBase64()
-    }
-
-    /** 重置参数：把 JSON 编辑器恢复为按方法参数生成的初始模板。 */
-    private val jsonResetAction = object : AnAction(
-        "Reset JSON",
-        "Restore the arguments to the initial template",
-        AllIcons.Actions.Rollback
-    ) {
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-        override fun actionPerformed(e: AnActionEvent) = resetJson()
-
-        override fun update(e: AnActionEvent) {
-            // 内容已与初始模板一致时不需要重置
-            e.presentation.isEnabled = jsonEditor.text != initialJsonTemplate
-            e.presentation.isVisible = true
-        }
-    }
+    /** 主 JSON 编辑器的工具栏动作。 */
+    private val jsonActions = JsonEditorActions(
+        editor = jsonEditor,
+        psiFile = { jsonPsiFile },
+        initialTemplate = { initialJsonTemplate },
+        comments = jsonComments,
+        toolbarId = "LuckyHttpClient.DebugArgumentsJson"
+    )
 
     /** JSON 参数工具栏：与 Logs 一样竖排在编辑器右侧。 */
-    private val jsonToolbar = ActionManager.getInstance()
-        .createActionToolbar(
-            "LuckyHttpClient.DebugArgumentsJson",
-            DefaultActionGroup().apply {
-                add(jsonCommentAction)
-                add(jsonFormatAction)
-                add(jsonCopyAction)
-                add(jsonInsertPathAction)
-                add(jsonInsertBase64Action)
-                add(jsonWrapAction)
-                add(jsonResetAction)
-            },
-            false
-        )
-        .apply { setTargetComponent(jsonEditor) }
+    private val jsonToolbar = jsonActions.toolbar
 
     /** JSON 参数容器：编辑器居中，工具栏竖排在右侧（与 Logs 一致）。 */
     private val jsonPanel = JPanel(BorderLayout()).apply {
@@ -806,6 +925,9 @@ class DebugNavigatorPanel(
      */
     private val labelEditors = LinkedHashMap<Int, LabelEditor>()
 
+    /** Label 模式每个参数的完整编辑页：模式下拉 + 三模式编辑器 + JSON 工具栏。 */
+    private val labelPages = LinkedHashMap<Int, LabelPage>()
+
     /** Label 模式编辑器卡片：切换参数标签时只切换显示的编辑器。 */
     private val labelEditorCards = JPanel(CardLayout())
 
@@ -816,6 +938,234 @@ class DebugNavigatorPanel(
     private val labelCard = JPanel(BorderLayout()).apply {
         isOpaque = false
         add(labelEditorCards, BorderLayout.CENTER)
+    }
+
+    /**
+     * Label 模式单个参数的编辑页。
+     *
+     * 每个参数页有三种传参方式：Simple 直接输入字面量、Json 编辑该参数的
+     * JSON 值、Java 写代码构造实例。模式入口是参数标签上的图标（点击弹出
+     * 菜单），各模式的编辑器独立缓存，切回时保留用户此前的内容；Simple 与
+     * Json 之间切换会互相转换文本（字符串补/去 JSON 引号），Java 代码不参与转换。
+     */
+    private inner class LabelPage(val parameter: DebugParameter) {
+
+        /** 当前传参方式；默认由 [DebugParameter.defaultLabelMode] 决定。 */
+        var mode: DebugLabelMode = parameter.defaultLabelMode
+            private set
+
+        /** 各模式已创建的编辑器；按需创建，切回时不重建。 */
+        private val editors = LinkedHashMap<DebugLabelMode, LabelEditor>()
+
+        /** 编辑器卡片：切换模式时只切换显示。 */
+        private val cards = JPanel(CardLayout())
+
+        /** JSON 模式的工具栏槽位；Simple/Java 模式隐藏。 */
+        private val toolbarSlot = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            isVisible = false
+        }
+
+        /** JSON 模式的工具栏动作；只在创建过 JSON 编辑器后存在。 */
+        private var jsonEditorActions: JsonEditorActions? = null
+
+        /** 页主体：当前模式的编辑器 + JSON 模式时的右侧工具栏；模式入口在参数标签上。 */
+        val component: JPanel = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(cards, BorderLayout.CENTER)
+            add(toolbarSlot, BorderLayout.EAST)
+        }
+
+        /** 当前模式显示的编辑器。 */
+        val currentEditor: LabelEditor get() = editors.getValue(mode)
+
+        /** 当前模式的编辑器文本。 */
+        val currentText: String get() = currentEditor.text
+
+        init {
+            ensureEditor(mode, initialLabelTextOf(parameter, mode))
+            (cards.layout as CardLayout).show(cards, mode.name)
+            // 默认模式就是 JSON 时，工具栏随页面一起出现
+            toolbarSlot.isVisible = mode == DebugLabelMode.JSON
+        }
+
+        /** 切换传参方式：保留各模式已编辑的内容，首次进入时按来源模式转换。 */
+        fun selectMode(newMode: DebugLabelMode) {
+            if (newMode == mode) {
+                return
+            }
+            val previous = mode
+            val previousText = editors[previous]?.text.orEmpty()
+            mode = newMode
+            ensureEditor(newMode, migratedText(previous, previousText, newMode))
+            (cards.layout as CardLayout).show(cards, newMode.name)
+            toolbarSlot.isVisible = newMode == DebugLabelMode.JSON
+            // 模式入口在参数标签上：图标与提示跟随当前模式
+            labelTabs[parameter.index]?.apply {
+                modeIcon = labelModeIconOf(newMode)
+                toolTipText = labelModeHint(newMode)
+            }
+            // 面板按当前模式传递值的读写与软换行等操作
+            labelEditors[parameter.index] = currentEditor
+            refreshComments()
+            updateToolbar()
+            cards.revalidate()
+            cards.repaint()
+            toolbarSlot.revalidate()
+            toolbarSlot.repaint()
+        }
+
+        /** 当前编辑器内容 → 表单值；JSON 模式解析失败时抛 [DebugArgumentCodec.CodecException]。 */
+        fun formValue(): String = when (mode) {
+            DebugLabelMode.SIMPLE -> currentText
+            DebugLabelMode.JSON -> DebugArgumentCodec.formValueOfLabelText(parameter, currentText)
+            DebugLabelMode.JAVA -> currentText
+        }
+
+        /** 把表单/整段 JSON 的值写回当前编辑器；Java 代码不接收值模式的输入。 */
+        fun applyFormValue(value: String) {
+            if (mode == DebugLabelMode.JAVA) {
+                return
+            }
+            val text = when {
+                value.isBlank() && mode == DebugLabelMode.SIMPLE ->
+                    DebugArgumentCodec.simpleTemplateOf(parameter)
+                value.isBlank() -> DebugArgumentCodec.labelTemplateOf(parameter)
+                mode == DebugLabelMode.SIMPLE -> value
+                // JSON 模式用完整模板补齐表单跳过的空字段，保证覆盖所有字段
+                else -> DebugArgumentCodec.labelJsonTextOfFormValue(parameter, value)
+            }
+            WriteCommandAction.runWriteCommandAction(project) { currentEditor.document.setText(text) }
+        }
+
+        /** 按全局开关重建 JSON 编辑器的字段注释；未创建的编辑器在首次显示时再建。 */
+        fun refreshComments() {
+            val actions = jsonEditorActions ?: return
+            actions.refreshComments(editors[DebugLabelMode.JSON]?.currentEditor(true))
+        }
+
+        fun updateToolbar() = jsonEditorActions?.update()
+
+        fun setSoftWraps(value: Boolean) {
+            editors.values.forEach { it.setSoftWraps(value) }
+        }
+
+        /** 测试：模拟在下拉里选择模式。 */
+        fun selectModeForTest(newMode: DebugLabelMode) = selectMode(newMode)
+
+        /** 测试：指定模式的编辑器文本。 */
+        fun editorTextForTest(target: DebugLabelMode): String? = editors[target]?.text
+
+        /** 测试：JSON 工具栏是否竖排在编辑器右侧。 */
+        fun jsonToolbarOnRightForTest(): Boolean =
+            (component.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === toolbarSlot &&
+                toolbarSlot.componentCount > 0
+
+        /** 测试：页头已移除，模式入口改到参数标签上的图标。 */
+        fun hasModeHeaderForTest(): Boolean =
+            (component.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.NORTH) != null
+
+        /** 测试：JSON 模式工具栏是否可见。 */
+        fun jsonToolbarVisibleForTest(): Boolean = toolbarSlot.isVisible && jsonEditorActions != null
+
+        /** 创建或复用指定模式的编辑器；首次创建时写入 [initialText]。 */
+        private fun ensureEditor(target: DebugLabelMode, initialText: String): LabelEditor {
+            editors[target]?.let { return it }
+            val editor = when (target) {
+                DebugLabelMode.SIMPLE -> createSimpleEditor(initialText)
+                DebugLabelMode.JSON -> createJsonEditor(initialText)
+                DebugLabelMode.JAVA -> createJavaEditor(initialText)
+            }
+            editors[target] = editor
+            cards.add(editor.component, target.name)
+            return editor
+        }
+
+        /** Simple 模式：纯文本编辑器，内容就是最终提交的字面量。 */
+        private fun createSimpleEditor(initialText: String): LabelEditor {
+            val fileType = PlainTextFileType.INSTANCE
+            return TextFieldLabelEditor(newLabelEditor(null, initialText, fileType), fileType)
+        }
+
+        /** JSON 模式：虚拟 JSON 文件支撑高亮/补全，并挂上字段悬停文档。 */
+        private fun createJsonEditor(initialText: String): LabelEditor {
+            val fileType = JsonFileType.INSTANCE
+            val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
+                LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
+                fileType,
+                initialText
+            )
+            if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
+                DebugJsonDocumentation.attachFields(psiFile, parameter)
+            }
+            // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
+            DebugJsonPsiCopySupport.bindOriginalFile(psiFile)
+            labelPsiFiles[parameter.index] = psiFile
+            val field = newLabelEditor(psiFile.viewProvider.document, initialText, fileType)
+            val actions = JsonEditorActions(
+                editor = field,
+                psiFile = { psiFile },
+                initialTemplate = { DebugArgumentCodec.labelTemplateOf(parameter) },
+                comments = DebugJsonDocumentation.fieldCommentsOf(parameter),
+                toolbarId = "LuckyHttpClient.DebugArgumentJson${parameter.index}"
+            )
+            jsonEditorActions = actions
+            toolbarSlot.add(actions.toolbar.component, BorderLayout.CENTER)
+            // 文档变化会挪动字段偏移，开启注释时按最新文本重建 inlay
+            field.document.addDocumentListener(object : DocumentListener {
+                override fun documentChanged(event: DocumentEvent) {
+                    if (jsonShowComments) {
+                        ApplicationManager.getApplication().invokeLater {
+                            // 编辑器已销毁时 getEditor(false) 返回 null，由 refreshComments 跳过
+                            actions.refreshComments(field.getEditor(false))
+                        }
+                    }
+                    actions.update()
+                }
+            })
+            return TextFieldLabelEditor(field, fileType)
+        }
+
+        /** Java 模式：DebugCodeFile 真实文件编辑器，daemon 提供补全与检查。 */
+        private fun createJavaEditor(initialText: String): LabelEditor {
+            val fileType = JavaFileType.INSTANCE
+            val codeFile = DebugCodeFile.create(
+                project,
+                DebugCodeArguments.classNameOf(parameter.index) + ".java",
+                initialText
+            )
+            val document = codeFile?.psiFile?.viewProvider?.document
+            if (codeFile == null || document == null) {
+                // 虚拟文件创建失败时退回纯文本：仍能编辑与提交，只是没有补全
+                codeFile?.release()
+                return TextFieldLabelEditor(newLabelEditor(null, initialText, fileType), fileType)
+            }
+            labelCodeFiles[parameter.index] = codeFile
+            val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
+            if (host == null) {
+                // 编辑器创建失败时保留虚拟文档，至少还能编辑与提交
+                return TextFieldLabelEditor(newLabelEditor(document, initialText, fileType), fileType)
+            }
+            // 真实文件编辑器随面板销毁；TextEditorImpl.dispose 会释放底层 Editor
+            Disposer.register(alarmDisposable, host)
+            host.component.toolTipText = parameter.typeName +
+                " — compiled by the debug launcher; keep the class name and the static create() method"
+            return CodeLabelEditor(host, fileType)
+        }
+
+        /** 首次进入某个模式时的初始文本：Simple/Json 互相转换，Java 用代码骨架。 */
+        private fun migratedText(from: DebugLabelMode, text: String, to: DebugLabelMode): String = when {
+            from == to -> text
+            from == DebugLabelMode.SIMPLE && to == DebugLabelMode.JSON ->
+                DebugArgumentCodec.jsonTextOfSimpleText(parameter, text)
+            from == DebugLabelMode.JSON && to == DebugLabelMode.SIMPLE ->
+                DebugArgumentCodec.simpleTextOfJsonText(parameter, text)
+            to == DebugLabelMode.JAVA -> DebugCodeArguments.skeleton(parameter)
+            // 从 Java 切回值模式：取表单/整段 JSON 的当前值，没有时用模板
+            to == DebugLabelMode.JSON -> initialJsonLabelText(parameter)
+            else -> initialSimpleLabelText(parameter)
+        }
+
     }
 
     /** Result 正文：只读编辑器（与 Logs 同字体），JSON 带行号、高亮与折叠。 */
@@ -1177,15 +1527,7 @@ class DebugNavigatorPanel(
     internal fun setJsonSoftWrapForTest(value: Boolean) = setJsonWrapLines(value)
 
     /** JSON 工具栏动作；验证与 Result 一致的图标动作齐全。 */
-    internal fun jsonToolbarActionsForTest(): List<AnAction> = listOf(
-        jsonCommentAction,
-        jsonFormatAction,
-        jsonCopyAction,
-        jsonInsertPathAction,
-        jsonInsertBase64Action,
-        jsonWrapAction,
-        jsonResetAction
-    )
+    internal fun jsonToolbarActionsForTest(): List<AnAction> = jsonActions.actions
 
     /** JSON 字段注释开关的当前状态；默认关闭。 */
     internal fun jsonCommentsEnabledForTest(): Boolean = jsonShowComments
@@ -1228,14 +1570,14 @@ class DebugNavigatorPanel(
 
     /** 模拟在 JSON 编辑器里粘贴文本。 */
     internal fun setJsonTextForTest(text: String) {
-        setJsonText(text)
+        jsonActions.setText(text)
     }
 
     /** 模拟点击 JSON 工具栏的 Format。 */
-    internal fun formatJsonForTest() = formatJson()
+    internal fun formatJsonForTest() = jsonActions.format()
 
     /** 模拟点击 JSON 工具栏的 Reset。 */
-    internal fun resetJsonForTest() = resetJson()
+    internal fun resetJsonForTest() = jsonActions.reset()
 
     /** 执行按钮是否正在显示转圈动画。 */
     internal fun executeSpinningForTest(): Boolean =
@@ -1258,9 +1600,9 @@ class DebugNavigatorPanel(
 
     /** 模拟 JSON 模式插入本地文件内容。 */
     internal fun insertJsonFileForTest(file: File, base64: Boolean) {
-        setJsonText("")
+        jsonActions.setText("")
         val text = if (base64) readBase64(file) else file.absolutePath
-        insertJsonText(JsonPrimitive(text).toString())
+        jsonActions.insertText(JsonPrimitive(text).toString())
     }
 
     internal fun executeEnabledForTest(): Boolean = executeButton.isEnabled
@@ -1583,6 +1925,41 @@ class DebugNavigatorPanel(
         WriteCommandAction.runWriteCommandAction(project) { editor.document.setText(text) }
     }
 
+    /** 某个参数当前的传参模式；参数页尚未创建时为 null。 */
+    internal fun labelArgumentModeForTest(index: Int): DebugLabelMode? = labelPages[index]?.mode
+
+    /** 某个参数标签上的当前模式图标；模式入口已从页头移到标签上。 */
+    internal fun labelTabModeIconForTest(index: Int): Icon? = labelTabs[index]?.modeIcon
+
+    /** 参数页是否还有页头（类型 + 模式下拉）；已移除时应为 false。 */
+    internal fun labelPageHasModeHeaderForTest(index: Int): Boolean =
+        labelPages[index]?.hasModeHeaderForTest() ?: false
+
+    /** 模拟在某个参数页的模式下拉里选择传参方式。 */
+    internal fun selectLabelArgumentModeForTest(index: Int, mode: DebugLabelMode) {
+        labelPages[index]?.selectModeForTest(mode)
+    }
+
+    /** 参数标签的模式列表项渲染；用于检查图标与文字颜色。 */
+    internal fun labelModeListItemsForTest(): List<JLabel> {
+        val list = JList(LABEL_MODE_OPTIONS.toTypedArray())
+        return LABEL_MODE_OPTIONS.mapIndexed { index, option ->
+            LabelModeRenderer().getListCellRendererComponent(list, option, index, false, false) as JLabel
+        }
+    }
+
+    /** 某个参数页的 JSON 工具栏是否竖排在编辑器右侧。 */
+    internal fun labelJsonToolbarOnRightForTest(index: Int): Boolean =
+        labelPages[index]?.jsonToolbarOnRightForTest() ?: false
+
+    /** 某个参数页的 JSON 工具栏是否可见（仅 JSON 模式）。 */
+    internal fun labelJsonToolbarVisibleForTest(index: Int): Boolean =
+        labelPages[index]?.jsonToolbarVisibleForTest() ?: false
+
+    /** 某个参数指定模式编辑器里的文本；该模式编辑器尚未创建时为 null。 */
+    internal fun labelEditorTextForTest(index: Int, mode: DebugLabelMode): String? =
+        labelPages[index]?.editorTextForTest(mode)
+
     /** Label 模式提交给编码器的表单值。 */
     internal fun labelValuesForTest(): Map<String, String> = collectLabelValues()
 
@@ -1716,7 +2093,7 @@ class DebugNavigatorPanel(
 
     /** 下拉候选项文案：带上参数类型，区分同一方法名的重载。 */
     private fun menuLabelOf(option: DebugTarget): String {
-        val parameters = option.parameters.joinToString(", ") { it.typeName.substringAfterLast('.') }
+        val parameters = option.parameters.joinToString(", ") { it.simpleTypeName }
         return "${option.className.substringAfterLast('.')}#${option.methodName}($parameters)"
     }
 
@@ -2239,97 +2616,23 @@ class DebugNavigatorPanel(
     private fun readBase64(file: File): String =
         Base64.getEncoder().encodeToString(Files.readAllBytes(file.toPath()))
 
-    /** JSON 模式：插入所选文件的绝对路径。 */
-    private fun insertJsonFilePath() {
-        chooseLocalFile("Select File")?.let { file ->
-            insertJsonText(JsonPrimitive(file.absolutePath).toString())
-        }
-    }
-
-    /** JSON 模式：插入所选文件的 Base64 内容。 */
-    private fun insertJsonFileBase64() {
-        val file = chooseLocalFile("Select File") ?: return
-        readInBackground(file) { base64 -> insertJsonText(JsonPrimitive(base64).toString()) }
-    }
-
-    /** 在 JSON 编辑器的光标/选区处插入文本。 */
-    private fun insertJsonText(text: String) {
-        val document = jsonEditor.document
-        val length = document.textLength
-        val selection = jsonEditor.editor?.selectionModel
-        val start = (selection?.selectionStart ?: length).coerceIn(0, length)
-        val end = (selection?.selectionEnd ?: length).coerceIn(start, length)
-        WriteCommandAction.runWriteCommandAction(project) {
-            document.replaceString(start, end, text)
-        }
-        jsonEditor.editor?.caretModel?.moveToOffset(start + text.length)
-        jsonEditor.requestFocusInWindow()
-    }
-
-    /** 整段替换 JSON 文本；文档修改要包在写命令里，才能进入撤销栈。 */
-    private fun setJsonText(text: String) {
-        WriteCommandAction.runWriteCommandAction(project) {
-            jsonEditor.document.setText(text)
-        }
-    }
-
-    /** 重置 JSON 参数：恢复为按方法参数生成的初始模板。 */
-    private fun resetJson() {
-        if (jsonEditor.text == initialJsonTemplate) {
-            return
-        }
-        setJsonText(initialJsonTemplate)
-        // 编辑器尚未创建时没有光标可移，直接跳过
-        jsonEditor.editor?.caretModel?.moveToOffset(0)
-        // 文档监听会排队重建折叠与语法错误，这里先刷新工具栏可用状态
-        jsonToolbar.updateActionsAsync()
-    }
-
-    /**
-     * 格式化 JSON：交给平台格式化器，与编辑器里的 Reformat Code 同一套实现。
-     *
-     * 平台对带注释与不完整的 JSON 同样有效：已识别的对象/数组按标准缩进重排，
-     * 未闭合的字符串、数组或对象保持原样，不抛异常打断编辑。
-     */
-    private fun formatJson() {
-        val document = jsonEditor.document
-        if (document.textLength == 0) {
-            return
-        }
-        WriteCommandAction.runWriteCommandAction(project) {
-            val psiManager = PsiDocumentManager.getInstance(project)
-            psiManager.commitDocument(document)
-            CodeStyleManager.getInstance(project)
-                .reformatText(jsonPsiFile, 0, document.textLength)
-            psiManager.commitDocument(document)
-        }
-        // 重排会改写偏移，光标回到开头，避免落在错位的位置
-        jsonEditor.editor?.caretModel?.moveToOffset(0)
-    }
-
-    /** 切换 JSON 参数编辑器的软换行；默认单行，长行横向滚动。 */
+    /** 切换 JSON 参数编辑器的软换行；Json 页与 Label 页的 JSON 编辑器跟随同一开关。 */
     private fun setJsonWrapLines(value: Boolean) {
         jsonWrapLines = value
-        jsonEditor.getEditor(false)?.settings?.isUseSoftWraps = value
+        jsonActions.setSoftWrap(value)
+        jsonActions.update()
         // Label 页与 Json 页保持同一种换行习惯
-        labelEditors.values.forEach { it.setSoftWraps(value) }
-        jsonToolbar.updateActionsAsync()
-    }
-
-    /** 复制 JSON 参数文本；注释与缩进原样保留。 */
-    private fun copyJson() {
-        val text = jsonEditor.text
-        if (text.isEmpty()) {
-            return
+        labelPages.values.forEach { page ->
+            page.setSoftWraps(value)
+            page.updateToolbar()
         }
-        CopyPasteManager.getInstance().setContents(StringSelection(text))
     }
 
     /** 类型提示带上列表元素类型，例如 List<WeatherDay>；字段可省略不标记。 */
     private fun typeHint(parameter: DebugParameter): String {
-        val simple = parameter.typeName.substringAfterLast('.')
+        val simple = parameter.simpleTypeName
         val element = parameter.element ?: return simple
-        return "$simple<${element.typeName.substringAfterLast('.')}>"
+        return "$simple<${element.simpleTypeName}>"
     }
 
     private fun fieldTooltip(parameter: DebugParameter): String = buildString {
@@ -2349,11 +2652,22 @@ class DebugNavigatorPanel(
             parameter.name to readParameter(parameter, rootPathOf(parameter))
         }
 
-    /** 读取 Label 模式：每个参数页的 JSON 文本转换回表单值，与 Form 共用编码器。 */
+    /** 读取 Label 模式：每个参数页按当前模式转换回表单值，与 Form 共用编码器。 */
     private fun collectLabelValues(): Map<String, String> =
         target.parameters.associate { parameter ->
-            val text = labelEditors[parameter.index]?.text.orEmpty()
-            parameter.name to DebugArgumentCodec.formValueOfLabelText(parameter, text)
+            val page = labelPages[parameter.index]
+            parameter.name to (page?.formValue() ?: "")
+        }
+
+    /** Label 模式提交给编码器的输入：参数 index + 当前模式 + 编辑器文本。 */
+    private fun collectLabelInputs(): List<DebugLabelInput> =
+        target.parameters.map { parameter ->
+            val page = labelPages[parameter.index]
+            DebugLabelInput(
+                index = parameter.index,
+                mode = page?.mode ?: parameter.defaultLabelMode,
+                text = page?.currentText.orEmpty()
+            )
         }
 
     private fun readParameter(parameter: DebugParameter, path: String): String {
@@ -2414,19 +2728,30 @@ class DebugNavigatorPanel(
             return
         }
         val jsonMode = argumentMode == ArgumentMode.JSON
+        val labelMode = argumentMode == ArgumentMode.LABEL
         // 对象参数在这里组装 JSON，字段格式错误需要直接提示，不能带到后台线程；
-        // Label 模式把每页代码编辑器里的 JSON 转换回表单值，与 Form 走同一套编码
-        val values = if (jsonMode) {
+        // Label 模式按每参数模式提交，格式错误在执行前预校验并直接提示
+        val values = if (jsonMode || labelMode) {
             emptyMap()
         } else {
             try {
-                if (argumentMode == ArgumentMode.LABEL) collectLabelValues() else collectFormValues()
+                collectFormValues()
             } catch (e: DebugArgumentCodec.CodecException) {
                 showMessage("参数格式错误\n\n${e.message}")
                 return
             }
         }
         val jsonText = if (jsonMode) jsonEditor.text else null
+        val labelInputs = if (labelMode) collectLabelInputs() else null
+        if (labelInputs != null) {
+            try {
+                // 编码器会逐个校验字面量/JSON，错误在后台线程返回前先展示
+                DebugArgumentCodec.encodeLabel(labelInputs, target.parameters)
+            } catch (e: DebugArgumentCodec.CodecException) {
+                showMessage("参数格式错误\n\n${e.message}")
+                return
+            }
+        }
 
         // 每次执行只展示本次请求的日志：先丢弃上一轮窗口与输出，再开本次窗口
         clearLogs()
@@ -2436,7 +2761,7 @@ class DebugNavigatorPanel(
         resultView.showLoading("Invoking method…", target.displayName)
         AppExecutorUtil.getAppExecutorService().execute {
             try {
-                val outcome = executor.invoke(target, values, jsonText)
+                val outcome = executor.invoke(target, values, jsonText, labelInputs)
                 ui {
                     closeLogWindow(logWindow)
                     renderOutcome(outcome)
@@ -2920,7 +3245,7 @@ class DebugNavigatorPanel(
         jsonPanel.revalidate()
         jsonPanel.repaint()
         // JSON 工具栏的可用状态跟随当前文本与折叠区域
-        jsonToolbar.updateActionsAsync()
+        jsonActions.update()
         // Args 行的模式下拉跟随内部状态（菜单已移除，它是唯一可见入口）
         syncArgumentModeCombo()
         argsHeader.revalidate()
@@ -2958,8 +3283,12 @@ class DebugNavigatorPanel(
         }
 
         ArgumentMode.LABEL -> target.parameters.mapNotNull { parameter ->
-            val text = labelEditors[parameter.index]?.text ?: return@mapNotNull null
-            runCatching { parameter.name to DebugArgumentCodec.formValueOfLabelText(parameter, text) }.getOrNull()
+            val page = labelPages[parameter.index] ?: return@mapNotNull null
+            // Java 代码只在 Java 编辑器里维护，不作为值携带到其它模式
+            if (page.mode == DebugLabelMode.JAVA) {
+                return@mapNotNull null
+            }
+            runCatching { parameter.name to page.formValue() }.getOrNull()
         }.toMap()
     }
 
@@ -2973,23 +3302,17 @@ class DebugNavigatorPanel(
                 values[parameter.name]?.let { writeParameter(parameter, it) }
             }
 
-            ArgumentMode.JSON -> setJsonText(
+            ArgumentMode.JSON -> jsonActions.setText(
                 DebugArgumentCodec.jsonTextWithFormValues(target.parameters, values, jsonEditor.text)
             )
 
             ArgumentMode.LABEL -> target.parameters.forEach { parameter ->
-                // Java 代码只在 Label 编辑器里维护，不能被其它模式的值覆盖
+                // Java 代码只在 Java 编辑器里维护，不能被其它模式的值覆盖
                 if (parameter.kind == DebugParameterKind.CODE) {
                     return@forEach
                 }
                 val text = values[parameter.name] ?: return@forEach
-                val editor = labelEditors[parameter.index] ?: return@forEach
-                val labelText = if (text.isBlank()) {
-                    DebugArgumentCodec.labelTemplateOf(parameter)
-                } else {
-                    DebugArgumentCodec.labelTextOfFormValue(parameter, text)
-                }
-                WriteCommandAction.runWriteCommandAction(project) { editor.document.setText(labelText) }
+                labelPages[parameter.index]?.applyFormValue(text)
             }
         }
     }
@@ -3024,16 +3347,24 @@ class DebugNavigatorPanel(
         }
     }
 
-    /** 重建参数标签栏；同时准备好每个参数的编辑器卡片，切换标签只切卡片。 */
+    /** 重建参数标签栏；同时准备好每个参数的编辑页，切换标签只切卡片。 */
     private fun rebuildLabelTabs() {
         labelTabBar.removeAll()
         labelTabs.clear()
         for (parameter in target.parameters) {
-            ensureLabelEditor(parameter)
-            labelTabs[parameter.index] = ParameterTab(parameter.name, editorFont()) {
-                selectParameterTab(parameter.index)
+            val page = ensureLabelPage(parameter)
+            val tab = ParameterTab(
+                label = parameter.name,
+                font = editorFont(),
+                onSelect = { selectParameterTab(parameter.index) },
+                onModeIconClick = { showLabelModePopup(parameter, it) }
+            ).apply {
+                // 模式入口：标签文字左侧的图标，不显示模式文字
+                modeIcon = labelModeIconOf(page.mode)
+                toolTipText = labelModeHint(page.mode)
             }
-            labelTabBar.add(labelTabs.getValue(parameter.index))
+            labelTabs[parameter.index] = tab
+            labelTabBar.add(tab)
         }
         if (labelTabs.isEmpty()) {
             labelTabBar.add(JBLabel("No arguments").apply { font = editorFont() })
@@ -3048,7 +3379,7 @@ class DebugNavigatorPanel(
         labelTabBar.repaint()
     }
 
-    /** 选中某个参数页：只切换标签选中态与编辑器卡片，编辑器内容不重建。 */
+    /** 选中某个参数页：只切换标签选中态与编辑页卡片，编辑器内容不重建。 */
     private fun selectParameterTab(index: Int) {
         if (index !in labelTabs) {
             return
@@ -3058,100 +3389,63 @@ class DebugNavigatorPanel(
         showLabelEditor(index)
     }
 
-    /** 切换 Label 卡片中显示的编辑器；编辑器首次显示时才创建平台 Editor 实例。 */
+    /**
+     * 参数标签上模式图标的弹出列表：与 Args 行模式下拉同款列表——左侧图标、
+     * 模式色文字，选中行用平台列表高亮，不显示复选框。
+     */
+    private fun showLabelModePopup(parameter: DebugParameter, tab: ParameterTab) {
+        val page = labelPages[parameter.index] ?: return
+        JBPopupFactory.getInstance()
+            .createPopupChooserBuilder(LABEL_MODE_OPTIONS)
+            .setRenderer(LabelModeRenderer())
+            .setItemChosenCallback { option -> page.selectMode(option.mode) }
+            .createPopup()
+            .showUnderneathOf(tab)
+    }
+
+    /** 切换 Label 卡片中显示的参数页；编辑页首次显示时才创建平台 Editor 实例。 */
     private fun showLabelEditor(index: Int?) {
         val parameter = target.parameters.firstOrNull { it.index == index } ?: return
-        ensureLabelEditor(parameter)
+        val page = ensureLabelPage(parameter)
         shownLabelIndex = parameter.index
         (labelEditorCards.layout as CardLayout).show(labelEditorCards, labelCardName(parameter.index))
+        page.refreshComments()
+        page.updateToolbar()
         labelEditorCards.revalidate()
         labelEditorCards.repaint()
     }
 
     /**
-     * 创建参数对应的代码编辑器：高亮 + 行号，字体取自全局编辑器 scheme，
-     * 与 Logs 窗口完全一致；编辑内容是该参数的 JSON 值。
+     * 取得参数对应的编辑页；同一参数只创建一次，标签切换不重建。
      *
-     * 接口/抽象类参数（[DebugParameterKind.CODE]）编辑的是要交给 launcher
-     * 编译的 Java 源码，背后是 [DebugCodeFile] 的虚拟 Java 文件：补全与错误
-     * 波浪线都由 daemon 提供。daemon 只处理 `isPhysical()` 的 PSI（平台实现
-     * 为视图提供者是否发送 PSI 事件），因此该文件以 eventSystemEnabled=true
-     * 创建，虚拟文件同样可被检查、文档可提交；平台补全复制文件时还要求副本
-     * 带有 original，`clone()` 会自动把副本指回原文件。不能手工把 PSI 的
-     * original 绑定成自身：2026.3 会沿自指的 PsiJavaFile 取语言级别，无限
-     * 递归到栈溢出。
+     * 编辑页内部的三种模式编辑器各自缓存：Simple 用纯文本、Json 用
+     * [TextFieldLabelEditor] + 虚拟 PSI、Java 用 [CodeLabelEditor] +
+     * [DebugCodeFile]（接口/抽象类默认进入该模式）。
      */
-    private fun ensureLabelEditor(parameter: DebugParameter): LabelEditor {
-        labelEditors[parameter.index]?.let { return it }
-        val code = parameter.kind == DebugParameterKind.CODE
-        val fileType = if (code) JavaFileType.INSTANCE else JsonFileType.INSTANCE
-        if (code) {
-            val codeFile = DebugCodeFile.create(
-                project,
-                DebugCodeArguments.classNameOf(parameter.index) + ".java",
-                initialLabelText(parameter)
-            )
-            val document = codeFile?.psiFile?.viewProvider?.document
-            if (codeFile == null || document == null) {
-                // 虚拟文件创建失败时退回纯文本：仍能编辑与提交，只是没有补全
-                codeFile?.release()
-                val fallback = TextFieldLabelEditor(newLabelEditor(null, parameter, fileType), fileType)
-                labelEditors[parameter.index] = fallback
-                labelEditorCards.add(fallback.component, labelCardName(parameter.index))
-                return fallback
-            }
-            labelCodeFiles[parameter.index] = codeFile
-            val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
-            if (host == null) {
-                // 编辑器创建失败时保留虚拟文档，至少还能编辑与提交
-                val fallback = TextFieldLabelEditor(newLabelEditor(document, parameter, fileType), fileType)
-                labelEditors[parameter.index] = fallback
-                labelEditorCards.add(fallback.component, labelCardName(parameter.index))
-                return fallback
-            }
-            // 真实文件编辑器随面板销毁；TextEditorImpl.dispose 会释放底层 Editor
-            Disposer.register(alarmDisposable, host)
-            val codeEditor = CodeLabelEditor(host, fileType)
-            host.component.toolTipText = parameter.typeName +
-                " — compiled by the debug launcher; keep the class name and the static create() method"
-            labelEditors[parameter.index] = codeEditor
-            labelEditorCards.add(codeEditor.component, labelCardName(parameter.index))
-            return codeEditor
-        }
-        val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
-            LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
-            fileType,
-            initialLabelText(parameter)
-        )
-        if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
-            DebugJsonDocumentation.attachFields(psiFile, parameter)
-        }
-        // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
-        DebugJsonPsiCopySupport.bindOriginalFile(psiFile)
-        labelPsiFiles[parameter.index] = psiFile
-        val labelEditor = TextFieldLabelEditor(
-            newLabelEditor(psiFile.viewProvider.document, parameter, fileType),
-            fileType
-        )
-        labelEditors[parameter.index] = labelEditor
-        labelEditorCards.add(labelEditor.component, labelCardName(parameter.index))
-        return labelEditor
+    private fun ensureLabelPage(parameter: DebugParameter): LabelPage {
+        labelPages[parameter.index]?.let { return it }
+        val page = LabelPage(parameter)
+        labelPages[parameter.index] = page
+        labelEditors[parameter.index] = page.currentEditor
+        labelEditorCards.add(page.component, labelCardName(parameter.index))
+        return page
     }
 
     /**
-     * JSON 参数的 Label 编辑器外观：编辑器 scheme、行号、换行与滚动条与 Logs 一致，
+     * Label 编辑器外观：编辑器 scheme、行号、换行与滚动条与 Logs 一致，
      * 销毁跟随面板。
      *
-     * [document] 为 null 时退化为纯文本文档，用于临时文件创建失败的场景。
-     * Java 代码参数走 [DebugCodeEditorHost] 的真实文件编辑器，不经过这里。
+     * [document] 为 null 时退化为纯文本文档（Simple 模式与临时文件创建
+     * 失败的场景）；Java 代码参数走 [DebugCodeEditorHost] 的真实文件编辑器，
+     * 不经过这里。
      */
     private fun newLabelEditor(
         document: Document?,
-        parameter: DebugParameter,
+        text: String,
         fileType: FileType
     ): EditorTextField {
         val field = if (document == null) {
-            EditorTextField(initialLabelText(parameter), project, fileType)
+            EditorTextField(text, project, fileType)
         } else {
             EditorTextField(document, project, fileType)
         }
@@ -3183,25 +3477,38 @@ class DebugNavigatorPanel(
     /** Label 编辑器卡片名；按参数 index 唯一。 */
     private fun labelCardName(index: Int): String = "label.$index"
 
-    /**
-     * Label 编辑器的初始 JSON 值。
-     *
-     * 表单里已填的值优先（切过 Form 的场景），其次是整段 JSON 里的同名值
-     * （对象参数的默认模式），都没有时使用该类型的值模板。
-     */
-    private fun initialLabelText(parameter: DebugParameter): String {
-        // 接口/抽象类参数给一份可编译的 Java 类骨架，用户只填 create()
-        if (parameter.kind == DebugParameterKind.CODE) {
-            return DebugCodeArguments.skeleton(parameter)
-        }
-        val formValue = runCatching { readParameter(parameter, rootPathOf(parameter)) }.getOrNull()
-        // 对象字段全部留空时表单只会给出 {}，此时骨架以 JSON/模板为准
-        val untouchedObject = parameter.kind == DebugParameterKind.OBJECT && formValue?.trim() == "{}"
-        if (!formValue.isNullOrBlank() && !untouchedObject) {
-            return DebugArgumentCodec.labelTextOfFormValue(parameter, formValue)
-        }
+    /** Label 编辑器的初始文本：Java 给代码骨架，值模式按表单/整段 JSON/模板取。 */
+    private fun initialLabelTextOf(parameter: DebugParameter, mode: DebugLabelMode): String = when (mode) {
+        DebugLabelMode.JAVA -> DebugCodeArguments.skeleton(parameter)
+        DebugLabelMode.JSON -> initialJsonLabelText(parameter)
+        DebugLabelMode.SIMPLE -> initialSimpleLabelText(parameter)
+    }
+
+    /** JSON 模式的初始值：表单值 > 整段 JSON 的同名值 > 值模板。 */
+    private fun initialJsonLabelText(parameter: DebugParameter): String {
+        currentFormValue(parameter)?.let { return DebugArgumentCodec.labelJsonTextOfFormValue(parameter, it) }
         DebugArgumentCodec.labelTextOfJsonValue(parameter, jsonEditor.text)?.let { return it }
         return DebugArgumentCodec.labelTemplateOf(parameter)
+    }
+
+    /** Simple 模式的初始值：表单值 > 整段 JSON 的同名值（去引号）> 类型示例。 */
+    private fun initialSimpleLabelText(parameter: DebugParameter): String {
+        currentFormValue(parameter)?.let { return it }
+        DebugArgumentCodec.labelTextOfJsonValue(parameter, jsonEditor.text)?.let {
+            return DebugArgumentCodec.simpleTextOfJsonText(parameter, it)
+        }
+        return DebugArgumentCodec.simpleTemplateOf(parameter)
+    }
+
+    /** 表单里已填的当前值；空输入与字段全空的对象视为没填。 */
+    private fun currentFormValue(parameter: DebugParameter): String? {
+        val value = runCatching { readParameter(parameter, rootPathOf(parameter)) }.getOrNull()
+        if (value.isNullOrBlank()) {
+            return null
+        }
+        // 对象字段全部留空时表单只会给出 {}，此时初始值应以 JSON/模板为准
+        val untouchedObject = parameter.kind == DebugParameterKind.OBJECT && value.trim() == "{}"
+        return if (untouchedObject) null else value
     }
 
     /** 参数模式下拉跟随模式状态；程序化同步不触发切模式回调，避免互相重入。 */
@@ -3319,6 +3626,7 @@ class DebugNavigatorPanel(
         labelCodeFiles.clear()
         labelPsiFiles.clear()
         labelEditors.clear()
+        labelPages.clear()
     }
 
     private class ValueInput(
@@ -3371,6 +3679,47 @@ class DebugNavigatorPanel(
                     horizontalAlignment = SwingConstants.RIGHT
                 } else if (list != null) {
                     // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
+                    isOpaque = true
+                    background = if (selected) list.selectionBackground else list.background
+                }
+            }
+        }
+    }
+
+    /** Label 页的传参方式选项：Simple 字面量、Json 参数 JSON、Java 构造代码。 */
+    private data class LabelModeOption(
+        val text: String,
+        val color: Color,
+        val icon: Icon?,
+        val mode: DebugLabelMode
+    )
+
+    /** Label 页模式列表渲染：图标 + 模式色文字，选中行用平台列表高亮。 */
+    private inner class LabelModeRenderer : ListCellRenderer<LabelModeOption> {
+        override fun getListCellRendererComponent(
+            list: JList<out LabelModeOption>?,
+            value: LabelModeOption?,
+            index: Int,
+            selected: Boolean,
+            cellHasFocus: Boolean
+        ): Component {
+            val option = value ?: return JBLabel()
+            return object : JBLabel(option.text) {
+                // 列表绘制项时会 setForeground，这里固定返回模式色
+                override fun getForeground(): Color = option.color
+
+                override fun getInsets(): Insets = JBUI.insets(3, 6, 3, 8)
+
+                override fun getInsets(insets: Insets?): Insets =
+                    (insets ?: Insets(0, 0, 0, 0)).apply {
+                        set(JBUI.scale(3), JBUI.scale(6), JBUI.scale(3), JBUI.scale(8))
+                    }
+            }.apply {
+                icon = option.icon
+                font = editorFont()
+                iconTextGap = JBUI.scale(6)
+                if (list != null) {
+                    // 弹出列表需要可见的选中背景
                     isOpaque = true
                     background = if (selected) list.selectionBackground else list.background
                 }
@@ -3450,6 +3799,36 @@ class DebugNavigatorPanel(
         private val LABEL_MODE_COLOR = JBColor(Color(0x3574F0), Color(0x548AF7))
         private const val ARGUMENT_MODE_HINT =
             "Switch between the form, JSON and per-parameter tab editors"
+        // Label 页单参数的传参方式：Simple 字面量、Json 参数 JSON、Java 构造代码
+        private val LABEL_MODE_OPTIONS: List<LabelModeOption> = listOf(
+            LabelModeOption("Simple", FORM_MODE_COLOR, FormModeIcon, DebugLabelMode.SIMPLE),
+            LabelModeOption(
+                "Json",
+                JSON_MODE_COLOR,
+                JsonFileType.INSTANCE.icon ?: AllIcons.FileTypes.Text,
+                DebugLabelMode.JSON
+            ),
+            LabelModeOption(
+                "Java",
+                LABEL_MODE_COLOR,
+                JavaFileType.INSTANCE.icon ?: AllIcons.FileTypes.Java,
+                DebugLabelMode.JAVA
+            )
+        )
+
+        /** 传参方式对应的图标；用于参数标签上的模式入口。 */
+        private fun labelModeIconOf(mode: DebugLabelMode): Icon =
+            LABEL_MODE_OPTIONS.first { it.mode == mode }.icon ?: AllIcons.FileTypes.Text
+
+        /** 参数标签的模式提示：说明当前模式，并提示点击图标切换。 */
+        private fun labelModeHint(mode: DebugLabelMode): String = when (mode) {
+            DebugLabelMode.SIMPLE ->
+                "Simple mode: type a literal value; click the icon to switch mode"
+            DebugLabelMode.JSON ->
+                "Json mode: edit the parameter JSON; click the icon to switch mode"
+            DebugLabelMode.JAVA ->
+                "Java mode: write constructor code; click the icon to switch mode"
+        }
         // 尚未由导航栏对齐时的内容区左缩进（逻辑像素）
         private const val DEFAULT_CONTENT_LEFT_INSET = 6
         // 方法展示胶囊：全局字号增量与方法徽标缩放
@@ -3532,12 +3911,14 @@ private class ArgsTab(text: String, font: Font) : JComponent() {
  * 参数标签胶囊：Label 模式下每个方法参数一枚。
  *
  * 选中态与 Args 胶囊一致（主题选中底色 + 1px 描边）；未选中也使用正常
- * 前景色，不做灰化处理（深色主题下即白色文字）。点击整枚胶囊切换参数页。
+ * 前景色，不做灰化处理（深色主题下即白色文字）。点击胶囊切换参数页，
+ * 点击左侧的模式图标弹出 Simple/Json/Java 模式菜单。
  */
 private class ParameterTab(
     private val label: String,
     font: Font,
-    private val onSelect: () -> Unit
+    private val onSelect: () -> Unit,
+    private val onModeIconClick: ((ParameterTab) -> Unit)? = null
 ) : JComponent() {
 
     var isSelected: Boolean = false
@@ -3547,8 +3928,19 @@ private class ParameterTab(
             repaint()
         }
 
+    /** 当前传参方式的图标；显示在标签文字左侧。 */
+    var modeIcon: Icon? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            revalidate()
+            repaint()
+        }
+
     /** 供测试读取的标签文字。 */
     val text: String get() = label
+
+    private val iconTextGap = JBUI.scale(4)
 
     init {
         this.font = font
@@ -3557,7 +3949,12 @@ private class ParameterTab(
         addMouseListener(object : MouseAdapter() {
             override fun mouseReleased(e: MouseEvent) {
                 if (SwingUtilities.isLeftMouseButton(e) && contains(e.point)) {
-                    onSelect()
+                    val icon = iconBounds()
+                    if (icon != null && icon.contains(e.point)) {
+                        onModeIconClick?.invoke(this@ParameterTab)
+                    } else {
+                        onSelect()
+                    }
                 }
             }
         })
@@ -3566,10 +3963,18 @@ private class ParameterTab(
     override fun getPreferredSize(): Dimension {
         val metrics = getFontMetrics(font)
         val insets = JBUI.insets(5, 10, 5, 8)
+        val iconWidth = modeIcon?.let { it.iconWidth + iconTextGap } ?: 0
         return Dimension(
-            insets.left + metrics.stringWidth(label) + insets.right,
-            metrics.height + insets.top + insets.bottom
+            insets.left + iconWidth + metrics.stringWidth(label) + insets.right,
+            maxOf(metrics.height, modeIcon?.iconHeight ?: 0) + insets.top + insets.bottom
         )
+    }
+
+    /** 模式图标的点击区域；未设置图标时为 null。 */
+    private fun iconBounds(): Rectangle? {
+        val icon = modeIcon ?: return null
+        val x = JBUI.insets(5, 10, 5, 8).left
+        return Rectangle(x, (height - icon.iconHeight) / 2, icon.iconWidth, icon.iconHeight)
     }
 
     override fun paintComponent(g: Graphics) {
@@ -3591,7 +3996,13 @@ private class ParameterTab(
             g2.color = UIUtil.getLabelForeground()
             val metrics = g2.fontMetrics
             val insets = JBUI.insets(5, 10, 5, 8)
-            g2.drawString(label, insets.left, (height - metrics.height) / 2 + metrics.ascent)
+            var x = insets.left
+            // 模式图标放在参数名左侧，点击它切换 Simple/Json/Java
+            modeIcon?.let { icon ->
+                icon.paintIcon(this, g2, x, (height - icon.iconHeight) / 2)
+                x += icon.iconWidth + iconTextGap
+            }
+            g2.drawString(label, x, (height - metrics.height) / 2 + metrics.ascent)
         } finally {
             g2.dispose()
         }
