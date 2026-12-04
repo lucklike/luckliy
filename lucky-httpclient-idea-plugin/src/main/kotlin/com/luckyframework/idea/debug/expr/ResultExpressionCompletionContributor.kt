@@ -14,10 +14,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.patterns.PlatformPatterns
 import com.intellij.util.ProcessingContext
 import com.luckyframework.idea.debug.expr.ResultJsonModel.ArrayNode
+import com.luckyframework.idea.debug.expr.ResultJsonModel.EntryNode
+import com.luckyframework.idea.debug.expr.ResultJsonModel.MapNode
 import com.luckyframework.idea.debug.expr.ResultJsonModel.Node
 import com.luckyframework.idea.debug.expr.ResultJsonModel.ObjectNode
 import com.luckyframework.idea.debug.expr.ResultJsonModel.ScalarKind
 import com.luckyframework.idea.debug.expr.ResultJsonModel.ScalarNode
+import com.luckyframework.idea.debug.expr.ResultJsonModel.StringLiteralNode
 import com.luckyframework.idea.spel.completion.SpelCompletionAnalyzer
 import com.luckyframework.idea.spel.completion.SpelCompletionMode
 import com.luckyframework.idea.spel.completion.SpelCompletionSite
@@ -221,21 +224,26 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
     }
 
     private fun addNodeMembers(node: Node?, target: CompletionResultSet) {
-        if (node is ObjectNode) {
-            for ((name, value) in node.fields) {
-                if (!isIdentifier(name)) {
-                    continue
-                }
-                target.addElement(
-                    ordered(
-                        LookupElementBuilder.create(name)
-                            .withTypeText(typeText(value))
-                            .withIcon(AllIcons.Nodes.Field),
-                        name,
-                        LAYER_FIELD
-                    )
-                )
+        val fields = when (node) {
+            is ObjectNode -> node.fields
+            // Map 的 `#this` 是 Map.Entry：key/value 与运行期 SpEL 属性访问一致
+            is EntryNode -> linkedMapOf("key" to node.key, "value" to node.value)
+
+            else -> emptyMap()
+        }
+        for ((name, value) in fields) {
+            if (!isIdentifier(name)) {
+                continue
             }
+            target.addElement(
+                ordered(
+                    LookupElementBuilder.create(name)
+                        .withTypeText(typeText(value))
+                        .withIcon(AllIcons.Nodes.Field),
+                    name,
+                    LAYER_FIELD
+                )
+            )
         }
         for (method in ResultJsonModel.methodsOf(node)) {
             target.addElement(
@@ -292,6 +300,9 @@ private class ResultExpressionCompletionProvider : CompletionProvider<Completion
 
     private fun typeText(node: Node?): String = when (node) {
         is ObjectNode -> "Map"
+        is MapNode -> "Map"
+        is EntryNode -> "Map.Entry"
+        is StringLiteralNode -> "String"
         is ArrayNode -> "List"
         is ScalarNode -> when {
             ScalarKind.STRING in node.kinds -> "String"

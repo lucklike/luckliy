@@ -180,6 +180,14 @@ internal class DebugResultView(
     /** 当前展示的正文卡片，决定工具栏动作是否可用。 */
     private var currentCard = CARD_PLAIN
 
+    /**
+     * 表格展示偏好：用户在 JSON 结果里选过表格后，后续正文替换
+     * （SpEL 求值/回退、重复执行的新结果）只要仍是 JSON 就继续用表格展示。
+     *
+     * 手动关闭表格开关时清除；非 JSON 结果只临时回退源码视图，偏好保留。
+     */
+    private var tableMode = false
+
     private val jsonField = object : EditorTextField(
         jsonPsiFile.viewProvider.document,
         project,
@@ -266,11 +274,6 @@ internal class DebugResultView(
     /** 胶囊统一字体：小号粗体；类型片段也用它，三个胶囊字重保持一致。 */
     private val pillFont: Font = metaFont.deriveFont(Font.BOLD)
 
-    /** 编辑器背景：与 Logs 控制台同一 scheme 背景。 */
-    private val editorBackground: Color
-        get() = runCatching { EditorColorsManager.getInstance().globalScheme.defaultBackground }
-            .getOrDefault(UIUtil.getPanelBackground())
-
     /**
      * 返回值类型胶囊：外层类与泛型参数在胶囊内分开着色，各自独立跳转。
      *
@@ -301,9 +304,9 @@ internal class DebugResultView(
 
     private val kindCombo = ArrowlessComboBox<KindOption>().apply {
         isFocusable = false
-        isOpaque = false
-        // 与元信息行同底色：部分 LAF 会强制绘制 ComboBox 背景
-        background = editorBackground
+        // 自绘主题色背景：不透明填充可避免 ComboBox UI 在亮色主题下留下黑色底块
+        isOpaque = true
+        background = JBColor.PanelBackground
         font = pillFont
         border = JBUI.Borders.empty(0, 4, 0, 0)
         maximumRowCount = ResultLanguage.values().size + 1
@@ -410,10 +413,10 @@ internal class DebugResultView(
         add(loadingDetailLabel)
     }
 
-    /** 加载卡片：内容整体居中，底色与结果编辑器一致。 */
+    /** 加载卡片：内容整体居中，底色与主题面板一致。 */
     private val loadingPanel = JPanel(GridBagLayout()).apply {
         isOpaque = true
-        background = editorBackground
+        background = JBColor.PanelBackground
         add(loadingBox)
     }
 
@@ -429,10 +432,13 @@ internal class DebugResultView(
     /** HTML 预览容器；JCEF 浏览器首次预览时才创建。 */
     private val htmlPanel = JPanel(BorderLayout()).apply {
         isOpaque = true
-        background = editorBackground
+        background = JBColor.PanelBackground
     }
 
     private var htmlBrowser: Any? = null
+
+    /** JSON 表格卡片：只在用户点开表格视图时展示，数据按当前正文重建。 */
+    private val tablePanel = JsonTablePanel()
 
     private val cards = JPanel(CardLayout()).apply {
         add(jsonField, CARD_JSON)
@@ -440,6 +446,7 @@ internal class DebugResultView(
         add(htmlField, CARD_HTML_SOURCE)
         add(plainField, CARD_PLAIN)
         add(htmlPanel, CARD_HTML)
+        add(tablePanel, CARD_TABLE)
         add(loadingPanel, CARD_LOADING)
     }
 
@@ -470,6 +477,36 @@ internal class DebugResultView(
             e.presentation.description =
                 if (expressionBar.isVisible) "Collapse SpEL expression bar"
                 else "Expand SpEL expression bar"
+        }
+    }
+
+    /**
+     * 表格视图开关：只在 JSON 结果时出现，把正文投影成只读表格。
+     *
+     * 表格与源码共用同一份 JSON：再次点击回到 JSON 编辑器；
+     * 单元格里的嵌套结构显示为紧凑 JSON，长内容悬停可看全量。
+     * 选中后作为展示偏好，SpEL 求值与回退、新结果都会沿用。
+     */
+    private val tableAction = object : ToggleAction(
+        "Show as Table",
+        "Show the JSON result as a table",
+        TableIcon
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun isSelected(e: AnActionEvent): Boolean = currentCard == CARD_TABLE
+
+        override fun setSelected(e: AnActionEvent, state: Boolean) {
+            if (state) showTable() else showJsonSource()
+        }
+
+        override fun update(e: AnActionEvent) {
+            val available = tableAvailable()
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
+            e.presentation.description =
+                if (currentCard == CARD_TABLE) "Show the JSON source"
+                else "Show the JSON result as a table"
         }
     }
 
@@ -553,7 +590,8 @@ internal class DebugResultView(
         override fun setSelected(e: AnActionEvent, state: Boolean) = setSingleLine(state)
 
         override fun update(e: AnActionEvent) {
-            val available = !lastShownBody.isNullOrEmpty()
+            // 表格视图没有行可压：隐藏，避免点击直接把表格切回源码编辑器
+            val available = !lastShownBody.isNullOrEmpty() && currentCard != CARD_TABLE
             e.presentation.isEnabled = available
             e.presentation.isVisible = available
             e.presentation.icon = SingleLineIcon
@@ -570,6 +608,13 @@ internal class DebugResultView(
         override fun isSelected(e: AnActionEvent): Boolean = wrapLines
 
         override fun setSelected(e: AnActionEvent, state: Boolean) = setWrapLines(state)
+
+        override fun update(e: AnActionEvent) {
+            // 软换行只对文本编辑器有效，表格视图下隐藏
+            val available = currentCard != CARD_TABLE
+            e.presentation.isEnabled = available
+            e.presentation.isVisible = available
+        }
     }
 
     private val copyAction = object : AnAction(
@@ -591,6 +636,7 @@ internal class DebugResultView(
     /** 结果工具栏的动作与顺序；SpEL 表达式入口固定排在最上面。 */
     private val toolbarActions = listOf(
         expressionAction,
+        tableAction,
         previewAction,
         commentAction,
         formatAction,
@@ -618,7 +664,8 @@ internal class DebugResultView(
 
     private val metaPanel = JPanel(BorderLayout()).apply {
         isOpaque = true
-        background = editorBackground
+        // 动态主题色：亮色/暗色主题切换后自动跟随，窗口不会残留黑底
+        background = JBColor.PanelBackground
         // 右侧不留白：数据类型文字是整行最右元素，直接贴到面板右边缘
         border = JBUI.Borders.empty(2, 8, 2, 0)
         // 三个胶囊左对齐，数据类型下拉框贴最右侧
@@ -938,8 +985,9 @@ internal class DebugResultView(
     /** 展示表达式结果：JSON 编辑器 + 折叠/注释/补全模型与正文保持同步。 */
     private fun showExpressionResult(json: String) {
         showBody(json, ResultLanguage.JSON)
-        // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致
-        formatWithPlatform(jsonPsiFile)
+        // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致。
+        // 表格展示时当前卡片不是编辑器，必须显式指定 JSON 编辑器，格式化与折叠才不会被跳过
+        formatWithPlatform(jsonPsiFile, jsonField)
         updateJsonDocumentation()
         refreshComments()
         updateExpressionModels()
@@ -1093,7 +1141,7 @@ internal class DebugResultView(
         // 记住原始正文：切换单行显示时按原样重绘，换行不会永久丢失
         lastShownBody = text
         val body = normalizeForEditor(if (singleLine) toSingleLine(text) else text)
-        // 新正文总是先显示源码；HTML 预览由工具栏按钮主动切换
+        // 新正文先落到源码卡片；表格展示由 [tableMode] 决定，HTML 预览由工具栏按钮主动切换
         sourceCard = cardOf(language)
         currentCard = sourceCard
         when (language) {
@@ -1121,6 +1169,10 @@ internal class DebugResultView(
         // 新结果从第一行开始阅读；编辑器延迟创建时由 onEditorAdded 负责定位
         val editor = cardField(currentCard)?.getEditor(false)
         runCatching { editor?.scrollingModel?.scrollVertically(0) }
+        // 用户选过表格且新正文仍是 JSON：直接恢复表格，表达式求值/回退与新结果都沿用
+        if (language == ResultLanguage.JSON && tableMode) {
+            showTable(interactive = false)
+        }
         toolbar.updateActionsAsync()
     }
 
@@ -1146,6 +1198,14 @@ internal class DebugResultView(
         CARD_JSON -> ResultLanguage.JSON
         CARD_XML -> ResultLanguage.XML
         CARD_HTML_SOURCE -> ResultLanguage.HTML
+        else -> ResultLanguage.TEXT
+    }
+
+    /** 编辑器对应的结果语言；表格卡片下格式化 JSON 文档时不能依赖 [currentCard]。 */
+    private fun languageOfField(field: EditorTextField): ResultLanguage = when (field) {
+        jsonField -> ResultLanguage.JSON
+        xmlField -> ResultLanguage.XML
+        htmlField -> ResultLanguage.HTML
         else -> ResultLanguage.TEXT
     }
 
@@ -1284,6 +1344,55 @@ internal class DebugResultView(
         (cards.layout as CardLayout).show(cards, sourceCard)
         toolbar.updateActionsAsync()
     }
+
+    /**
+     * 切到表格视图：按当前正文（含 SpEL 变换结果）重新投影成行/列。
+     *
+     * [interactive] 为用户点击开关，解析失败时弹提示并保持按钮未按下；
+     * 正文刷新时的自动恢复传 false，失败就静默留在源码视图，不打断表达式操作。
+     */
+    private fun showTable(interactive: Boolean = true) {
+        val json = jsonField.document.text
+        val data = if (json.isEmpty() || json.length > MAX_STRUCTURED_CHARS) {
+            null
+        } else {
+            JsonTableBuilder.build(json)
+        }
+        if (data == null) {
+            if (interactive) {
+                Messages.showWarningDialog(
+                    project,
+                    "The result is not valid JSON and cannot be shown as a table.",
+                    "Show as Table"
+                )
+                toolbar.updateActionsAsync()
+            }
+            return
+        }
+        tableMode = true
+        // 表格自带主题面板底色，不跟随编辑器配色方案
+        tablePanel.showData(data)
+        currentCard = CARD_TABLE
+        (cards.layout as CardLayout).show(cards, CARD_TABLE)
+        toolbar.updateActionsAsync()
+    }
+
+    /** 从表格视图回到 JSON 源码编辑器；手动关闭表格同时清掉展示偏好。 */
+    private fun showJsonSource() {
+        tableMode = false
+        currentCard = CARD_JSON
+        (cards.layout as CardLayout).show(cards, CARD_JSON)
+        toolbar.updateActionsAsync()
+    }
+
+    /**
+     * 表格入口可用：当前停在 JSON 源码/表格卡片，且正文长度在结构化阈值内。
+     *
+     * 提示、失败与其它语言的卡片没有可投影的 JSON，按钮直接隐藏。
+     */
+    private fun tableAvailable(): Boolean =
+        (currentCard == CARD_JSON || currentCard == CARD_TABLE) &&
+            jsonField.document.textLength in 1..MAX_STRUCTURED_CHARS
 
     /** 首次预览时才创建 JCEF；环境不支持时返回 null。 */
     private fun ensureHtmlBrowser(): Any? {
@@ -1663,12 +1772,15 @@ internal class DebugResultView(
     private fun currentText(): String = when (currentCard) {
         // 预览卡片没有编辑器：复制/工具栏按原始 HTML 源码处理
         CARD_HTML -> htmlSource.orEmpty()
+        // 表格视图没有文本编辑器：复制仍给原始 JSON 正文
+        CARD_TABLE -> jsonField.text
         else -> cardField(currentCard)?.text.orEmpty()
     }
 
     /** 只判断文档长度，避免 action 每次更新都复制整段正文。 */
     private fun hasText(): Boolean = when (currentCard) {
         CARD_HTML -> !htmlSource.isNullOrEmpty()
+        CARD_TABLE -> jsonField.document.textLength > 0
         else -> (cardField(currentCard)?.document?.textLength ?: 0) > 0
     }
 
@@ -1704,9 +1816,9 @@ internal class DebugResultView(
      * Reformat Code 同一套实现；缩进、换行、注释排版都遵循 IDE 代码风格。
      * 平台对带注释与不完整 JSON 同样有效，格式化后重建折叠区。
      */
-    private fun formatWithPlatform(psiFile: PsiFile) {
-        val field = cardField(currentCard) ?: return
-        val document = field.document
+    private fun formatWithPlatform(psiFile: PsiFile, field: EditorTextField? = cardField(currentCard)) {
+        val target = field ?: return
+        val document = target.document
         if (document.textLength == 0 || document.textLength > MAX_STRUCTURED_CHARS) {
             return
         }
@@ -1727,9 +1839,9 @@ internal class DebugResultView(
         }
         // 单行显示下格式化恢复的多行立即压回一行，工具栏开关与正文保持一致
         if (singleLine) {
-            field.setText(toSingleLine(formatted))
+            target.setText(toSingleLine(formatted))
         }
-        scheduleFoldRegions(field.getEditor(false), languageOfCard(currentCard))
+        scheduleFoldRegions(target.getEditor(false), languageOfField(target))
     }
 
     private fun copyResult() {
@@ -1782,6 +1894,23 @@ internal class DebugResultView(
     internal fun foldRegionCountForTest(): Int = foldRegionCount()
 
     internal fun jsonModeForTest(): Boolean = currentCard == CARD_JSON
+
+    /** 当前结果是否停留在 JSON 表格视图。 */
+    internal fun tableModeForTest(): Boolean = currentCard == CARD_TABLE
+
+    /** JSON 表格入口是否可用（只有 JSON 结果）。 */
+    internal fun tableAvailableForTest(): Boolean = tableAvailable()
+
+    /** 模拟点击工具栏的表格开关。 */
+    internal fun toggleTableForTest() {
+        if (currentCard == CARD_TABLE) showJsonSource() else showTable()
+    }
+
+    /** 表格卡片；表头/行数据与只读属性都从它断言。 */
+    internal fun tablePanelForTest(): JsonTablePanel = tablePanel
+
+    /** 元信息行背景：应为动态主题色，亮色主题下不能是编辑器深色底。 */
+    internal fun metaBackgroundForTest(): Color = metaPanel.background
 
     /** 当前结果是否使用 XML 源码编辑器。 */
     internal fun xmlModeForTest(): Boolean = currentCard == CARD_XML
@@ -2001,6 +2130,16 @@ internal class DebugResultView(
         return (rendered as? JComponent)?.getInsets(Insets(0, 0, 0, 0))?.right ?: -1
     }
 
+    /** 折叠显示（当前类型文字）的背景：应为主题动态色，不能是编辑器背景或旧主题缓存色。 */
+    internal fun kindFoldedBackgroundForTest(): Color? {
+        val option = kindCombo.selectedItem as? KindOption ?: KindOption(null)
+        val rendered = kindRenderer.getListCellRendererComponent(JList(), option, -1, false, false)
+        return (rendered as? JComponent)?.background
+    }
+
+    /** 数据类型下拉自身的背景色；用于校验它不跟随编辑器配色方案。 */
+    internal fun kindComboBackgroundForTest(): Color = kindCombo.background
+
     /** 布局后数据类型下拉是否贴住元信息行右缘（箭头不再占位）。 */
     internal fun kindComboFlushRightForTest(): Boolean {
         val area = (metaPanel.layout as? BorderLayout)
@@ -2200,6 +2339,9 @@ internal class DebugResultView(
                 if (index < 0) {
                     // 折叠显示铺满整个下拉宽度，右对齐才能让文字贴住元信息行右缘
                     horizontalAlignment = SwingConstants.RIGHT
+                    // 不透明主题底色：避免 ComboBox UI 用旧主题色填充出黑块
+                    isOpaque = true
+                    background = JBColor.PanelBackground
                 } else if (list != null) {
                     // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
                     isOpaque = true
@@ -2323,6 +2465,7 @@ internal class DebugResultView(
         private const val CARD_HTML_SOURCE = "html-source"
         private const val CARD_PLAIN = "plain"
         private const val CARD_HTML = "html"
+        private const val CARD_TABLE = "table"
         private const val CARD_LOADING = "loading"
         private const val JSON_FILE_NAME = "lucky-result.json"
         private const val XML_FILE_NAME = "lucky-result.xml"
@@ -2469,6 +2612,43 @@ private object SingleLineIcon : Icon {
             g2.drawLine(arrowEnd - JBUI.scale(2), centerY + JBUI.scale(2), arrowEnd, centerY)
             // 右侧一条长线：合并后的一行
             g2.drawLine(x + JBUI.scale(10), centerY, x + JBUI.scale(15), centerY)
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * 表格视图图标：外框、表头分隔线与网格线组成 16x16 的表格。
+ */
+private object TableIcon : Icon {
+    private val FOREGROUND = JBColor(Color(0x6C707E), Color(0xA8A8A8))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.color = FOREGROUND
+            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            val left = x + JBUI.scale(2)
+            val right = x + JBUI.scale(14)
+            val top = y + JBUI.scale(3)
+            val bottom = y + JBUI.scale(13)
+            // 外框
+            g2.drawRoundRect(left, top, right - left, bottom - top, JBUI.scale(2), JBUI.scale(2))
+            // 表头分隔线
+            val headerY = top + JBUI.scale(3)
+            g2.drawLine(left, headerY, right, headerY)
+            // 列分隔线：从表头一直落到下边框
+            val midX = (left + right) / 2
+            g2.drawLine(midX, headerY, midX, bottom)
+            // 数据行分隔线
+            val rowY = headerY + (bottom - headerY) / 2
+            g2.drawLine(left, rowY, right, rowY)
         } finally {
             g2.dispose()
         }

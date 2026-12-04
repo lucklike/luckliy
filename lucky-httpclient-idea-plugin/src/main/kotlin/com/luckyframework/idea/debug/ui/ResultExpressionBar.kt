@@ -202,7 +202,8 @@ internal class ResultExpressionBar(
 
         init {
             isOpaque = false
-            background = editorBackground()
+            // 动态主题色：编辑器配色可能独立于 UI 主题，亮色下不能用编辑器背景
+            background = JBColor.PanelBackground
             border = shellPadding
             addMouseListener(object : MouseAdapter() {
                 override fun mousePressed(event: MouseEvent) = requestInputFocus()
@@ -245,7 +246,7 @@ internal class ResultExpressionBar(
 
     init {
         isOpaque = true
-        background = editorBackground()
+        background = JBColor.PanelBackground
         // 顶部留出与胶囊行的间距：胶囊行贴得太紧时会压住输入框的圆角上边框
         border = JBUI.Borders.empty(8, 8, 2, 6)
         isVisible = false
@@ -734,10 +735,6 @@ internal class ResultExpressionBar(
             }
         )
     }
-
-    private fun editorBackground(): Color = runCatching {
-        EditorColorsManager.getInstance().globalScheme.defaultBackground
-    }.getOrDefault(UIUtil.getPanelBackground())
 
     private companion object {
         const val FILE_PREFIX = "lucky-result-expression-"

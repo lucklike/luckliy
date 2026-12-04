@@ -390,15 +390,20 @@ class DebugNavigatorPanel(
     @Volatile
     private var webServerHint: String? = null
 
-    /** 参数表单：背景取编辑器 scheme，与 Result/Logs 的正文一致。 */
+    /**
+     * 参数表单：背景跟随 IDE 主题的面板色。
+     *
+     * 不能用编辑器 scheme 背景：编辑器配色可以独立于 UI 主题（亮色 UI + 深色编辑器
+     * 方案），面板会整块变黑；[JBColor.PanelBackground] 是动态色，主题切换后自动刷新。
+     */
     private val parameterPanel = JPanel(GridBagLayout()).apply {
         isOpaque = true
-        background = editorBackground()
+        background = JBColor.PanelBackground
     }
 
     private val parameterScroll = JBScrollPane(parameterPanel).apply {
         viewport.isOpaque = true
-        viewport.background = editorBackground()
+        viewport.background = JBColor.PanelBackground
     }
 
     /** JSON 折叠构建器；无状态，整个面板复用一个实例。 */
@@ -1647,6 +1652,9 @@ class DebugNavigatorPanel(
 
     /** 参数表单内容的自然高度；验证默认高度按行数收敛。 */
     internal fun parameterContentHeightForTest(): Int = parameterPanel.preferredSize.height
+
+    /** 参数表单背景：应为动态主题色，亮色主题下不能是编辑器深色底。 */
+    internal fun parameterBackgroundForTest(): Color = parameterPanel.background
 
     /** 参数表单当前渲染的总行数；验证截断判断。 */
     internal fun parameterRowCountForTest(): Int = parameterRowCount
@@ -3591,11 +3599,6 @@ class DebugNavigatorPanel(
         UIUtil.getLabelFont().deriveFont(Font.PLAIN, scheme.editorFontSize.toFloat())
     }.getOrDefault(UIUtil.getLabelFont())
 
-    /** 参数区背景：与 Result/Logs 编辑器同一 scheme 背景。 */
-    private fun editorBackground(): Color = runCatching {
-        EditorColorsManager.getInstance().globalScheme.defaultBackground
-    }.getOrDefault(UIUtil.getPanelBackground())
-
     /** 输入控件统一用中文安全的 UI 字体；容器向下递归，文件选择按钮等一并生效。 */
     private fun applyInputFont(component: Component) {
         component.font = inputFont()
@@ -3603,6 +3606,11 @@ class DebugNavigatorPanel(
             component.components.forEach { applyInputFont(it) }
         }
     }
+
+    /** 顶部方法展示条底色：绘制时取当前编辑器 scheme，配色方案切换后无需重建组件。 */
+    private fun editorBackground(): Color = runCatching {
+        EditorColorsManager.getInstance().globalScheme.defaultBackground
+    }.getOrDefault(UIUtil.getPanelBackground())
 
     override fun dispose() {
         disposed = true

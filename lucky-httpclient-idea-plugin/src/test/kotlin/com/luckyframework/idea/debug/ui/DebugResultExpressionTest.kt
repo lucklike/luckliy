@@ -3,6 +3,8 @@ package com.luckyframework.idea.debug.ui
 import com.google.gson.JsonParser
 import com.intellij.codeInsight.completion.CodeCompletionHandlerBase
 import com.intellij.codeInsight.completion.CompletionType
+import com.intellij.codeInsight.lookup.LookupElement
+import com.intellij.codeInsight.lookup.LookupElementPresentation
 import com.intellij.codeInsight.lookup.LookupManager
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
@@ -787,10 +789,10 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
             "多字段去重仍返回集合",
             model.resolve("records.distinct('id', 'projectName')") is ResultJsonModel.ArrayNode
         )
-        assertTrue("分组结果是 Map", model.resolve("records.groupBy('projectName')") is ResultJsonModel.ObjectNode)
+        assertTrue("分组结果是 Map", model.resolve("records.groupBy('projectName')") is ResultJsonModel.MapNode)
         assertTrue(
             "多字段分组结果仍是 Map",
-            model.resolve("records.groupBy('id', 'projectName')") is ResultJsonModel.ObjectNode
+            model.resolve("records.groupBy('id', 'projectName')") is ResultJsonModel.MapNode
         )
         assertEquals(ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
             model.resolve("records.join(',')"))
@@ -896,10 +898,291 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         assertTrue("Map 应补全 containsValue", "containsValue" in mapMethods)
         assertTrue("Map 应补全 jsonPath", "jsonPath" in mapMethods)
         assertTrue("Map 应补全 toJsonPretty", "toJsonPretty" in mapMethods)
-        assertTrue(
-            "jsonPath 的返回结构无法静态推断",
-            model.resolve("#root.jsonPath('$.records[0].id')") is ResultJsonModel.Unknown
+        assertEquals(
+            "jsonPath 应按字面量路径推导出具体类型",
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            model.resolve("#root.jsonPath('$.records[0].id')")
         )
+    }
+
+    fun `test map selection and projection treat this as map entry`() {
+        val model = ResultJsonModel.parse(json)!!
+
+        // 根对象在运行期是 Map：过滤保持 Map，投影的 #this 是 Map.Entry
+        assertTrue(
+            "Map 过滤后仍应是 Map",
+            model.resolve("#root.?[#this.key == 'records']") is ResultJsonModel.ObjectNode
+        )
+        val entries = model.resolve("#root.![#this]") as ResultJsonModel.ArrayNode
+        assertTrue("投影元素应是 Map.Entry", entries.element is ResultJsonModel.EntryNode)
+
+        // 过滤条件内的 #this 与投影一致，同样是 Map.Entry
+        val filterText = "#root.?[#this."
+        val filterSite = SpelCompletionAnalyzer().analyzeBare(filterText, filterText.length)!!
+        assertTrue(
+            "过滤条件内的 #this 也应是 Map.Entry",
+            model.resolveElement(filterSite.elementScopes) is ResultJsonModel.EntryNode
+        )
+
+        // #this.key 恒为 String，#this.value 是值的合并结构
+        val keys = model.resolve("#root.![#this.key]") as ResultJsonModel.ArrayNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            keys.element
+        )
+        val values = model.resolve("#root.![#this.value]") as ResultJsonModel.ArrayNode
+        assertTrue("records 字段值是数组", values.element is ResultJsonModel.ArrayNode)
+
+        // groupBy 单字段返回 Map<String, List<E>>：value 可继续投影到记录字段
+        val text = "records.groupBy('projectName').![#this."
+        val site = SpelCompletionAnalyzer().analyzeBare(text, text.length)!!
+        val element = model.resolveElement(site.elementScopes)
+        assertTrue("groupBy 的元素也应是 Map.Entry", element is ResultJsonModel.EntryNode)
+        val entry = element as ResultJsonModel.EntryNode
+        assertEquals(
+            "Map 的键恒为 String",
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            entry.key
+        )
+        val grouped = entry.value as ResultJsonModel.ArrayNode
+        assertTrue("groupBy 的值是原元素列表", grouped.element is ResultJsonModel.ObjectNode)
+
+        // #this.key/#this.value 成员解析
+        assertEquals(keys.element, model.resolve("#this.key", entry))
+        assertTrue(model.resolve("#this.value", entry) is ResultJsonModel.ArrayNode)
+    }
+
+    fun `test groupBy fields and entrySet keep map entry semantics`() {
+        val model = ResultJsonModel.parse(json)!!
+
+        // 多字段 groupBy 逐层嵌套 Map：内层投影的 #this 才是键值对
+        val nested = model.resolve("records.groupBy('projectName', 'id')") as ResultJsonModel.MapNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            nested.key
+        )
+        val inner = nested.value as ResultJsonModel.MapNode
+        assertTrue("第二层仍是 Map", inner.value is ResultJsonModel.ArrayNode)
+
+        val text = "records.groupBy('projectName', 'id').![#this.value.![#this."
+        val site = SpelCompletionAnalyzer().analyzeBare(text, text.length)!!
+        val element = model.resolveElement(site.elementScopes)
+        assertTrue("多字段分组内层元素应为 Map.Entry", element is ResultJsonModel.EntryNode)
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            (element as ResultJsonModel.EntryNode).key
+        )
+
+        // entrySet() 必须返回 Map.Entry，才能继续补全 key/value
+        val keys = model.resolve("#root.entrySet().![#this.key]") as ResultJsonModel.ArrayNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            keys.element
+        )
+        val values = model.resolve("#root.entrySet().![#this.value]") as ResultJsonModel.ArrayNode
+        assertTrue("根 Map 的值是 records 数组的合并结构", values.element is ResultJsonModel.ArrayNode)
+        val entry = model.resolve("#root.entrySet()[0]") as ResultJsonModel.EntryNode
+        val entryMethods = ResultJsonModel.methodsOf(entry).map { it.name }
+        assertTrue("Entry 应提供 getKey", "getKey" in entryMethods)
+        assertTrue("Entry 应提供 getValue", "getValue" in entryMethods)
+        assertFalse("Entry 不应提供 Map 的 get", "get" in entryMethods)
+    }
+
+    fun `test nested arrays and map in map keep this semantics`() {
+        val model = ResultJsonModel.parse(
+            """
+            {
+              "matrix": [[{"id": 1}]],
+              "groups": {
+                "a": {"x": {"y": 1}},
+                "b": {"x": {"y": 2}}
+              }
+            }
+            """.trimIndent()
+        )!!
+
+        // 嵌套数组：外层投影的 #this 是内层数组，内层投影的 #this 才是对象元素
+        val matrix = model.resolve("#root.matrix.![#this.![#this.id]]") as ResultJsonModel.ArrayNode
+        val rows = matrix.element as ResultJsonModel.ArrayNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            rows.element
+        )
+
+        // Map 套 Map：外层 #this.value 是内层 Map，继续投影得到内层 Entry
+        val values = model.resolve("#root.groups.![#this.value.x.y]") as ResultJsonModel.ArrayNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            values.element
+        )
+        val text = "#root.groups.![#this.value.x.![#this."
+        val site = SpelCompletionAnalyzer().analyzeBare(text, text.length)!!
+        val element = model.resolveElement(site.elementScopes)
+        assertTrue("内层 Map 的元素应为 Map.Entry", element is ResultJsonModel.EntryNode)
+        val entry = element as ResultJsonModel.EntryNode
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING)),
+            entry.key
+        )
+        assertEquals(
+            ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER)),
+            entry.value
+        )
+    }
+
+    fun `test builtin methods infer result types from arguments`() {
+        val model = ResultJsonModel.parse(json)!!
+        val number = ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NUMBER))
+        val string = ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.STRING))
+        val nullNode = ResultJsonModel.ScalarNode(setOf(ResultJsonModel.ScalarKind.NULL))
+
+        // jsonPath：按字面量路径在接收者结构上导航，而不是一律返回 Object
+        assertEquals(number, model.resolve("#root.jsonPath('$.records[0].id')"))
+        assertEquals(string, model.resolve("#root.jsonPath('$.records[0].projectName')"))
+        assertEquals(number, model.resolve("#root.jsonPath(\"$.records[1].id\")"))
+        assertTrue(
+            "路径指向数组时应返回 List",
+            model.resolve("#root.jsonPath('$.records')") is ResultJsonModel.ArrayNode
+        )
+        assertTrue(
+            "路径指向对象时应保留字段结构",
+            model.resolve("#root.jsonPath('$.records[0]')") is ResultJsonModel.ObjectNode
+        )
+        assertEquals(
+            "路径缺失时运行期返回 null",
+            nullNode,
+            model.resolve("#root.jsonPath('$.missing')")
+        )
+        assertEquals(number, model.resolve("records.jsonPath('[0].id')"))
+
+        // fromJson：字符串字面量按 JSON 解析出具体结构
+        assertEquals(number, model.resolve("'{\"id\":1}'.fromJson().id"))
+        assertTrue(
+            "fromJson 应解析出嵌套数组",
+            model.resolve("'{\"id\":1,\"tags\":[\"a\"]}'.fromJson().tags") is ResultJsonModel.ArrayNode
+        )
+        assertEquals(
+            "纯文本在 lenient 模式下仍解析为字符串",
+            string,
+            model.resolve("'abc'.fromJson()")
+        )
+        assertTrue(
+            "非法 JSON 无法推导",
+            model.resolve("'{invalid'.fromJson()") is ResultJsonModel.Unknown
+        )
+        assertTrue(
+            "普通字符串字段内容未知，不能假定是 JSON",
+            model.resolve("#root.records[0].projectName.fromJson()") is ResultJsonModel.Unknown
+        )
+        assertTrue(
+            "普通字符串字段的 jsonPath 同样无法推导",
+            model.resolve("#root.records[0].projectName.jsonPath('$.a')") is ResultJsonModel.Unknown
+        )
+
+        // get/getOrDefault：按字面量 key 取具体字段或默认值
+        assertTrue(
+            "get('records') 应返回数组",
+            model.resolve("#root.get('records')") is ResultJsonModel.ArrayNode
+        )
+        assertEquals(nullNode, model.resolve("#root.get('missing')"))
+        assertEquals(number, model.resolve("#root.getOrDefault('missing', 0)"))
+        assertTrue(
+            "默认值决定 getOrDefault 的回退结构",
+            model.resolve("#root.getOrDefault('missing', {a: 1})") is ResultJsonModel.ObjectNode
+        )
+        assertTrue(
+            "数组 get(int) 仍返回元素",
+            model.resolve("records.get(0)") is ResultJsonModel.ObjectNode
+        )
+
+        // union：合并两侧集合的元素结构
+        val union = model.resolve("records.union(records.?[id > 6])")
+        assertTrue("union 仍返回集合", union is ResultJsonModel.ArrayNode)
+        assertTrue(
+            "union 的元素结构来自两侧集合",
+            (union as ResultJsonModel.ArrayNode).element is ResultJsonModel.ObjectNode
+        )
+        assertTrue(
+            "实参不是集合时保持接收者结构",
+            model.resolve("records.union('abc')") is ResultJsonModel.ArrayNode
+        )
+    }
+
+    fun `test map entry this offers key and value completion`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            replaceInput(editor!!, "#root.![#this.")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("Map.Entry 的成员补全应弹出", lookup)
+            val strings = lookup!!.items.map { it.lookupString }
+            assertTrue("应补全 key，实际：$strings", "key" in strings)
+            assertTrue("应补全 value，实际：$strings", "value" in strings)
+            assertFalse("Entry 不应出现 Map 的 get，实际：$strings", "get" in strings)
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test groupBy value element offers record fields`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            replaceInput(editor!!, "records.groupBy('projectName').![#this.value.![#this.")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("groupBy 值的元素补全应弹出", lookup)
+            val strings = lookup!!.items.map { it.lookupString }
+            assertTrue("应补全记录字段 id，实际：$strings", "id" in strings)
+            assertTrue("应补全记录字段 projectName，实际：$strings", "projectName" in strings)
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test groupBy entry value shows list type`() {
+        val view = createView(FakeEvaluator())
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait { view.toggleExpressionBarForTest() }
+            val editor = view.ensureExpressionEditorForTest()
+            assertNotNull("表达式编辑器应已创建", editor)
+            // 与截图一致：groupBy 后的 Entry 直接用于内联 Map，value 应是原始记录列表
+            replaceInput(editor!!, "records.groupBy('id').![{id:#this.key, count:#this.v")
+            ApplicationManager.getApplication().invokeAndWait {
+                editor.caretModel.moveToOffset(editor.document.textLength)
+                CodeCompletionHandlerBase(CompletionType.BASIC).invokeCompletion(project, editor)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val lookup = LookupManager.getActiveLookup(editor)
+            assertNotNull("Entry 的成员补全应弹出", lookup)
+            val value = lookup!!.items.firstOrNull { it.lookupString == "value" }
+            assertNotNull("应补全 value，实际：${lookup.items.map { it.lookupString }}", value)
+            assertEquals("groupBy 的 value 是记录列表", "List", value!!.typeText())
+            val getValue = lookup.items.firstOrNull { it.lookupString == "getValue" }
+            assertNotNull("应补全 getValue", getValue)
+            assertEquals("getValue() 的返回类型也是记录列表", "List", getValue!!.typeText())
+            ApplicationManager.getApplication().invokeAndWait { LookupManager.hideActiveLookup(project) }
+        } finally {
+            disposeView(view)
+        }
     }
 
     fun `test type parenthesis and type reference are recognized`() {
@@ -1093,6 +1376,13 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
     }
 
     private fun highlighterCount(editor: Editor): Int = editor.markupModel.allHighlighters.size
+
+    /** 按默认样式渲染候选的返回类型文本。 */
+    private fun LookupElement.typeText(): String {
+        val presentation = LookupElementPresentation()
+        renderElement(presentation)
+        return presentation.typeText ?: ""
+    }
 
     private fun assertJsonEquals(expected: String, actual: String) {
         assertEquals(JsonParser.parseString(expected), JsonParser.parseString(actual))

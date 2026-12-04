@@ -14,6 +14,7 @@ import com.luckyframework.idea.spel.component.LuckyComponentIconRefresher
 import com.luckyframework.idea.spel.component.LuckyComponentLookupListener
 import com.luckyframework.idea.spel.documentation.SpelLookupDocumentationBridge
 import com.luckyframework.idea.spel.environment.SpringEnvironmentService
+import com.luckyframework.idea.ui.ThemedToolTips
 
 /**
  * 项目启动后初始化激活状态，并在模块根变更时刷新缓存。
@@ -26,6 +27,8 @@ import com.luckyframework.idea.spel.environment.SpringEnvironmentService
 class LuckyHttpClientProjectActivity : ProjectActivity {
 
     override suspend fun execute(project: Project) {
+        // 悬停提示框跟随主题：新 UI 在亮色主题下默认仍是深色 tooltip
+        ApplicationManager.getApplication().invokeLater { ThemedToolTips.install() }
         val presence = LuckyHttpClientPresence.getInstance(project)
         presence.invalidate()
         val environment = SpringEnvironmentService.getInstance(project)

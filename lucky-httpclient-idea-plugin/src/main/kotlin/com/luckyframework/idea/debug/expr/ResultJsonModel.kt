@@ -16,11 +16,43 @@ import com.luckyframework.idea.spel.lexer.SpelElementScope
  */
 class ResultJsonModel private constructor(private val rootNode: Node) {
 
-    /** 结构节点；只保留补全需要的三类形状。 */
+    /** 结构节点；只保留补全需要的形状。 */
     sealed interface Node
 
     /** JSON 对象：字段名 → 字段值。 */
     data class ObjectNode(val fields: Map<String, Node>) : Node
+
+    /**
+     * JSON 对象的 Map 条目（选择/投影中的 `#this`）。
+     *
+     * Gson 解析出的 JSON 对象运行期是 Map：`.?[]`/`.![]` 的当前元素是
+     * `Map.Entry`，`key` 恒为 String，`value` 是各字段值的合并结构。
+     */
+    data class EntryNode(
+        val key: Node = ScalarNode(setOf(ScalarKind.STRING)),
+        val value: Node = Unknown
+    ) : Node
+
+    /**
+     * 键值结构已知、但具体键名未知的 Map（`groupBy`/`countBy` 的返回）。
+     *
+     * 与 [ObjectNode] 的区别只在于没有具体字段：运行期同样是 Map，
+     * 选择/投影的 `#this` 同样是 `Map.Entry`。`groupBy` 单字段的值是
+     * 原数组元素列表，多字段则逐层嵌套 Map。
+     */
+    data class MapNode(
+        val key: Node = ScalarNode(setOf(ScalarKind.STRING)),
+        val value: Node = Unknown
+    ) : Node
+
+    /**
+     * 表达式里的字符串字面量，保留原始内容。
+     *
+     * 运行期仍是 `String`；保留内容只是为了让 `fromJson()`、`jsonPath()`
+     * 这类按字面量参数决定返回值的方法能推导出具体结构。
+     * JSON 结果里的字符串字段内容未知，仍用 [ScalarNode]。
+     */
+    data class StringLiteralNode(val value: String) : Node
 
     /** JSON 数组：元素合并后的结构；元素全为 null 时为 [ScalarNode] NULL。 */
     data class ArrayNode(val element: Node?) : Node
@@ -50,7 +82,12 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
     fun resolve(expression: String, element: Node? = null): Node? =
         Resolver(expression, element).resolve()
 
-    /** 选择/投影方括号内 `#this` 的元素节点：由外到内逐层解析接收者。 */
+    /**
+     * 选择/投影方括号内 `#this` 的元素节点：由外到内逐层解析接收者。
+     *
+     * 数组取元素，JSON 对象与结构已知的 Map 取 `Map.Entry`，与 Spring 的
+     * MapSelection/MapProjection 保持一致。
+     */
     fun resolveElement(scopes: List<SpelElementScope>): Node? {
         var element: Node? = null
         for (scope in scopes) {
@@ -117,10 +154,7 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             return when {
                 char == '#' -> hashVariable()
                 char == '{' -> inlineCollection()
-                char == '\'' || char == '"' -> {
-                    readString()
-                    ScalarNode(setOf(ScalarKind.STRING))
-                }
+                char == '\'' || char == '"' -> StringLiteralNode(readString())
 
                 char == '(' -> {
                     readBalanced('(', ')')
@@ -139,10 +173,14 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                         "null" -> ScalarNode(setOf(ScalarKind.NULL))
                         // SpEL 允许省略 `#root`：裸标识符按当前上下文（元素或根）的成员解析
                         else -> {
-                            if (text.getOrNull(offset) == '(') {
+                            val arguments = if (text.getOrNull(offset) == '(') {
                                 readBalanced('(', ')')
+                            } else {
+                                null
                             }
-                            memberNode(element ?: rootNode, word)
+                            methodNode(element ?: rootNode, word, arguments) { argument ->
+                                Resolver(argument, element).resolve()
+                            }
                         }
                     }
                 }
@@ -183,11 +221,15 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 return null
             }
             val name = text.substring(start, offset)
-            // 方法调用：参数不参与静态推断
-            if (text.getOrNull(offset) == '(') {
+            // 方法调用：字面量参数参与返回结构推导
+            val arguments = if (text.getOrNull(offset) == '(') {
                 readBalanced('(', ')')
+            } else {
+                null
             }
-            return memberNode(current, name)
+            return methodNode(current, name, arguments) { argument ->
+                Resolver(argument, element).resolve()
+            }
         }
 
         private fun index(): Node? {
@@ -200,7 +242,11 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 return (current as? ArrayNode)?.element
             }
             val name = unquote(key) ?: return null
-            return (current as? ObjectNode)?.fields?.get(name)
+            return when (val node = current) {
+                is ObjectNode -> node.fields[name]
+                is MapNode -> node.value
+                else -> null
+            }
         }
 
         private fun selection(marker: Char): Node? {
@@ -265,20 +311,25 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             }
         }
 
-        private fun readString() {
+        /** 读取字符串字面量并返回内容；转义字符取原字符，足够解析 JSON 与路径参数。 */
+        private fun readString(): String {
             val quote = text[offset]
             offset++
+            val content = StringBuilder()
             while (offset < text.length) {
                 val char = text[offset]
-                if (char == '\\') {
+                if (char == '\\' && offset + 1 < text.length) {
+                    content.append(text[offset + 1])
                     offset += 2
                     continue
                 }
                 offset++
                 if (char == quote) {
-                    return
+                    return content.toString()
                 }
+                content.append(char)
             }
+            return content.toString()
         }
 
         /** 从当前 [open] 读到配对的 [close]，返回内部文本并移动到 [close] 之后。 */
@@ -331,11 +382,15 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
         private val STRING_NODE = ScalarNode(setOf(ScalarKind.STRING))
         private val NUMBER_NODE = ScalarNode(setOf(ScalarKind.NUMBER))
         private val BOOLEAN_NODE = ScalarNode(setOf(ScalarKind.BOOLEAN))
+        private val NULL_NODE = ScalarNode(setOf(ScalarKind.NULL))
 
-        /** 节点支持的方法候选；对象是 Map，数组是 List，标量按运行时类型。 */
+        /** 节点支持的方法候选；对象/抽象 Map 是 Map，条目是 Map.Entry，数组是 List，标量按运行时类型。 */
         fun methodsOf(node: Node?): List<MethodMember> = when (node) {
             is ObjectNode -> objectMethods(node)
+            is MapNode -> mapNodeMethods(node)
+            is EntryNode -> entryMethods(node)
             is ArrayNode -> arrayMethods(node)
+            is StringLiteralNode -> scalarMethods(ScalarKind.STRING)
             is ScalarNode -> node.kinds
                 .flatMap { scalarMethods(it) }
                 .distinctBy { it.name to it.parameters }
@@ -353,15 +408,103 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             if (node is ObjectNode) {
                 node.fields[name]?.let { return it }
             }
+            // `Map.Entry` 的 `key`/`value` 按 JavaBean 属性直接取值的结构
+            if (node is EntryNode) {
+                when (name) {
+                    "key" -> return node.key
+                    "value" -> return node.value
+                }
+            }
             return methodsOf(node).firstOrNull { it.name == name }?.returns
         }
 
-        /** 选择/投影的接收者元素：数组取元素，对象按 Map 取值合并。 */
+        /**
+         * 方法调用的返回结构。
+         *
+         * 开箱方法按「接收者结构 + 实参」推导，而不是一律返回 Object：
+         * - `groupBy` 的层级由字段参数个数决定，`countBy` 为 `Map<String, Number>`；
+         * - `jsonPath(path)` 按路径在接收者结构上导航；
+         * - `fromJson()` 解析字符串字面量；
+         * - `get('field')`/`getOrDefault('field', default)` 取具体字段或默认值；
+         * - `union(other)` 合并两个集合的元素结构。
+         * 其余方法沿用 [memberNode]。
+         */
+        private fun methodNode(
+            target: Node?,
+            name: String,
+            arguments: String?,
+            resolveArgument: (String) -> Node?
+        ): Node? {
+            val node = target ?: return null
+            if (node is ArrayNode && name == "groupBy") {
+                val fields = arguments
+                    ?.let { splitTopLevel(it, ',').count { argument -> argument.isNotBlank() } }
+                    ?: 0
+                if (fields > 0) {
+                    var grouped: Node = ArrayNode(node.element)
+                    repeat(fields) {
+                        grouped = MapNode(STRING_NODE, grouped)
+                    }
+                    return grouped
+                }
+            }
+            if (node is ArrayNode && name == "countBy") {
+                return MapNode(STRING_NODE, NUMBER_NODE)
+            }
+            val args = arguments?.let { splitTopLevel(it, ',') } ?: emptyList()
+            val literal = args.firstOrNull()?.let(::stringLiteralValue)
+            when (name) {
+                "jsonPath" -> return literal?.let { jsonPathNode(node, it) } ?: Unknown
+
+                "fromJson" -> return if (node is StringLiteralNode) {
+                    parseJsonNode(node.value) ?: Unknown
+                } else {
+                    Unknown
+                }
+
+                "get", "getOrDefault" -> {
+                    val fallback = if (name == "getOrDefault") {
+                        args.getOrNull(1)?.let(resolveArgument)
+                    } else {
+                        null
+                    }
+                    if (node is ObjectNode) {
+                        if (literal != null) {
+                            return node.fields[literal] ?: fallback ?: NULL_NODE
+                        }
+                        return merge(node.fields.values.toList() + listOfNotNull(fallback))
+                    }
+                    if (node is MapNode && name == "getOrDefault") {
+                        return fallback?.let { merge(listOf(node.value, it)) } ?: node.value
+                    }
+                }
+
+                "union" -> if (node is ArrayNode) {
+                    val other = args.firstOrNull()?.let(resolveArgument)
+                    return if (other is ArrayNode) {
+                        ArrayNode(merge(listOfNotNull(node.element, other.element)))
+                    } else {
+                        node
+                    }
+                }
+            }
+            return memberNode(target, name)
+        }
+
+        /** 选择/投影的接收者元素：数组取元素，Map（对象或抽象 Map）取 `Map.Entry`。 */
         private fun elementOf(node: Node): Node? = when (node) {
             is ArrayNode -> node.element
-            is ObjectNode -> if (node.fields.isEmpty()) null else merge(node.fields.values.toList())
+            is ObjectNode -> mapEntryOf(node)
+            is MapNode -> EntryNode(node.key, node.value)
             else -> null
         }
+
+        /** Map 条目：键恒为 String，值取所有字段的合并结构（空 Map 时为未知）。 */
+        private fun mapEntryOf(map: ObjectNode): EntryNode =
+            EntryNode(
+                ScalarNode(setOf(ScalarKind.STRING)),
+                if (map.fields.isEmpty()) Unknown else merge(map.fields.values.toList())
+            )
 
         /** 解析结果 JSON；不是合法 JSON 时返回 null（调用方据此关闭补全模型）。 */
         fun parse(body: String): ResultJsonModel? {
@@ -465,12 +608,137 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             if (arrays.size == concrete.size) {
                 return ArrayNode(merge(arrays.mapNotNull { it.element }))
             }
-            val scalars = concrete.filterIsInstance<ScalarNode>()
-            if (scalars.size == concrete.size) {
-                return ScalarNode(scalars.flatMap { it.kinds }.toSet())
+            val entries = concrete.filterIsInstance<EntryNode>()
+            if (entries.size == concrete.size) {
+                return EntryNode(
+                    merge(entries.map { it.key }),
+                    merge(entries.map { it.value })
+                )
+            }
+            val maps = concrete.filterIsInstance<MapNode>()
+            if (maps.size == concrete.size) {
+                return MapNode(
+                    merge(maps.map { it.key }),
+                    merge(maps.map { it.value })
+                )
+            }
+            // 字符串字面量只是内容已知的 String，与普通字符串标量一起合并
+            val scalars = concrete.map { value ->
+                when (value) {
+                    is ScalarNode -> value
+                    is StringLiteralNode -> STRING_NODE
+                    else -> null
+                }
+            }
+            if (scalars.all { it != null }) {
+                return ScalarNode(scalars.filterNotNull().flatMap { it.kinds }.toSet())
             }
             // 混合结构（如 `[1, {...}]`）：取对象形状，够补全常用字段即可
             return concrete.firstOrNull { it is ObjectNode } ?: concrete.first()
+        }
+
+        /** 整个实参是字符串字面量时返回其内容；字段、变量、表达式返回 null。 */
+        private fun stringLiteralValue(argument: String): String? {
+            val trimmed = argument.trim()
+            if (trimmed.length < 2) {
+                return null
+            }
+            val quote = trimmed.first()
+            if ((quote != '\'' && quote != '"') || trimmed.last() != quote) {
+                return null
+            }
+            val body = trimmed.substring(1, trimmed.length - 1)
+            val content = StringBuilder(body.length)
+            var index = 0
+            while (index < body.length) {
+                val char = body[index]
+                if (char == '\\' && index + 1 < body.length) {
+                    content.append(body[index + 1])
+                    index += 2
+                    continue
+                }
+                if (char == quote) {
+                    return null
+                }
+                content.append(char)
+                index++
+            }
+            return content.toString()
+        }
+
+        /** 字符串字面量按 JSON 解析后的结构；非法 JSON 返回 null。 */
+        private fun parseJsonNode(text: String): Node? =
+            runCatching { JsonParser.parseString(text) }
+                .getOrNull()
+                ?.let { nodeOf(it, 0) }
+
+        /** 路径分词与运行期 `jsonPath()` 一致：`$` 前缀、`.name`、`['name']`、`[0]`。 */
+        private fun jsonPathTokens(path: String): List<Any>? {
+            val text = path.trim()
+            val tokens = ArrayList<Any>()
+            var index = if (text.startsWith("$")) 1 else 0
+            while (index < text.length) {
+                when (text[index]) {
+                    '.' -> index++
+                    '[' -> {
+                        val end = text.indexOf(']', index)
+                        if (end < 0) {
+                            return null
+                        }
+                        val raw = text.substring(index + 1, end).trim().trim('\'', '"')
+                        tokens += raw.toIntOrNull() ?: raw
+                        index = end + 1
+                    }
+
+                    else -> {
+                        val start = index
+                        while (index < text.length && text[index] != '.' && text[index] != '[') {
+                            index++
+                        }
+                        tokens += text.substring(start, index)
+                    }
+                }
+            }
+            return tokens
+        }
+
+        /**
+         * 在已知结构上按路径导航。
+         *
+         * 路径缺失（对象没有该字段、下标越界、类型不匹配）运行期返回 null，
+         * 这里给出 NULL 节点；接收者或路径无法静态确定时才返回 [Unknown]。
+         */
+        private fun jsonPathNode(target: Node, path: String): Node {
+            val tokens = jsonPathTokens(path) ?: return Unknown
+            var current: Node = when (target) {
+                // 字符串先按 JSON 解析，与运行期一致
+                is StringLiteralNode -> parseJsonNode(target.value) ?: return Unknown
+                // 普通字符串字段内容未知，可能是任意 JSON；其它标量只能取到自身
+                is ScalarNode -> if (ScalarKind.STRING in target.kinds) return Unknown else target
+                else -> target
+            }
+            for (token in tokens) {
+                val node = current
+                current = if (token is Int) {
+                    when (node) {
+                        is ArrayNode -> node.element ?: NULL_NODE
+                        is ObjectNode, is MapNode, is EntryNode,
+                        is ScalarNode, is StringLiteralNode -> NULL_NODE
+
+                        else -> return Unknown
+                    }
+                } else {
+                    when (node) {
+                        is ObjectNode -> node.fields[token as String] ?: NULL_NODE
+                        is MapNode -> node.value
+                        is ArrayNode, is EntryNode,
+                        is ScalarNode, is StringLiteralNode -> NULL_NODE
+
+                        else -> return Unknown
+                    }
+                }
+            }
+            return current
         }
 
         private fun mergeFields(objects: List<ObjectNode>): Map<String, Node> {
@@ -488,16 +756,26 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
 
         private fun objectMethods(node: ObjectNode): List<MethodMember> {
             val valuesNode = if (node.fields.isEmpty()) null else merge(node.fields.values.toList())
+            return mapMethods(STRING_NODE, valuesNode)
+        }
+
+        /** 结构已知的 Map：键值类型直接决定 `get`/`values`/`entrySet` 的返回结构。 */
+        private fun mapNodeMethods(node: MapNode): List<MethodMember> =
+            mapMethods(node.key, node.value)
+
+        /** Map 的成员：具体 JSON 对象与 `groupBy`/`countBy` 的抽象 Map 共用。 */
+        private fun mapMethods(key: Node, value: Node?): List<MethodMember> {
+            val entry = EntryNode(key, value ?: Unknown)
             return listOf(
                 MethodMember("size", "", NUMBER_NODE),
                 MethodMember("isEmpty", "", BOOLEAN_NODE),
-                MethodMember("get", "Object key", valuesNode),
+                MethodMember("get", "Object key", value),
                 MethodMember("containsKey", "Object key", BOOLEAN_NODE),
                 MethodMember("containsValue", "Object value", BOOLEAN_NODE),
-                MethodMember("keySet", "", ArrayNode(STRING_NODE)),
-                MethodMember("values", "", ArrayNode(valuesNode)),
-                MethodMember("entrySet", "", null),
-                MethodMember("getOrDefault", "Object key, Object defaultValue", valuesNode),
+                MethodMember("keySet", "", ArrayNode(key)),
+                MethodMember("values", "", ArrayNode(value)),
+                MethodMember("entrySet", "", ArrayNode(entry)),
+                MethodMember("getOrDefault", "Object key, Object defaultValue", value),
                 MethodMember("toJson", "", STRING_NODE),
                 MethodMember("toJsonPretty", "", STRING_NODE),
                 MethodMember("jsonPath", "String path", Unknown),
@@ -507,6 +785,20 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                 MethodMember("hashCode", "", NUMBER_NODE)
             )
         }
+
+        /**
+         * `Map.Entry` 的方法：与 SpEL 的属性访问保持一致。
+         *
+         * `key`/`value` 由 [memberNode] 按属性解析，这里补充显式的
+         * `getKey()`/`getValue()` 写法；不能出现 Map 的 `size()`/`get()`，
+         * 它们在 Entry 上运行期不可用。
+         */
+        private fun entryMethods(node: EntryNode): List<MethodMember> = listOf(
+            MethodMember("getKey", "", node.key),
+            MethodMember("getValue", "", node.value),
+            MethodMember("toString", "", STRING_NODE),
+            MethodMember("hashCode", "", NUMBER_NODE)
+        )
 
         /**
          * 数组在求值时是 Gson 解析出的 ArrayList，除 List 操作外还提供
@@ -534,7 +826,7 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             add(MethodMember("orderBy", "String... fields", node))
             add(MethodMember("orderByDesc", "String... fields", node))
             add(MethodMember("distinctBy", "String... fields", node))
-            add(MethodMember("groupBy", "String... fields", ObjectNode(emptyMap())))
+            add(MethodMember("groupBy", "String... fields", MapNode(STRING_NODE, ArrayNode(node.element))))
             add(MethodMember("first", "", node.element))
             add(MethodMember("last", "", node.element))
             add(MethodMember("reverse", "", node))
@@ -549,7 +841,7 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
             add(MethodMember("averageBy", "String field", NUMBER_NODE))
             add(MethodMember("maxBy", "String field", node.element))
             add(MethodMember("minBy", "String field", node.element))
-            add(MethodMember("countBy", "String field", ObjectNode(emptyMap())))
+            add(MethodMember("countBy", "String field", MapNode(STRING_NODE, NUMBER_NODE)))
             add(MethodMember("union", "Collection other", node))
             add(MethodMember("intersect", "Collection other", node))
             add(MethodMember("difference", "Collection other", node))

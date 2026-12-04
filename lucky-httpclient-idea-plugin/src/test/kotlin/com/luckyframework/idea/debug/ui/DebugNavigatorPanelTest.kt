@@ -23,6 +23,7 @@ import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.impl.ResolveScopeManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
@@ -79,6 +80,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         try {
             assertEquals(2, panel.inputRowCountForTest())
             assertTrue(panel.executeEnabledForTest())
+            // 参数区背景必须跟随 IDE 主题（亮色主题下不能是编辑器深色底）
+            assertTrue(panel.parameterBackgroundForTest() is JBColor)
         } finally {
             Disposer.dispose(panel)
         }
@@ -1099,6 +1102,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertEquals(
                 listOf(
                     "SpEL Expression",
+                    "Show as Table",
                     "Preview HTML",
                     "Show Field Comments",
                     "Format Result",

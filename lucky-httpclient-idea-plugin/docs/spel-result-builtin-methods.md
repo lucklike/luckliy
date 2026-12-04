@@ -6,6 +6,8 @@
 
 补全列表里还会出现 `List`、`Map`、`String`、`Number` 的原生方法（`size()`、`get()`、`substring()`、`intValue()` 等），本文只整理引擎额外提供的开箱方法。
 
+> 回归测试：本文示例逐条对应 `src/test/kotlin/com/luckyframework/idea/spel/evaluator/ResultBuiltinDocumentationTest.kt`；修改文档示例时应同步更新测试。
+
 ## 示例数据
 
 除特别说明外，示例基于以下结果 JSON：
@@ -27,6 +29,8 @@
 ```
 
 `number` 表示结果会自动还原成 `Int`、`Long`、`Double` 或 `BigInteger`；`Any?` 表示可能是任意 JSON 值或 `null`。
+
+> 时间示例中的 `timestamp` 指 `2026-12-03 16:45:00` 在当前系统默认时区下的毫秒时间戳。
 
 ---
 
@@ -130,9 +134,9 @@
 | `containsIgnoreCase(text)` | `String` 文本 | `Boolean` | `'Hello'.containsIgnoreCase('ELL')` → `true` | 忽略大小写包含 |
 | `startsWithIgnoreCase(prefix)` | `String` 前缀 | `Boolean` | `'Hello'.startsWithIgnoreCase('he')` → `true` | 忽略大小写前缀 |
 | `endsWithIgnoreCase(suffix)` | `String` 后缀 | `Boolean` | `'Hello'.endsWithIgnoreCase('LO')` → `true` | 忽略大小写后缀 |
-| `find(regex)` | `String` 正则 | `String?` | `'abc123def'.find('\\d+')` → `"123"` | 返回第一个匹配；无匹配为 `null` |
-| `findAll(regex)` | `String` 正则 | `List<String>` | `'a1b22c333'.findAll('\\d+')` → `["1", "22", "333"]` | 返回全部匹配 |
-| `extract(regex, group?)` | `String` 正则；`int` 捕获组，默认 `1` | `String?` | `'id=42'.extract('id=(\\d+)')` → `"42"` | 取第一个匹配的指定捕获组；无捕获组或 `group=0` 时取整个匹配 |
+| `find(regex)` | `String` 正则 | `String?` | `'abc123def'.find('\d+')` → `"123"` | 返回第一个匹配；无匹配为 `null` |
+| `findAll(regex)` | `String` 正则 | `List<String>` | `'a1b22c333'.findAll('\d+')` → `["1", "22", "333"]` | 返回全部匹配 |
+| `extract(regex, group?)` | `String` 正则；`int` 捕获组，默认 `1` | `String?` | `'id=42'.extract('id=(\d+)')` → `"42"` | 取第一个匹配的指定捕获组；无捕获组或 `group=0` 时取整个匹配 |
 | `isEmail()` | 无 | `Boolean` | `'dev@example.com'.isEmail()` → `true` | 常用邮箱格式校验 |
 | `isUrl()` | 无 | `Boolean` | `'https://example.com'.isUrl()` → `true` | `http`/`https`/`ftp` 地址校验 |
 | `substringBefore(delimiter)` | `String` 分隔符 | `String` | `'a-b-c'.substringBefore('-')` → `"a"` | 第一个分隔符之前的部分 |
@@ -142,7 +146,7 @@
 | `count(text)` | `String` 子串 | `Int` | `'banana'.count('an')` → `2` | 非重叠出现次数；空子串返回 `0` |
 | `truncate(maxLength)` | `int` 最大长度 | `String` | `'abcdef'.truncate(3)` → `"abc..."` | 超出长度时截断并追加 `...` |
 
-> 正则中的反斜杠在 SpEL 字符串里需要写成双反斜杠，例如 `'\\d+'`。
+> SpEL 字符串不处理反斜杠转义，正则直接写单反斜杠，例如 `'\d+'`。
 
 ### 2.3 类型转换与数字格式化
 
