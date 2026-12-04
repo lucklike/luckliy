@@ -7,10 +7,14 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.JBColor
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
+import java.awt.Dimension
 import java.awt.event.ActionEvent
+import java.awt.event.MouseEvent
+import java.awt.image.BufferedImage
 import javax.swing.JLabel
 import javax.swing.JMenuItem
 import javax.swing.JPopupMenu
@@ -303,6 +307,68 @@ class DebugResultTableTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test header icons support multi column sorting`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.PageResult",
+                    "json",
+                    """[{"id":2,"name":"b"},{"id":1,"name":"b"},{"id":1,"name":"a"}]""",
+                    3
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+
+                // 点击 id 列上三角：按数值升序（数字列不按字符串比较）
+                panel.sortByForTest(0, true)
+                assertEquals(
+                    listOf(listOf("1", "b"), listOf("1", "a"), listOf("2", "b")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf(0 to true), panel.sortKeysForTest())
+
+                // 再点 name 列上三角：追加为次级排序键
+                panel.sortByForTest(1, true)
+                assertEquals(
+                    listOf(listOf("1", "a"), listOf("1", "b"), listOf("2", "b")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf(0 to true, 1 to true), panel.sortKeysForTest())
+
+                // 已排序列改点下三角：更新为降序，其余键保持
+                panel.sortByForTest(0, false)
+                assertEquals(
+                    listOf(listOf("2", "b"), listOf("1", "a"), listOf("1", "b")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf(0 to false, 1 to true), panel.sortKeysForTest())
+
+                // 以相同方向再次点击：移除该列，只保留 id 降序
+                panel.sortByForTest(1, true)
+                assertEquals(
+                    listOf(listOf("2", "b"), listOf("1", "b"), listOf("1", "a")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf(0 to false), panel.sortKeysForTest())
+
+                // 移除最后一个键：恢复原始行序
+                panel.sortByForTest(0, false)
+                assertEquals(
+                    listOf(listOf("2", "b"), listOf("1", "b"), listOf("1", "a")),
+                    panel.rowsForTest()
+                )
+                assertEquals(emptyList<Pair<Int, Boolean>>(), panel.sortKeysForTest())
+
+                // 行号仍与行数对齐；排序后旧的选中状态已清空
+                assertEquals(listOf("1", "2", "3"), panel.rowNumbersForTest())
+                assertEquals(0, panel.tableForTest().selectedRowCount)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test copy selection follows the selected cell row or column`() {
         val view = createView()
         try {
@@ -441,6 +507,124 @@ class DebugResultTableTest : BasePlatformTestCase() {
                 assertEquals(listOf("Copy Cells"), menuTexts(menu))
                 clickMenuItem(menu, "Copy Cells")
                 assertEquals("5\ta\n15\tb", panel.lastCopiedTextForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test column filters narrow rows and combine with sorting`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.PageResult",
+                    "json",
+                    """[{"id":1,"name":"b"},{"id":2,"name":"a"},{"id":1,"name":"a"}]""",
+                    3
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+
+                // 模拟勾选 id=1：只保留两行，行号跟着重建
+                panel.applyColumnFilterForTest(0, setOf("1"))
+                assertEquals(
+                    listOf(listOf("1", "b"), listOf("1", "a")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf("1", "2"), panel.rowNumbersForTest())
+
+                // 在筛选结果内按 name 升序排序
+                panel.sortByForTest(1, true)
+                assertEquals(
+                    listOf(listOf("1", "a"), listOf("1", "b")),
+                    panel.rowsForTest()
+                )
+
+                // 两列筛选叠加：id=1 且 name=a
+                panel.applyColumnFilterForTest(1, setOf("a"))
+                assertEquals(listOf(listOf("1", "a")), panel.rowsForTest())
+
+                // 取消筛选：全部行恢复，排序仍保留
+                panel.applyColumnFilterForTest(0, null)
+                panel.applyColumnFilterForTest(1, null)
+                assertEquals(
+                    listOf(listOf("2", "a"), listOf("1", "a"), listOf("1", "b")),
+                    panel.rowsForTest()
+                )
+                assertEquals(listOf("1", "2", "3"), panel.rowNumbersForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test single header click keeps sort direction`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", """[{"id":2},{"id":1}]""", 2)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                val table = panel.tableForTest()
+                val header = table.tableHeader
+                header.size = Dimension(table.columnModel.totalColumnWidth, JBUI.scale(30))
+                val x = table.columnModel.getColumn(0).width - JBUI.scale(10)
+                val y = JBUI.scale(6)
+                val now = System.currentTimeMillis()
+                // 真实单击会依次派发 pressed 与 released：排序只能在按下时生效一次
+                header.dispatchEvent(
+                    MouseEvent(header, MouseEvent.MOUSE_PRESSED, now, 0, x, y, 1, false, MouseEvent.BUTTON1)
+                )
+                header.dispatchEvent(
+                    MouseEvent(header, MouseEvent.MOUSE_RELEASED, now, 0, x, y, 1, false, MouseEvent.BUTTON1)
+                )
+                assertEquals("单击后排序键必须保留", listOf(0 to true), panel.sortKeysForTest())
+                assertEquals(listOf(listOf("1"), listOf("2")), panel.rowsForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test header sort triangles are equally sized`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", """[{"id":1}]""", 1)
+                view.toggleTableForTest()
+                val table = view.tablePanelForTest().tableForTest()
+                val width = JBUI.scale(160)
+                val height = JBUI.scale(30)
+                val renderer = table.tableHeader.defaultRenderer
+                val component = renderer.getTableCellRendererComponent(
+                    table, table.getColumnName(0), false, false, 0, 0
+                )
+                component.setBounds(0, 0, width, height)
+                val image = BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB)
+                val g = image.createGraphics()
+                try {
+                    component.paint(g)
+                } finally {
+                    g.dispose()
+                }
+                val background = image.getRGB(1, 1)
+                val iconLeft = width - JBUI.scale(20)
+                val iconRight = width - JBUI.scale(6)
+                var upper = 0
+                var lower = 0
+                for (y in 0 until height / 2) {
+                    for (x in iconLeft until iconRight) {
+                        if (image.getRGB(x, y) != background) upper++
+                    }
+                }
+                for (y in height / 2 until height) {
+                    for (x in iconLeft until iconRight) {
+                        if (image.getRGB(x, y) != background) lower++
+                    }
+                }
+                assertTrue("上三角应有可见像素", upper > 0)
+                assertEquals("上下三角面积必须一致", upper, lower)
             }
         } finally {
             disposeView(view)

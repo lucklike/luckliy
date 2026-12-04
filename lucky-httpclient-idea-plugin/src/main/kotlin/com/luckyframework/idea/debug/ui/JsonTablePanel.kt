@@ -1,9 +1,17 @@
 package com.luckyframework.idea.debug.ui
 
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.ui.popup.JBPopup
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.ui.CheckBoxList
+import com.intellij.ui.CheckBoxListListener
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
+import com.intellij.ui.SearchTextField
+import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.table.TableView
 import com.intellij.util.ui.ColumnInfo
@@ -16,11 +24,16 @@ import java.awt.Component
 import java.awt.Dimension
 import java.awt.Font
 import java.awt.Graphics
+import java.awt.Graphics2D
+import java.awt.Point
+import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.geom.Path2D
+import javax.swing.JLabel
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
@@ -28,6 +41,7 @@ import javax.swing.JScrollPane
 import javax.swing.JTable
 import javax.swing.ListSelectionModel
 import javax.swing.SwingConstants
+import javax.swing.event.DocumentEvent
 import javax.swing.event.ListSelectionListener
 import javax.swing.table.DefaultTableCellRenderer
 
@@ -145,6 +159,18 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
         viewport.background = surface
     }
 
+    /** 多列排序键：按加入顺序依次比较，空列表表示按结果原始顺序展示。 */
+    private val sortKeys = mutableListOf<SortKey>()
+
+    /** 每列的筛选条件：列索引 -> 允许展示的值；不在 map 中表示该列不过滤。 */
+    private val columnFilters = mutableMapOf<Int, Set<String>>()
+
+    /** 结果原始行顺序：每次筛选/排序都从它出发。 */
+    private var originalItems: List<List<String>> = emptyList()
+
+    /** 当前打开的筛选弹窗：再次点击漏斗时先关掉旧弹窗。 */
+    private var filterPopup: JBPopup? = null
+
     init {
         isOpaque = true
         background = surface
@@ -169,12 +195,19 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
     fun showData(data: JsonTableData) {
         tableFont = selectTableFont(data)
         applyTableFont()
+        // 旧表头的筛选弹窗对应旧列/旧值，先关掉
+        filterPopup?.cancel()
+        filterPopup = null
         val columns = data.columns.mapIndexed { index, name -> valueColumn(name, index) }
         val model = ListTableModel<List<String>>(*columns.toTypedArray())
         model.items = data.rows
         table.setModelAndUpdateColumns(model)
         resizeColumns(data.rows)
         showRowNumbers(data.rows.size)
+        // 新结果的列结构可能变化：记录原始行序并清空筛选/排序
+        originalItems = data.rows.toList()
+        sortKeys.clear()
+        columnFilters.clear()
         // 新结果没有选中内容：清空选择来源，行号与表头回到普通状态
         clearSelection()
     }
@@ -249,6 +282,26 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
     /** 最近一次复制的内容：无头测试读不到系统剪贴板，用它断言复制结果。 */
     internal fun lastCopiedTextForTest(): String? = lastCopiedText
 
+    /** 模拟点击表头排序图标：点击上三角 ascending=true，下三角 false。 */
+    internal fun sortByForTest(column: Int, ascending: Boolean) = sortBy(column, ascending)
+
+    /** 当前排序键：按优先级排列的「列 + 是否升序」。 */
+    internal fun sortKeysForTest(): List<Pair<Int, Boolean>> =
+        sortKeys.map { it.column to it.ascending }
+
+    /** 模拟勾选某列的筛选值；null 表示取消该列筛选。 */
+    internal fun applyColumnFilterForTest(column: Int, values: Set<String>?) {
+        if (column !in 0 until table.columnCount) {
+            return
+        }
+        if (values == null) {
+            columnFilters.remove(column)
+        } else {
+            columnFilters[column] = values.toSet()
+        }
+        applyView()
+    }
+
     /** 模拟 Ctrl/Cmd+C：按当前选择复制。 */
     internal fun copySelectionForTest() = copySelection()
 
@@ -315,8 +368,9 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
     }
 
     /**
-     * 列宽按表头与内容估算：排版只采样前 [COLUMN_SAMPLE_ROWS] 行，
-     * 避免大列表在 EDT 上逐单元格计算字体宽度；超长内容横向滚动查看。
+     * 列宽按表头与内容估算：表头右侧要留出排序/筛选图标区，
+     * 排版只采样前 [COLUMN_SAMPLE_ROWS] 行，避免大列表在 EDT 上逐单元格计算字体宽度；
+     * 超长内容横向滚动查看。
      */
     private fun resizeColumns(rows: List<List<String>>) {
         for (index in 0 until table.columnCount) {
@@ -326,8 +380,11 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
                 val text = row.getOrElse(index) { "" }
                 width = maxOf(width, table.getFontMetrics(tableFont).stringWidth(text))
             }
-            table.columnModel.getColumn(index).preferredWidth =
-                (width + JBUI.scale(24)).coerceIn(JBUI.scale(40), JBUI.scale(480))
+            table.columnModel.getColumn(index).apply {
+                preferredWidth = (width + HEADER_BORDER_WIDTH).coerceIn(JBUI.scale(60), JBUI.scale(480))
+                // 不把列拖窄到图标区以下，否则表头只剩图标
+                minWidth = JBUI.scale(60)
+            }
         }
         table.revalidate()
         table.repaint()
@@ -395,11 +452,24 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
         })
         rowNumbers.addMouseListener(object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) = handleRowHeaderMouse(e)
-            override fun mouseReleased(e: MouseEvent) = handleRowHeaderMouse(e)
+
+            // 左键单击只在按下时处理一次，释放只补右键菜单
+            override fun mouseReleased(e: MouseEvent) {
+                if (e.isPopupTrigger) {
+                    handleRowHeaderMouse(e)
+                }
+            }
         })
         table.tableHeader.addMouseListener(object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) = handleHeaderMouse(e)
-            override fun mouseReleased(e: MouseEvent) = handleHeaderMouse(e)
+
+            // 左键单击只在按下时处理一次，释放只补右键菜单；
+            // 两处都处理会让一次单击触发两次排序切换（排序刚建立就被取消）
+            override fun mouseReleased(e: MouseEvent) {
+                if (e.isPopupTrigger) {
+                    handleHeaderMouse(e)
+                }
+            }
         })
     }
 
@@ -487,11 +557,234 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
         if (e.button != MouseEvent.BUTTON1) {
             return
         }
+        // 表头右端图标区：排序三角与筛选漏斗，点击不改变列的选中状态
+        when (headerHitAt(e.point, column)) {
+            HeaderHit.SORT_ASC -> {
+                sortBy(column, true)
+                return
+            }
+
+            HeaderHit.SORT_DESC -> {
+                sortBy(column, false)
+                return
+            }
+
+            HeaderHit.FILTER -> {
+                showFilterPopup(column)
+                return
+            }
+
+            HeaderHit.NONE -> Unit
+        }
         when {
             e.isControlDown || e.isMetaDown -> toggleColumn(column)
             e.isShiftDown && columnAnchor in 0 until table.columnCount -> selectColumnRange(columnAnchor, column)
             else -> selectColumn(column)
         }
+    }
+
+    /** 表头右端图标的命中判断：排序三角按上下半区分升/降序，漏斗在三角左侧。 */
+    private fun headerHitAt(point: Point, column: Int): HeaderHit {
+        var right = 0
+        for (index in 0..column) {
+            right += table.columnModel.getColumn(index).width
+        }
+        // 列宽被拖到图标区以下时不响应图标点击
+        if (table.columnModel.getColumn(column).width < HEADER_ICON_AREA_WIDTH + JBUI.scale(8)) {
+            return HeaderHit.NONE
+        }
+        if (point.x >= right - SORT_ICON_HIT_WIDTH) {
+            return if (point.y < table.tableHeader.height / 2) HeaderHit.SORT_ASC else HeaderHit.SORT_DESC
+        }
+        if (point.x >= right - HEADER_ICON_AREA_WIDTH) {
+            return HeaderHit.FILTER
+        }
+        return HeaderHit.NONE
+    }
+
+    /**
+     * 点击排序图标：点上三角按升序、点下三角按降序。
+     *
+     * 多列依次排序：新列追加为次级键；已排序列换方向则更新，
+     * 以相同方向再次点击则移除该列；全部移除后恢复原始行序。
+     */
+    private fun sortBy(column: Int, ascending: Boolean) {
+        if (column !in 0 until table.columnCount) {
+            return
+        }
+        val index = sortKeys.indexOfFirst { it.column == column }
+        when {
+            index < 0 -> sortKeys.add(SortKey(column, ascending))
+            sortKeys[index].ascending == ascending -> sortKeys.removeAt(index)
+            else -> sortKeys[index] = SortKey(column, ascending)
+        }
+        applyView()
+    }
+
+    /** 按当前筛选与排序重建视图：先过滤原始行，再按排序键排序。 */
+    private fun applyView() {
+        var items: List<List<String>> = originalItems.ifEmpty { table.listTableModel.items }
+        if (columnFilters.isNotEmpty()) {
+            items = items.filter { row ->
+                columnFilters.all { (column, allowed) ->
+                    row.getOrElse(column) { "" } in allowed
+                }
+            }
+        }
+        if (sortKeys.isNotEmpty()) {
+            val comparator = Comparator<List<String>> { left, right ->
+                for (key in sortKeys) {
+                    val result = compareCellValues(
+                        left.getOrElse(key.column) { "" },
+                        right.getOrElse(key.column) { "" }
+                    )
+                    if (result != 0) {
+                        return@Comparator if (key.ascending) result else -result
+                    }
+                }
+                0
+            }
+            items = items.sortedWith(comparator)
+        }
+        table.listTableModel.items = items.toMutableList()
+        // 行数与顺序都可能变化：行号重建，旧的选中位置不再对应原数据
+        showRowNumbers(items.size)
+        clearSelection()
+    }
+
+    /** 比较单元格：两边都是数字时按数值，否则按忽略大小写的文本；空值排最后。 */
+    private fun compareCellValues(left: String, right: String): Int {
+        val leftNumber = left.toBigDecimalOrNull()
+        val rightNumber = right.toBigDecimalOrNull()
+        if (leftNumber != null && rightNumber != null) {
+            return leftNumber.compareTo(rightNumber)
+        }
+        if (left.isEmpty() != right.isEmpty()) {
+            return if (left.isEmpty()) 1 else -1
+        }
+        return left.compareTo(right, ignoreCase = true)
+    }
+
+    /** 某列的取值分布：按首次出现顺序去重并计数。 */
+    private fun columnValueCounts(column: Int): Map<String, Int> {
+        val counts = LinkedHashMap<String, Int>()
+        for (row in originalItems) {
+            val value = row.getOrElse(column) { "" }
+            counts[value] = (counts[value] ?: 0) + 1
+        }
+        return counts
+    }
+
+    /**
+     * 弹出某列的本地筛选：平台 [SearchTextField] + [CheckBoxList]。
+     * 勾选变化立即过滤表格；搜索框只缩小候选值，不改变勾选状态。
+     */
+    private fun showFilterPopup(column: Int) {
+        val counts = columnValueCounts(column)
+        if (counts.isEmpty()) {
+            return
+        }
+        val allValues = counts.keys.toList()
+        val checked = columnFilters[column]?.toMutableSet() ?: allValues.toMutableSet()
+        val search = SearchTextField()
+        val valueList = CheckBoxList<String>()
+        // 列上没有任何筛选时全部值勾选，All 也应显示为选中
+        val selectAllBox = JBCheckBox("All").apply { isSelected = checked.containsAll(allValues) }
+
+        fun refreshValues() {
+            val keyword = search.text.trim()
+            val visible = if (keyword.isEmpty()) {
+                allValues
+            } else {
+                allValues.filter { it.contains(keyword, ignoreCase = true) }
+            }
+            valueList.setItems(visible) { value -> "$value    ${counts[value]}" }
+            for (value in visible) {
+                valueList.setItemSelected(value, value in checked)
+            }
+        }
+
+        fun setAllChecked(selected: Boolean) {
+            checked.clear()
+            if (selected) {
+                checked.addAll(allValues)
+                columnFilters.remove(column)
+            } else {
+                columnFilters[column] = emptySet()
+            }
+            refreshValues()
+            applyView()
+        }
+
+        valueList.setCheckBoxListListener(object : CheckBoxListListener {
+            override fun checkBoxSelectionChanged(itemIndex: Int, selected: Boolean) {
+                val value = valueList.getItemAt(itemIndex) ?: return
+                if (selected) {
+                    checked.add(value)
+                } else {
+                    checked.remove(value)
+                }
+                if (checked.containsAll(allValues)) {
+                    columnFilters.remove(column)
+                } else {
+                    columnFilters[column] = checked.toSet()
+                }
+                selectAllBox.isSelected = checked.containsAll(allValues)
+                applyView()
+            }
+        })
+        search.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                refreshValues()
+            }
+        })
+        refreshValues()
+
+        val title = JLabel("Filter for '${table.getColumnName(column)}'").apply {
+            font = UIUtil.getLabelFont().deriveFont(Font.BOLD)
+        }
+        val listHeader = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, 4, JBUI.scale(4), JBUI.scale(6))
+            selectAllBox.isOpaque = false
+            selectAllBox.addActionListener { setAllChecked(selectAllBox.isSelected) }
+            add(selectAllBox, BorderLayout.WEST)
+            add(JLabel("Count").apply {
+                foreground = UIUtil.getLabelDisabledForeground()
+            }, BorderLayout.EAST)
+        }
+        val top = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
+            isOpaque = false
+            add(title, BorderLayout.NORTH)
+            add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+                isOpaque = false
+                add(search, BorderLayout.NORTH)
+                add(listHeader, BorderLayout.SOUTH)
+            }, BorderLayout.CENTER)
+        }
+        val scroll = JBScrollPane(valueList).apply {
+            border = JBUI.Borders.customLine(JBColor.border())
+            preferredSize = Dimension(JBUI.scale(280), JBUI.scale(240))
+        }
+        val hint = JLabel("Select a checkbox to filter rows").apply {
+            foreground = UIUtil.getLabelDisabledForeground()
+        }
+        val content = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+            border = JBUI.Borders.empty(10)
+            add(top, BorderLayout.NORTH)
+            add(scroll, BorderLayout.CENTER)
+            add(hint, BorderLayout.SOUTH)
+        }
+        filterPopup?.cancel()
+        filterPopup = JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(content, search.textEditor)
+            .setRequestFocus(true)
+            .setFocusable(true)
+            .setResizable(false)
+            .setMovable(false)
+            .setCancelOnClickOutside(true)
+            .createPopup()
+        filterPopup?.showUnderneathOf(table.tableHeader)
     }
 
     /** 选中整行：行选择 + 全部列，单元格区域整体高亮；再次点击已选中的唯一行则取消。 */
@@ -752,10 +1045,14 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
     /**
      * 表头渲染：整条表头是一块纯色条带（与 IDE 结果表格同色）。
      *
-     * 不画单元格边框或竖线，也不渲染排序/过滤图标；行号列表头留空。
-     * 点击表头后整列处于选中状态，表头条带同时高亮。
+     * 右侧为排序图标：上下两个小三角，未排序时两个都是灰色；
+     * 升序时上三角高亮，降序时下三角高亮。点击图标区域只排序，
+     * 点击表头其余区域仍选中整列。
      */
     private inner class HeaderRenderer : DefaultTableCellRenderer() {
+        private var sortState = SortState.NONE
+        private var filterActive = false
+
         override fun getTableCellRendererComponent(
             table: JTable?,
             value: Any?,
@@ -779,12 +1076,81 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
                 foreground = JBColor.foreground()
                 background = headerBackground
             }
+            sortState = when (sortKeys.firstOrNull { it.column == column }?.ascending) {
+                null -> SortState.NONE
+                true -> SortState.ASC
+                false -> SortState.DESC
+            }
+            filterActive = columnFilters.containsKey(column)
             border = HEADER_BORDER
             horizontalAlignment = SwingConstants.LEFT
             toolTipText = null
             return this
         }
+
+        override fun paintComponent(g: Graphics) {
+            super.paintComponent(g)
+            // 列宽太窄时不画图标，避免图标叠到标题文字上
+            if (width < HEADER_ICON_AREA_WIDTH + JBUI.scale(8)) {
+                return
+            }
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                val active = foreground
+                val inactive = UIUtil.getLabelDisabledForeground()
+                val triangleWidth = JBUI.scale(10).toFloat()
+                val triangleHeight = JBUI.scale(5).toFloat()
+                val gap = JBUI.scale(2).toFloat()
+                val right = (width - JBUI.scale(6)).toFloat()
+                val left = right - triangleWidth
+                val centerX = (left + right) / 2f
+                val middleY = height / 2f
+
+                // 上下三角由同一个形状函数生成：底边宽、高严格一致，只翻转方向
+                fun triangle(vertexY: Float, baseY: Float): Path2D.Float =
+                    Path2D.Float().apply {
+                        moveTo(left, baseY)
+                        lineTo(right, baseY)
+                        lineTo(centerX, vertexY)
+                        closePath()
+                    }
+
+                // 上三角：升序
+                g2.color = if (sortState == SortState.ASC) active else inactive
+                g2.fill(triangle(middleY - gap - triangleHeight, middleY - gap))
+                // 下三角：降序，与上三角等大
+                g2.color = if (sortState == SortState.DESC) active else inactive
+                g2.fill(triangle(middleY + gap + triangleHeight, middleY + gap))
+
+                // 漏斗：位于排序三角左侧，筛选生效时在右下角加一个小圆点
+                val iconSize = JBUI.scale(16)
+                val filterX = (left - JBUI.scale(4) - iconSize).toInt()
+                val filterY = (height - iconSize) / 2
+                AllIcons.General.Filter.paintIcon(this, g2, filterX, filterY)
+                if (filterActive) {
+                    g2.color = JBColor.foreground()
+                    g2.fillOval(
+                        filterX + JBUI.scale(11),
+                        filterY + JBUI.scale(11),
+                        JBUI.scale(4),
+                        JBUI.scale(4)
+                    )
+                }
+            } finally {
+                g2.dispose()
+            }
+        }
     }
+
+    /** 表头排序状态：未排序、升序、降序。 */
+    private enum class SortState { NONE, ASC, DESC }
+
+    /** 表头右端图标的点击命中区域。 */
+    private enum class HeaderHit { SORT_ASC, SORT_DESC, FILTER, NONE }
+
+    /** 单个排序键：列索引 + 方向。 */
+    private data class SortKey(val column: Int, val ascending: Boolean)
 
     /** 选择来源：单元格、整行或整列；行号与表头的高亮只跟随对应来源。 */
     private enum class SelectionKind { NONE, CELL, ROW, COLUMN }
@@ -799,8 +1165,17 @@ internal class JsonTablePanel : JPanel(BorderLayout()) {
         /** 数据单元格的左右内边距。 */
         val CELL_BORDER = JBUI.Borders.empty(0, 8)
 
-        /** 表头单元格：左右内边距，不画列间竖线。 */
-        val HEADER_BORDER = JBUI.Borders.empty(0, 8)
+        /** 表头单元格：左内边距 + 右侧给排序/筛选图标留位，不画列间竖线。 */
+        val HEADER_BORDER = JBUI.Borders.empty(0, 8, 0, 42)
+
+        /** 列宽估算的左右留白：左侧文字内边距 + 右侧图标区。 */
+        val HEADER_BORDER_WIDTH = JBUI.scale(50)
+
+        /** 表头右端排序图标的点击命中宽度。 */
+        val SORT_ICON_HIT_WIDTH = JBUI.scale(20)
+
+        /** 表头右端图标区总宽度：筛选漏斗 + 排序三角。 */
+        val HEADER_ICON_AREA_WIDTH = JBUI.scale(40)
 
         /** 行号单元格：左右内边距 + 右侧分隔线。 */
         val ROW_NUMBER_BORDER = JBUI.Borders.compound(

@@ -84,8 +84,24 @@ internal class ResultExpressionBar(
     /** 每个表达式栏独立的虚拟文件名：补全按文件名取 `#root` 的 JSON 结构。 */
     private val fileName = "${FILE_PREFIX}${COUNTER.incrementAndGet()}.txt"
 
+    /**
+     * 表达式输入框背后的虚拟 PSI 文件。
+     *
+     * EditorTextField 的编辑器会被 daemon 当作活跃编辑器收集，创建高亮 pass
+     * 之前平台会断言文档已提交。默认创建的 LightVirtualFile 事件系统关闭，
+     * 文档改动不会被 PsiDocumentManager 提交，会一直留在未提交集合里，
+     * daemon 每轮检查都会在 `TextEditorBackgroundHighlighter.createPasses` 报
+     * 文档未提交的错误。这里显式开启事件系统，让文档像普通文件一样异步提交。
+     */
     private val psiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(fileName, PlainTextFileType.INSTANCE, "")
+        .createFileFromText(
+            fileName,
+            PlainTextFileType.INSTANCE,
+            "",
+            System.currentTimeMillis(),
+            true,
+            false
+        )
         .also { DebugJsonPsiCopySupport.bindOriginalFile(it) }
 
     /** 当前编辑器上的高亮；编辑器重建时替换。 */
