@@ -3,6 +3,7 @@ package com.luckyframework.idea.debug.ui
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentEvent
@@ -11,7 +12,9 @@ import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.text.StringUtil
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiFileFactory
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
@@ -93,16 +96,31 @@ internal class ResultExpressionBar(
      * daemon 每轮检查都会在 `TextEditorBackgroundHighlighter.createPasses` 报
      * 文档未提交的错误。这里显式开启事件系统，让文档像普通文件一样异步提交。
      */
-    private val psiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(
-            fileName,
-            PlainTextFileType.INSTANCE,
-            "",
-            System.currentTimeMillis(),
-            true,
-            false
-        )
-        .also { DebugJsonPsiCopySupport.bindOriginalFile(it) }
+    private val psiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
+        Computable {
+            PsiFileFactory.getInstance(project)
+                .createFileFromText(
+                    fileName,
+                    PlainTextFileType.INSTANCE,
+                    "",
+                    System.currentTimeMillis(),
+                    true,
+                    false
+                )
+                .also { DebugJsonPsiCopySupport.bindOriginalFile(it) }
+        }
+    )
+
+    /**
+     * 输入框背后的文档。
+     *
+     * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
+     * `InternalPsiVersioning.assertReadAccessOrVersionedEnvironment`）；
+     * 表达式栏在 EDT 上构建时没有读锁，必须先在读操作里取出文档再交给编辑器。
+     */
+    private val document: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { psiFile.viewProvider.document }
+    )
 
     /** 当前编辑器上的高亮；编辑器重建时替换。 */
     private var highlighter: ResultExpressionHighlighter? = null
@@ -138,7 +156,7 @@ internal class ResultExpressionBar(
     private val pillFont: Font = metaFont.deriveFont(Font.BOLD)
 
     private val inputField = object : EditorTextField(
-        psiFile.viewProvider.document,
+        document,
         project,
         PlainTextFileType.INSTANCE
     ) {

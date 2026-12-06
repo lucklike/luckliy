@@ -6,6 +6,8 @@ import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.vfs.JarFileSystem
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.JavaPsiFacade
+import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiClassType
@@ -40,6 +42,8 @@ import java.beans.Introspector
  * 对象参数会递归展开非静态字段（record 用 record component），列表记录元素结构，
  * 供表单直接生成子输入框、JSON 模式生成带注释的骨架；展开有深度与环检测，
  * JDK/Kotlin 内置类型不展开，避免把 LocalDate 的内部字段画到表单上。
+ * 同时递归检查 Jackson 创建入口，不能由 JSON 构造的参数/字段会把
+ * [DebugParameter.jsonCreatable] 置为 false，调试窗口据此默认使用 Java 代码。
  */
 class DebugParameterCollector(
     private val names: ParamNameResolver = ParamNameResolver()
@@ -69,7 +73,9 @@ class DebugParameterCollector(
                 // 方法参数允许用 Java 代码构造接口/抽象类实例
                 allowCode = true,
                 // 参数表单只展开可反序列化的字段，getter 计算属性不能填
-                includeGetters = false
+                includeGetters = false,
+                // 参数上的 JSR-380 约束在表单/JSON/Label 三种模式里本地校验
+                owner = parameter
             )
         }
     }
@@ -107,11 +113,27 @@ class DebugParameterCollector(
         depth: Int,
         required: Boolean,
         includeGetters: Boolean,
-        allowCode: Boolean = false
+        allowCode: Boolean = false,
+        owner: PsiModifierListOwner? = null
     ): DebugParameter {
         val enumClass = enumClassOf(type)
         val unsupported = unsupportedReasonOf(type)
         val kind = kindOf(type, enumClass, unsupported, allowCode)
+        val fields = if (kind == DebugParameterKind.OBJECT) {
+            fieldsOf(type, visited, depth, includeGetters)
+        } else {
+            emptyList()
+        }
+        val element = if (kind == DebugParameterKind.LIST) {
+            elementOf(type, visited, depth, includeGetters)
+        } else {
+            null
+        }
+        val mapValue = if (kind == DebugParameterKind.MAP) {
+            mapValueOf(type, visited, depth, includeGetters)
+        } else {
+            null
+        }
         return DebugParameter(
             index = index,
             name = name,
@@ -122,16 +144,11 @@ class DebugParameterCollector(
             required = required,
             unsupportedReason = unsupported,
             description = description,
-            fields = if (kind == DebugParameterKind.OBJECT) {
-                fieldsOf(type, visited, depth, includeGetters)
-            } else {
-                emptyList()
-            },
-            element = if (kind == DebugParameterKind.LIST) {
-                elementOf(type, visited, depth, includeGetters)
-            } else {
-                null
-            }
+            fields = fields,
+            element = element,
+            jsonCreatable = jsonCreatableOf(kind, type, fields, element, mapValue),
+            mapValue = mapValue,
+            validationRules = validationRulesOf(owner)
         )
     }
 
@@ -171,7 +188,8 @@ class DebugParameterCollector(
                     description = descriptionOf(component, paramDescription(recordDoc, component.name)),
                     visited = nestedVisited,
                     depth = depth + 1,
-                    includeGetters = includeGetters
+                    includeGetters = includeGetters,
+                    owner = component
                 )
             }
         }
@@ -196,7 +214,8 @@ class DebugParameterCollector(
                     description = descriptionOf(field, null),
                     visited = nestedVisited,
                     depth = depth + 1,
-                    includeGetters = includeGetters
+                    includeGetters = includeGetters,
+                    owner = field
                 )
             }
         if (!includeGetters) {
@@ -245,7 +264,8 @@ class DebugParameterCollector(
                 description = descriptionOf(method, null),
                 visited = visited,
                 depth = depth + 1,
-                includeGetters = true
+                includeGetters = true,
+                owner = method
             )
         }
         return properties
@@ -284,7 +304,8 @@ class DebugParameterCollector(
         description: String?,
         visited: Set<String>,
         depth: Int,
-        includeGetters: Boolean
+        includeGetters: Boolean,
+        owner: PsiModifierListOwner? = null
     ): DebugParameter = buildParameter(
         index = index,
         name = name,
@@ -293,7 +314,8 @@ class DebugParameterCollector(
         visited = visited,
         depth = depth,
         required = false,
-        includeGetters = includeGetters
+        includeGetters = includeGetters,
+        owner = owner
     )
 
     /** 列表元素结构；数组/可变参数取组件类型，容器取首个类型参数。 */
@@ -319,6 +341,111 @@ class DebugParameterCollector(
             required = false,
             includeGetters = includeGetters
         )
+    }
+
+    /** Map 值结构；取第二个类型参数，未参数化时返回 null。 */
+    private fun mapValueOf(
+        type: PsiType,
+        visited: Set<String>,
+        depth: Int,
+        includeGetters: Boolean
+    ): DebugParameter? {
+        val valueType = (type as? PsiClassType)?.parameters?.getOrNull(1) ?: return null
+        return buildParameter(
+            index = -1,
+            name = "value",
+            type = valueType,
+            description = null,
+            visited = visited,
+            depth = depth + 1,
+            required = false,
+            includeGetters = includeGetters
+        )
+    }
+
+    /**
+     * 能否由 JSON 反序列化出实例。
+     *
+     * 对象要求自身有 Jackson 创建入口且所有字段可解析；列表与 Map 还要看
+     * 元素/值结构。只有递归检查才能在上层对象里发现内层不可构造的类型，
+     * 避免默认进入 Json 模式后执行期才报错。
+     */
+    private fun jsonCreatableOf(
+        kind: DebugParameterKind,
+        type: PsiType,
+        fields: List<DebugParameter>,
+        element: DebugParameter?,
+        mapValue: DebugParameter?
+    ): Boolean = when (kind) {
+        DebugParameterKind.CODE, DebugParameterKind.UNSUPPORTED -> false
+        DebugParameterKind.OBJECT -> jsonInstantiable(type) && fields.all { it.jsonCreatable }
+        DebugParameterKind.LIST -> element?.jsonCreatable ?: true
+        DebugParameterKind.MAP -> mapValue?.jsonCreatable ?: true
+        else -> true
+    }
+
+    /**
+     * 具体类型是否有 Jackson 可用于创建实例的入口。
+     *
+     * 用户类型只有 record、带 @JsonDeserialize 自定义反序列化、无参构造或
+     * @JsonCreator 时才能由 JSON 构造；没有入口时只能改用 Java 代码。
+     * JDK/框架类型不展开字段，一律交给 Jackson 的转换器处理。
+     */
+    private fun jsonInstantiable(type: PsiType): Boolean {
+        val psiClass = (type as? PsiClassType)?.resolve() ?: return true
+        if (!isUserType(psiClass)) {
+            return true
+        }
+        if (psiClass.isRecord) {
+            return true
+        }
+        if (hasJsonDeserializer(psiClass)) {
+            return true
+        }
+        if (psiClass.isInterface || psiClass.hasModifierProperty(PsiModifier.ABSTRACT)) {
+            // 多态类型带 @JsonTypeInfo 时 Jackson 会按类型标识构造具体子类
+            return psiClass.modifierList?.annotations
+                ?.any { it.isNamed(JSON_TYPE_INFO_ANNOTATION) } == true
+        }
+        // 非静态内部类需要外部实例，Jackson 无法单独构造
+        if (psiClass.containingClass != null && !psiClass.hasModifierProperty(PsiModifier.STATIC)) {
+            return false
+        }
+        val constructors = psiClass.constructors
+        // 没有显式构造器时存在隐式无参构造
+        if (constructors.isEmpty()) {
+            return true
+        }
+        if (constructors.any { it.parameterList.parametersCount == 0 }) {
+            return true
+        }
+        if (constructors.any { hasJsonCreator(it) }) {
+            return true
+        }
+        return psiClass.methods.any {
+            it.hasModifierProperty(PsiModifier.STATIC) && hasJsonCreator(it)
+        }
+    }
+
+    /** 类级 @JsonDeserialize 指定了 using/builder 时，实例化交给自定义反序列化器。 */
+    private fun hasJsonDeserializer(psiClass: PsiClass): Boolean {
+        val annotation = psiClass.modifierList?.annotations
+            ?.firstOrNull { it.isNamed(JSON_DESERIALIZE_ANNOTATION) }
+            ?: return false
+        return annotation.findDeclaredAttributeValue("using") != null ||
+            annotation.findDeclaredAttributeValue("builder") != null
+    }
+
+    private fun hasJsonCreator(owner: PsiModifierListOwner): Boolean =
+        owner.modifierList?.annotations?.any { it.isNamed(JSON_CREATOR_ANNOTATION) } == true
+
+    /** 注解全限定名比对；未解析的注解按源码文本兜底（依赖库/测试夹具常见）。 */
+    private fun PsiAnnotation.isNamed(qualifiedName: String): Boolean {
+        if (this.qualifiedName == qualifiedName) {
+            return true
+        }
+        val text = nameReferenceElement?.text ?: return false
+        return text == qualifiedName || text == qualifiedName.substringAfterLast('.')
     }
 
     /** JDK/Kotlin 内置类型不展开字段：反序列化用的是转换器，不是字段名。 */
@@ -630,6 +757,46 @@ class DebugParameterCollector(
         else -> type.canonicalText.substringBefore('<')
     }
 
+    /**
+     * 参数/字段上的 Bean Validation 约束。
+     *
+     * 只收集插件能本地计算的常见约束；`@Valid` 级联由字段递归本身覆盖，
+     * 不需要单独建规则。可解析的注解只认 javax/jakarta 与 Hibernate
+     * Validator 三个命名空间，避免把同名业务注解误当成校验约束。
+     */
+    private fun validationRulesOf(owner: PsiModifierListOwner?): List<DebugValidationRule> {
+        val annotations = owner?.modifierList?.annotations ?: return emptyList()
+        return annotations.mapNotNull { annotation ->
+            val qualified = annotation.qualifiedName
+            val simple = qualified?.substringAfterLast('.')
+                ?: annotation.nameReferenceElement?.text?.substringAfterLast('.')
+                ?: return@mapNotNull null
+            if (qualified != null && VALIDATION_PACKAGES.none { qualified.startsWith(it) }) {
+                return@mapNotNull null
+            }
+            val kind = VALIDATION_ANNOTATIONS[simple] ?: return@mapNotNull null
+            val attributes = VALIDATION_ATTRIBUTES[kind].orEmpty()
+                .mapNotNull { name -> attributeValueOf(annotation, name)?.let { name to it } }
+                .toMap()
+            DebugValidationRule(kind, attributes)
+        }
+    }
+
+    /** 注解属性值：优先常量求值（支持负数/常量引用），取不到时退回源码文本。 */
+    private fun attributeValueOf(annotation: PsiAnnotation, name: String): String? {
+        val value = annotation.findAttributeValue(name) ?: return null
+        val evaluated = runCatching {
+            JavaPsiFacade.getInstance(value.project)
+                .constantEvaluationHelper
+                .computeConstantExpression(value)
+        }.getOrNull()
+        return when (evaluated) {
+            null -> value.text.removeSurrounding("\"")
+            is String -> evaluated
+            else -> evaluated.toString()
+        }
+    }
+
     private companion object {
         /** 字段递归深度上限：足够覆盖常见 DTO 嵌套，又能让失控的模型停下来。 */
         private const val MAX_FIELD_DEPTH = 3
@@ -653,6 +820,55 @@ class DebugParameterCollector(
             "com.fasterxml.jackson.databind.JsonNode"
         )
 
+        /** Jackson 2 的创建器与反序列化器注解，用于判断类型能否由 JSON 构造。 */
+        private const val JSON_CREATOR_ANNOTATION =
+            "com.fasterxml.jackson.annotation.JsonCreator"
+        private const val JSON_DESERIALIZE_ANNOTATION =
+            "com.fasterxml.jackson.databind.annotation.JsonDeserialize"
+        private const val JSON_TYPE_INFO_ANNOTATION =
+            "com.fasterxml.jackson.annotation.JsonTypeInfo"
+
         private val WHITESPACE = Regex("\\s+")
+
+        /** Bean Validation 的三个常见命名空间；未解析的注解按简单名兜底。 */
+        private val VALIDATION_PACKAGES = listOf(
+            "javax.validation.constraints.",
+            "jakarta.validation.constraints.",
+            "org.hibernate.validator.constraints."
+        )
+
+        /** 注解简单名 → 本地校验规则。 */
+        private val VALIDATION_ANNOTATIONS = mapOf(
+            "NotNull" to DebugValidationKind.NOT_NULL,
+            "NotEmpty" to DebugValidationKind.NOT_EMPTY,
+            "NotBlank" to DebugValidationKind.NOT_BLANK,
+            "Size" to DebugValidationKind.SIZE,
+            "Length" to DebugValidationKind.LENGTH,
+            "Min" to DebugValidationKind.MIN,
+            "Max" to DebugValidationKind.MAX,
+            "DecimalMin" to DebugValidationKind.DECIMAL_MIN,
+            "DecimalMax" to DebugValidationKind.DECIMAL_MAX,
+            "Positive" to DebugValidationKind.POSITIVE,
+            "PositiveOrZero" to DebugValidationKind.POSITIVE_OR_ZERO,
+            "Negative" to DebugValidationKind.NEGATIVE,
+            "NegativeOrZero" to DebugValidationKind.NEGATIVE_OR_ZERO,
+            "Digits" to DebugValidationKind.DIGITS,
+            "Pattern" to DebugValidationKind.PATTERN,
+            "Email" to DebugValidationKind.EMAIL,
+            "Range" to DebugValidationKind.RANGE
+        )
+
+        /** 各约束需要读取的注解属性；空集合表示无参数。 */
+        private val VALIDATION_ATTRIBUTES = mapOf(
+            DebugValidationKind.SIZE to setOf("min", "max"),
+            DebugValidationKind.LENGTH to setOf("min", "max"),
+            DebugValidationKind.MIN to setOf("value"),
+            DebugValidationKind.MAX to setOf("value"),
+            DebugValidationKind.DECIMAL_MIN to setOf("value", "inclusive"),
+            DebugValidationKind.DECIMAL_MAX to setOf("value", "inclusive"),
+            DebugValidationKind.DIGITS to setOf("integer", "fraction"),
+            DebugValidationKind.PATTERN to setOf("regexp"),
+            DebugValidationKind.RANGE to setOf("min", "max")
+        )
     }
 }

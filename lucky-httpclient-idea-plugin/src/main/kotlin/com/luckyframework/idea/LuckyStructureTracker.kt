@@ -26,6 +26,9 @@ import com.intellij.psi.PsiTreeChangeListener
 import com.intellij.psi.PsiTypeElement
 import com.intellij.psi.PsiTypeParameter
 import com.intellij.psi.PsiTypeParameterList
+import com.intellij.openapi.vfs.VirtualFile
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -58,6 +61,16 @@ internal class LuckyStructureTracker(private val project: Project) : PsiTreeChan
     /** 类型签名计数：结构变化叠加声明位置的类型文本变化。 */
     private val signatureCounter = AtomicLong()
 
+    /** 声明结构变化通知：导航栏据此在编辑停手后做一次增量刷新。 */
+    private val structureListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    /** 本次结构变化涉及的源码文件；导航栏按文件映射到模块做局部重建。 */
+    private val dirtyFiles = ConcurrentHashMap.newKeySet<VirtualFile>()
+
+    /** 事件没有携带文件（根变化等）时无法做模块级增量，标记为全量。 */
+    @Volatile
+    private var dirtyAll = false
+
     /**
      * 签名计数器的稳定视图。
      *
@@ -76,6 +89,32 @@ internal class LuckyStructureTracker(private val project: Project) : PsiTreeChan
 
     /** 结构 + 类型变化的签名，供 SpEL 求值上下文缓存使用。 */
     fun signature(): ModificationTracker = signatureTracker
+
+    /** 注册结构变化监听；回调发生在 PSI 写线程，监听器必须自行切回 EDT。 */
+    fun addStructureListener(listener: () -> Unit) {
+        structureListeners.addIfAbsent(listener)
+    }
+
+    fun removeStructureListener(listener: () -> Unit) {
+        structureListeners.remove(listener)
+    }
+
+    /**
+     * 取出并清空待处理的脏文件。
+     *
+     * [DirtyState.all] 为 true 时表示发生了变化但没有文件信息（项目根变化、
+     * 目录改名等），调用方必须走全量重建。文件集合为空且 all=false 时
+     * 说明本周期没有声明结构变化。
+     */
+    fun consumeDirtyState(): DirtyState {
+        val files = HashSet<VirtualFile>(dirtyFiles)
+        dirtyFiles.clear()
+        val all = dirtyAll
+        dirtyAll = false
+        return DirtyState(files, all)
+    }
+
+    internal class DirtyState(val files: Set<VirtualFile>, val all: Boolean)
 
     override fun beforeChildAddition(event: PsiTreeChangeEvent) = Unit
 
@@ -104,6 +143,7 @@ internal class LuckyStructureTracker(private val project: Project) : PsiTreeChan
             // 文件/目录改名与根变化同时影响符号表键集合与类型签名
             structureCounter.incrementAndGet()
             signatureCounter.incrementAndGet()
+            recordAndNotify(event)
         }
     }
 
@@ -113,12 +153,33 @@ internal class LuckyStructureTracker(private val project: Project) : PsiTreeChan
             // 保证签名计数永不落后于结构计数
             structureCounter.incrementAndGet()
             signatureCounter.incrementAndGet()
+            recordAndNotify(event)
             return
         }
         if (isDeclarationTypeChange(event) || isSignatureChange(event)) {
             // 只有签名变化：符号表键集合、组件清单与模块依赖判定都不受影响，
             // 只需要让逐字面量的 SpEL 上下文按新类型/新名字重建
             signatureCounter.incrementAndGet()
+            // 导航栏展示方法签名，类型文本变化也要刷新；结构计数不变，
+            // 导航模型按脏文件做局部重建，不会触发全项目快照重扫
+            recordAndNotify(event)
+        }
+    }
+
+    /**
+     * 记录结构/签名变化的文件并通知监听器。
+     *
+     * 回调在 PSI 写线程：必须保持轻量，实际刷新由监听器自行切到 EDT 并防抖。
+     */
+    private fun recordAndNotify(event: PsiTreeChangeEvent) {
+        val file = event.file?.virtualFile
+        if (file == null) {
+            dirtyAll = true
+        } else {
+            dirtyFiles.add(file)
+        }
+        for (listener in structureListeners) {
+            runCatching { listener() }
         }
     }
 

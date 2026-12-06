@@ -45,7 +45,52 @@ enum class LuckyGroupKind(val title: String, val priority: Double) {
 enum class LuckyProjectKind { MODULE, LIBRARY, JAR }
 
 /** 顶层节点清单：项目模块按名称排序，外部依赖库固定排在最后。 */
-data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>)
+data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
+
+    /**
+     * 导航栏展示内容的语义签名。
+     *
+     * 只包含分组、包、组件与条目文本，不包含 PSI 对象：PSI 重解析或结构计数
+     * 抖动但可见内容未变时，签名一致，导航栏可以跳过整棵树的重建。
+     */
+    fun contentSignature(): String = buildString(512) {
+        for (project in projects) {
+            appendProject(project)
+        }
+    }
+
+    private fun StringBuilder.appendProject(node: LuckyProjectNode) {
+        append('P').append(node.name).append('\u0001').append(node.kind).append('\u0002')
+        for (group in node.groups) {
+            append('G').append(group.kind).append('\u0001')
+                .append(group.title).append('\u0001')
+                .append(group.priority).append('\u0002')
+            for (pkg in group.packages) {
+                append('K').append(pkg.name).append('\u0002')
+                for (component in pkg.components) {
+                    append('C').append(component.qualifiedName).append('\u0001')
+                        .append(component.title).append('\u0001')
+                        .append(component.subtitle ?: "\u0000").append('\u0001')
+                        .append(component.baseUrl?.text ?: "\u0000").append('\u0002')
+                    for (item in component.items) {
+                        append('I').append(item.name).append('\u0001')
+                            .append(item.subtitle ?: "\u0000").append('\u0001')
+                        when (item) {
+                            is LuckyItemNode.Api -> append(item.httpMethod ?: "\u0000")
+                                .append('\u0001').append(item.signature ?: "\u0000")
+                                .append('\u0001').append(item.path?.text ?: "\u0000")
+                            is LuckyItemNode.Function -> append('F')
+                        }
+                        append('\u0002')
+                    }
+                }
+            }
+        }
+        for (child in node.children) {
+            appendProject(child)
+        }
+    }
+}
 
 /**
  * 一个容器节点下的完整树。
@@ -165,7 +210,19 @@ class LuckyNavigatorModelBuilder {
         val priority: Double
     )
 
-    fun build(project: Project): LuckyNavigatorModel {
+    /**
+     * 构建导航模型。
+     *
+     * [previous] 与 [dirtyModules] 用于声明修改后的增量构建：只有脏模块
+     * （直接包含变更文件，或子模块脏的父模块）重新构建，其余模块直接复用
+     * 上一次的节点，避免整棵树的组件/包分组与 PSI 查找重复执行。
+     * [dirtyModules] 为 null 时执行全量构建（首次、配置/根变化、手动刷新）。
+     */
+    fun build(
+        project: Project,
+        previous: LuckyNavigatorModel? = null,
+        dirtyModules: Set<String>? = null
+    ): LuckyNavigatorModel {
         if (!LuckyHttpClientSettings.getInstance().isEnabled || DumbService.isDumb(project)) {
             return LuckyNavigatorModel(emptyList())
         }
@@ -179,14 +236,36 @@ class LuckyNavigatorModelBuilder {
 
         val (librarySources, moduleSources) = sources.values
             .partition { isLibraryClass(project, it.psiClass) }
+        val previousByName = if (previous != null && dirtyModules != null) {
+            projectNodesByName(previous)
+        } else {
+            emptyMap()
+        }
         val nodes = ArrayList<LuckyProjectNode>()
         if (moduleSources.isNotEmpty()) {
-            nodes += moduleNodes(project, moduleSources)
+            nodes += moduleNodes(project, moduleSources, previousByName, dirtyModules)
         }
         if (librarySources.isNotEmpty()) {
-            nodes += externalLibrariesNode(project, librarySources)
+            // 依赖库只读；源码模块的声明变化不会改变外部库分组，直接复用旧节点
+            val reusableLibrary = if (dirtyModules != null) {
+                previous?.projects?.firstOrNull { it.kind == LuckyProjectKind.LIBRARY }
+            } else {
+                null
+            }
+            nodes += reusableLibrary ?: externalLibrariesNode(project, librarySources)
         }
         return LuckyNavigatorModel(nodes)
+    }
+
+    /** 把模型里的模块节点按名称展开成索引，供增量构建复用。 */
+    private fun projectNodesByName(model: LuckyNavigatorModel): Map<String, LuckyProjectNode> {
+        val result = LinkedHashMap<String, LuckyProjectNode>()
+        fun visit(node: LuckyProjectNode) {
+            result[node.name] = node
+            node.children.forEach(::visit)
+        }
+        model.projects.forEach(::visit)
+        return result
     }
 
     /**
@@ -196,7 +275,12 @@ class LuckyNavigatorModelBuilder {
      * `ldemo` 之下时作为 `ldemo` 的子节点。没有任何 Lucky 组件的模块会被
      * 剪掉；父模块即使自身没有组件，只要子模块有组件也会保留，用于承载层级。
      */
-    private fun moduleNodes(project: Project, sources: List<LuckySource>): List<LuckyProjectNode> {
+    private fun moduleNodes(
+        project: Project,
+        sources: List<LuckySource>,
+        previousByName: Map<String, LuckyProjectNode>,
+        dirtyModules: Set<String>?
+    ): List<LuckyProjectNode> {
         val byModule = sources.groupBy { moduleNameOf(project, it.psiClass) }
         val locations = ModuleManager.getInstance(project).modules.mapNotNull { module ->
             ModuleRootManager.getInstance(module).contentRoots.firstOrNull()
@@ -209,10 +293,29 @@ class LuckyNavigatorModelBuilder {
         // 没有内容根的源码模块（极少见）无法参与嵌套，作为顶层节点处理
         topLevel += byModule.keys.filter { name -> locations.none { it.name == name } }
 
+        /**
+         * 模块自身或其子模块是否脏。
+         *
+         * 子模块变化时父节点必须重建以容纳新的子节点；父节点重建时
+         * 未变化的子模块仍会在 [nodeOf] 里复用旧节点。
+         */
+        fun subtreeDirty(name: String, seen: MutableSet<String>): Boolean {
+            if (!seen.add(name)) {
+                return false
+            }
+            if (name in dirtyModules.orEmpty()) {
+                return true
+            }
+            return childrenOf[name].orEmpty().any { subtreeDirty(it, seen) }
+        }
+
         val visited = HashSet<String>()
         fun nodeOf(name: String): LuckyProjectNode? {
             if (!visited.add(name)) {
                 return null
+            }
+            if (dirtyModules != null && !subtreeDirty(name, HashSet())) {
+                previousByName[name]?.let { return it }
             }
             val children = childrenOf[name].orEmpty()
                 .sortedWith(String.CASE_INSENSITIVE_ORDER)

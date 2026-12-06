@@ -1,6 +1,7 @@
 package com.luckyframework.idea.debug.protocol
 
 import com.google.gson.JsonObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -63,9 +64,20 @@ class DebugFramesTest {
     }
 
     @Test
+    fun `response keeps raw frame body`() {
+        val body = byteArrayOf(1, 2, 3)
+        val response = DebugResponse.parse(
+            """{"id":"r4","op":"invoke","ok":true,"payload":{"resultKind":"binary","size":3}}""",
+            body
+        )
+        assertArrayEquals(body, response.body)
+        assertNull("没有帧体时保持 null", DebugResponse.parse("""{"id":"r5","payload":{}}""").body)
+    }
+
+    @Test
     fun `module constants stay aligned with launcher`() {
         // 这些值被 launcher 的 DebugProtocol 逐字复制，改动必须两端同步
-        assertEquals(1, DebugProtocol.VERSION)
+        assertEquals(3, DebugProtocol.VERSION)
         assertEquals("LUCKY_DEBUG_PORT=", DebugProtocol.PORT_PREFIX)
         assertEquals("__luckyHttpClientProxyFactory__", DebugProtocol.FACTORY_BEAN_NAME)
         assertEquals("hello", DebugProtocol.OP_HELLO)

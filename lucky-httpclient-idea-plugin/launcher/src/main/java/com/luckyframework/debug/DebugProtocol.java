@@ -9,7 +9,7 @@ package com.luckyframework.debug;
 public final class DebugProtocol {
 
     /** 协议版本，两端不一致时拒绝服务。 */
-    public static final int VERSION = 1;
+    public static final int VERSION = 3;
 
     /** 端口握手行前缀：launcher 启动后向 stdout 输出的第一行。 */
     public static final String PORT_PREFIX = "LUCKY_DEBUG_PORT=";
@@ -51,6 +51,8 @@ public final class DebugProtocol {
     public static final String ERROR_INVOCATION_TARGET = "INVOCATION_TARGET";
     public static final String ERROR_TIMEOUT = "TIMEOUT";
     public static final String ERROR_CANCELLED = "CANCELLED";
+    public static final String ERROR_SCRIPT_COMPILE = "SCRIPT_COMPILE";
+    public static final String ERROR_SCRIPT_EXECUTION = "SCRIPT_EXECUTION";
     public static final String ERROR_INTERNAL = "INTERNAL";
 
     private DebugProtocol() {

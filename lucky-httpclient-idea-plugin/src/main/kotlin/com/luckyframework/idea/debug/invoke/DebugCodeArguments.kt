@@ -89,7 +89,7 @@ object DebugCodeArguments {
      * [DebugParameter.genericTypeName] 是 collector 生成的规范文本（无多余空格），
      * 这里按顶层逗号拆分类型实参，把每个全限定名换成简单名并收集 import。
      */
-    private fun renderType(name: String): RenderedType {
+    internal fun renderType(name: String): RenderedType {
         val trimmed = name.trim()
         if (trimmed.startsWith("?")) {
             val variance = when {
@@ -153,5 +153,5 @@ object DebugCodeArguments {
         return arguments
     }
 
-    private data class RenderedType(val text: String, val imports: Set<String>)
+    internal data class RenderedType(val text: String, val imports: Set<String>)
 }

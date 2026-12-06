@@ -8,7 +8,7 @@ package com.luckyframework.idea.debug.protocol
  */
 object DebugProtocol {
 
-    const val VERSION = 1
+    const val VERSION = 3
 
     const val PORT_PREFIX = "LUCKY_DEBUG_PORT="
 
@@ -53,6 +53,8 @@ enum class DebugErrorCode(val code: String, val displayName: String) {
     INVOCATION_TARGET("INVOCATION_TARGET", "目标方法执行失败"),
     TIMEOUT("TIMEOUT", "执行超时"),
     CANCELLED("CANCELLED", "已取消"),
+    SCRIPT_COMPILE("SCRIPT_COMPILE", "Script 编译失败"),
+    SCRIPT_EXECUTION("SCRIPT_EXECUTION", "Script 执行失败"),
     INTERNAL("INTERNAL", "内部错误"),
     UNKNOWN("UNKNOWN", "未知错误");
 

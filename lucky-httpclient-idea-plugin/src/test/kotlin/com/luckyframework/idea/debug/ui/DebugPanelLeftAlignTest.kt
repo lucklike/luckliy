@@ -18,6 +18,12 @@ import javax.swing.SwingUtilities
  */
 class DebugPanelLeftAlignTest : BasePlatformTestCase() {
 
+    override fun setUp() {
+        super.setUp()
+        // Args 是项目级持久化，测试方法之间清空，避免相互恢复输入
+        DebugArgumentsStore.getInstance(project).getState().entries.clear()
+    }
+
     fun `test content blocks share the aligned left inset`() {
         val panel = panel()
         try {

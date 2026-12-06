@@ -3,11 +3,12 @@ package com.luckyframework.debug;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -21,12 +22,19 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * NDJSON over TCP 的调试 RPC 服务。
+ * 长度前缀帧 over TCP 的调试 RPC 服务。
+ *
+ * 帧格式：4 字节魔数 + 4 字节 header 长度 + UTF-8 JSON 头
+ * + 8 字节 body 长度 + 原始 body。
+ * 控制字段在 JSON 头里，二进制结果直接放在 body 里，不再经过 Base64。
  *
  * 读循环只做解析与分派，耗时的 invoke 交给工作线程，
  * 保证 cancel 请求不会被正在执行的调用阻塞。
  */
 final class DebugRpcServer {
+
+    /** 帧魔数：旧版 NDJSON 或流错位时立即识别，不按错误长度分配数组。 */
+    private static final int FRAME_MAGIC = 0x4C4B5931;
 
     private final DebugContainer container;
     private final DebugInvoker invoker;
@@ -35,7 +43,7 @@ final class DebugRpcServer {
 
     private ServerSocket serverSocket;
     private volatile Socket client;
-    private volatile BufferedWriter writer;
+    private volatile DataOutputStream writer;
 
     DebugRpcServer(DebugContainer container) {
         this.container = container;
@@ -62,13 +70,13 @@ final class DebugRpcServer {
     void serve() {
         try {
             client = serverSocket.accept();
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
-            writer = new BufferedWriter(
-                    new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                dispatchLine(line);
+            DataInputStream in = new DataInputStream(
+                    new BufferedInputStream(client.getInputStream()));
+            writer = new DataOutputStream(
+                    new BufferedOutputStream(client.getOutputStream()));
+            Frame frame;
+            while ((frame = readFrame(in)) != null) {
+                dispatchFrame(frame);
             }
         } catch (IOException ignored) {
             // 客户端断开或进程退出，交给 finally 统一收尾
@@ -92,10 +100,38 @@ final class DebugRpcServer {
         workers.shutdownNow();
     }
 
-    private void dispatchLine(String line) {
+    /** 读一帧；流正常结束时返回 null。 */
+    private Frame readFrame(DataInputStream in) throws IOException {
+        int magic;
+        try {
+            magic = in.readInt();
+        } catch (EOFException e) {
+            return null;
+        }
+        if (magic != FRAME_MAGIC) {
+            throw new IOException("帧魔数不匹配，对端协议不兼容: " + magic);
+        }
+        int headerLength = in.readInt();
+        if (headerLength < 0) {
+            throw new IOException("非法帧头长度: " + headerLength);
+        }
+        byte[] headerBytes = new byte[headerLength];
+        in.readFully(headerBytes);
+        long bodyLength = in.readLong();
+        if (bodyLength < 0 || bodyLength > Integer.MAX_VALUE) {
+            throw new IOException("非法帧体长度: " + bodyLength);
+        }
+        byte[] body = bodyLength == 0 ? null : new byte[(int) bodyLength];
+        if (body != null) {
+            in.readFully(body);
+        }
+        return new Frame(new String(headerBytes, StandardCharsets.UTF_8), body);
+    }
+
+    private void dispatchFrame(Frame frame) {
         JsonNode request;
         try {
-            request = DebugJson.MAPPER.readTree(line);
+            request = DebugJson.MAPPER.readTree(frame.header);
         } catch (Exception e) {
             return;
         }
@@ -118,14 +154,14 @@ final class DebugRpcServer {
             @Override
             public void run() {
                 long started = System.currentTimeMillis();
-                ObjectNode response;
+                ResponseFrame response;
                 try {
                     response = handle(id, op, payload);
                 } catch (Throwable e) {
-                    response = error(id, op, DebugProtocol.ERROR_INTERNAL,
-                            DebugJson.messageOf(e), DebugJson.stackOf(e));
+                    response = frame(error(id, op, DebugProtocol.ERROR_INTERNAL,
+                            DebugJson.messageOf(e), DebugJson.stackOf(e)));
                 }
-                response.put("elapsedMs", System.currentTimeMillis() - started);
+                response.header.put("elapsedMs", System.currentTimeMillis() - started);
                 send(response);
                 running.remove(id);
             }
@@ -133,31 +169,31 @@ final class DebugRpcServer {
         running.put(id, future);
     }
 
-    private ObjectNode handle(String id, String op, JsonNode request) {
+    private ResponseFrame handle(String id, String op, JsonNode request) {
         try {
             if (DebugProtocol.OP_PING.equals(op)) {
                 ObjectNode payload = DebugJson.object();
                 payload.put("pong", true);
-                return ok(id, op, payload);
+                return frame(ok(id, op, payload));
             }
             if (DebugProtocol.OP_HELLO.equals(op)) {
-                return hello(id);
+                return frame(hello(id));
             }
             if (DebugProtocol.OP_STATUS.equals(op)) {
-                return status(id);
+                return frame(status(id));
             }
             if (DebugProtocol.OP_CANCEL.equals(op)) {
-                return cancel(id, request);
+                return frame(cancel(id, request));
             }
             if (DebugProtocol.OP_INVOKE.equals(op)) {
                 return invoke(id, request);
             }
-            return error(id, op, DebugProtocol.ERROR_INTERNAL, "未知操作: " + op, null);
+            return frame(error(id, op, DebugProtocol.ERROR_INTERNAL, "未知操作: " + op, null));
         } catch (DebugException e) {
-            return error(id, op, e.getCode(), e.getMessage(), e.getStack());
+            return frame(error(id, op, e.getCode(), e.getMessage(), e.getStack()));
         } catch (Throwable e) {
-            return error(id, op, DebugProtocol.ERROR_INTERNAL,
-                    DebugJson.messageOf(e), DebugJson.stackOf(e));
+            return frame(error(id, op, DebugProtocol.ERROR_INTERNAL,
+                    DebugJson.messageOf(e), DebugJson.stackOf(e)));
         }
     }
 
@@ -181,7 +217,7 @@ final class DebugRpcServer {
         return ok(id, DebugProtocol.OP_STATUS, payload);
     }
 
-    private ObjectNode invoke(String id, JsonNode request) throws DebugException {
+    private ResponseFrame invoke(String id, JsonNode request) throws DebugException {
         if (!DebugProtocol.STATE_READY.equals(container.state())) {
             String code = DebugProtocol.STATE_FAILED.equals(container.state())
                     ? DebugProtocol.ERROR_CONTAINER_FAILED
@@ -189,9 +225,10 @@ final class DebugRpcServer {
             String message = container.failureMessage() == null
                     ? "容器状态: " + container.state()
                     : container.failureMessage();
-            return error(id, DebugProtocol.OP_INVOKE, code, message, container.failureStack());
+            return frame(error(id, DebugProtocol.OP_INVOKE, code, message, container.failureStack()));
         }
-        return ok(id, DebugProtocol.OP_INVOKE, invoker.invoke(request));
+        DebugResultEncoder.EncodedResult result = invoker.invoke(request);
+        return new ResponseFrame(ok(id, DebugProtocol.OP_INVOKE, result.payload), result.body);
     }
 
     private ObjectNode cancel(String id, JsonNode request) {
@@ -207,7 +244,7 @@ final class DebugRpcServer {
     private void handleShutdown(String id) {
         ObjectNode response = ok(id, DebugProtocol.OP_SHUTDOWN, DebugJson.object());
         response.put("elapsedMs", 0L);
-        send(response);
+        send(new ResponseFrame(response, null));
         container.stop();
         workers.shutdownNow();
         close();
@@ -227,20 +264,36 @@ final class DebugRpcServer {
         exit.start();
     }
 
-    private void send(ObjectNode response) {
-        BufferedWriter out = writer;
+    private void send(ResponseFrame frame) {
+        DataOutputStream out = writer;
         if (out == null) {
             return;
         }
+        byte[] header;
+        try {
+            header = DebugJson.MAPPER.writeValueAsBytes(frame.header);
+        } catch (Exception e) {
+            return;
+        }
+        byte[] body = frame.body;
         synchronized (this) {
             try {
-                out.write(DebugJson.MAPPER.writeValueAsString(response));
-                out.write('\n');
+                out.writeInt(FRAME_MAGIC);
+                out.writeInt(header.length);
+                out.write(header);
+                out.writeLong(body == null ? 0L : body.length);
+                if (body != null) {
+                    out.write(body);
+                }
                 out.flush();
             } catch (IOException ignored) {
                 // 对端已断开，响应直接丢弃
             }
         }
+    }
+
+    private ResponseFrame frame(ObjectNode header) {
+        return new ResponseFrame(header, null);
     }
 
     private ObjectNode ok(String id, String op, JsonNode payload) {
@@ -268,5 +321,27 @@ final class DebugRpcServer {
         response.put("op", op);
         response.put("protocolVersion", DebugProtocol.VERSION);
         return response;
+    }
+
+    /** 一条读入的帧；请求侧目前只使用 JSON 头。 */
+    private static final class Frame {
+        final String header;
+        final byte[] body;
+
+        Frame(String header, byte[] body) {
+            this.header = header;
+            this.body = body;
+        }
+    }
+
+    /** 一条待发送的响应；body 为二进制结果正文。 */
+    private static final class ResponseFrame {
+        final ObjectNode header;
+        final byte[] body;
+
+        ResponseFrame(ObjectNode header, byte[] body) {
+            this.header = header;
+            this.body = body;
+        }
     }
 }

@@ -4,6 +4,7 @@ import com.intellij.json.psi.JsonFile
 import com.intellij.json.psi.JsonProperty
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.DefaultLanguageHighlighterColors
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorCustomElementRenderer
 import com.intellij.openapi.editor.Inlay
@@ -12,8 +13,11 @@ import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
+import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.util.PsiTreeUtil
+import com.intellij.psi.xml.XmlFile
+import com.intellij.psi.xml.XmlTag
 import com.intellij.ui.JBColor
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
@@ -26,14 +30,24 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.RenderingHints
+import java.awt.font.GlyphVector
 import javax.swing.Icon
 
+/** 行尾注释的文本样式；inlay 只负责展示，不写回正文。 */
+internal enum class FieldCommentStyle(val prefix: String, val suffix: String) {
+    JSON("// ", ""),
+    XML("<!-- ", " -->"),
+    YAML("# ", ""),
+    PROPERTIES("# ", "")
+}
+
 /**
- * JSON 字段注释：字段行尾的只读说明。
+ * 结果字段注释：结构化正文行尾的只读说明。
  *
- * 注释不写进 JSON 文本（模板与结果正文保持纯 JSON），而是按 JSON 属性路径
- * 匹配字段文档，用行尾 inlay 绘制 `// 说明`；开关关闭或文本变化时整体重建，
- * 避免过期注释停留在编辑器中。
+ * 注释不写进结果文本（正文保持原始格式），而是按字段路径匹配字段文档，
+ * 用行尾 inlay 绘制对应格式的注释（JSON `//`、XML `<!-- -->`、
+ * YAML/Properties `#`）；开关关闭或文本变化时整体重建，避免过期注释
+ * 停留在编辑器中。
  */
 internal object JsonFieldComments {
 
@@ -43,10 +57,15 @@ internal object JsonFieldComments {
     /**
      * 按当前开关重建行尾注释。
      *
-     * [comments] 为 JSON 属性路径 → 说明，路径规则与 [DebugJsonDocumentation]
-     * 一致；每次先移除旧 inlay，再按最新文本与折叠重建。
+     * [comments] 为字段路径 → 说明，[style] 决定展示成哪种格式的注释。
+     * 每次先移除旧 inlay，再按最新文本与折叠重建。
      */
-    fun refresh(editor: Editor, comments: Map<String, String>, show: Boolean) {
+    fun refresh(
+        editor: Editor,
+        comments: Map<String, String>,
+        show: Boolean,
+        style: FieldCommentStyle = FieldCommentStyle.JSON
+    ) {
         if (editor.isDisposed) {
             return
         }
@@ -64,15 +83,31 @@ internal object JsonFieldComments {
         if (document.textLength == 0) {
             return
         }
-        val project = editor.project
-        val psiManager = project?.let { PsiDocumentManager.getInstance(it) } ?: return
-        if (!psiManager.isCommitted(document)) {
-            // 注释按最新 PSI 路径匹配，未提交时先同步
-            psiManager.commitDocument(document)
+        val entries = when (style) {
+            FieldCommentStyle.JSON -> jsonEntries(editor, comments)
+            FieldCommentStyle.XML -> xmlEntries(editor, comments)
+            FieldCommentStyle.YAML -> yamlEntries(document, comments)
+            FieldCommentStyle.PROPERTIES -> propertiesEntries(document, comments)
+        }
+        if (entries.isEmpty()) {
+            return
         }
         val font = commentFont(editor)
         val color = commentColor(editor)
-        val entries = ApplicationManager.getApplication().runReadAction(
+        for ((offset, text) in entries) {
+            model.addAfterLineEndElement(offset, true, CommentRenderer(text, font, color, style))
+        }
+        editor.putUserData(COMMENTS_INSTALLED, true)
+    }
+
+    /** JSON 属性路径 → 行尾偏移；路径规则与 [DebugJsonDocumentation] 一致。 */
+    private fun jsonEntries(
+        editor: Editor,
+        comments: Map<String, String>
+    ): List<Pair<Int, String>> {
+        val document = editor.document
+        val psiManager = psiManagerOf(editor) ?: return emptyList()
+        return ApplicationManager.getApplication().runReadAction(
             Computable<List<Pair<Int, String>>> {
                 val psiFile = psiManager.getPsiFile(document) as? JsonFile
                     ?: return@Computable emptyList()
@@ -81,7 +116,7 @@ internal object JsonFieldComments {
                 PsiTreeUtil.collectElementsOfType(psiFile, JsonProperty::class.java)
                     .sortedBy { it.textOffset }
                     .mapNotNull { property ->
-                        val text = comments[DebugJsonDocumentation.pathOf(property)]
+                        val text = lookupComment(comments, DebugJsonDocumentation.pathOf(property))
                             ?: return@mapNotNull null
                         val lineEnd = document.getLineEndOffset(
                             document.getLineNumber(property.textOffset)
@@ -90,12 +125,252 @@ internal object JsonFieldComments {
                     }
             }
         )
-        for ((offset, text) in entries) {
-            model.addAfterLineEndElement(offset, true, CommentRenderer(text, font, color))
+    }
+
+    /**
+     * XML 元素路径 → 行尾偏移。
+     *
+     * 忽略根元素（调试转换结果的根固定是 `result`），子元素路径用 `.` 连接；
+     * 同一行有多个元素时只保留首条注释。
+     */
+    private fun xmlEntries(
+        editor: Editor,
+        comments: Map<String, String>
+    ): List<Pair<Int, String>> {
+        val document = editor.document
+        val psiManager = psiManagerOf(editor) ?: return emptyList()
+        return ApplicationManager.getApplication().runReadAction(
+            Computable<List<Pair<Int, String>>> {
+                val psiFile = psiManager.getPsiFile(document) as? XmlFile
+                    ?: return@Computable emptyList()
+                val root = psiFile.rootTag ?: return@Computable emptyList()
+                val entries = ArrayList<Pair<Int, String>>()
+                val lineEnds = HashSet<Int>()
+                fun visit(tag: XmlTag, parents: List<String>) {
+                    val path = (parents + tag.name).joinToString(".")
+                    lookupComment(comments, path)?.let { text ->
+                        val lineEnd = document.getLineEndOffset(document.getLineNumber(tag.textOffset))
+                        if (lineEnds.add(lineEnd)) {
+                            // XML 注释不能包含 "--"，展示时拆开，避免误导
+                            entries += lineEnd to text.replace("--", "- -")
+                        }
+                    }
+                    val next = parents + tag.name
+                    tag.subTags.forEach { child -> visit(child, next) }
+                }
+                root.subTags.forEach { tag -> visit(tag, emptyList()) }
+                entries
+            }
+        )
+    }
+
+    /**
+     * YAML 键路径 → 行尾偏移（文本解析，不依赖 YAML PSI）。
+     *
+     * 用缩进栈还原嵌套路径；列表项 `- key: value` 的键归到父级路径下，
+     * 数组索引不参与匹配（字段注释按字段名路径组织）。
+     */
+    private fun yamlEntries(
+        document: Document,
+        comments: Map<String, String>
+    ): List<Pair<Int, String>> {
+        val entries = ArrayList<Pair<Int, String>>()
+        val lineEnds = HashSet<Int>()
+        val parents = ArrayList<Pair<Int, String>>()
+        for (line in 0 until document.lineCount) {
+            val lineStart = document.getLineStartOffset(line)
+            val lineEnd = document.getLineEndOffset(line)
+            val raw = document.getText(TextRange(lineStart, lineEnd))
+            var content = raw.trimStart()
+            if (content.isEmpty() || content.startsWith("#")) {
+                continue
+            }
+            val indent = raw.length - content.length
+            if (content == "-") {
+                continue
+            }
+            if (content.startsWith("- ")) {
+                content = content.substring(2).trimStart()
+            }
+            val separator = yamlKeySeparator(content) ?: continue
+            val key = unquoteYamlKey(content.substring(0, separator).trim())
+            if (key.isEmpty()) {
+                continue
+            }
+            while (parents.isNotEmpty() && parents.last().first >= indent) {
+                parents.removeAt(parents.lastIndex)
+            }
+            val path = (parents.map { it.second } + key).joinToString(".")
+            lookupComment(comments, path)?.let { text ->
+                if (lineEnds.add(lineEnd)) {
+                    entries += lineEnd to text
+                }
+            }
+            if (content.substring(separator + 1).trim().isEmpty()) {
+                parents += indent to key
+            }
         }
-        if (entries.isNotEmpty()) {
-            editor.putUserData(COMMENTS_INSTALLED, true)
+        return entries
+    }
+
+    /** Properties 键路径 → 行尾偏移；键按 Java Properties 规则反转义。 */
+    private fun propertiesEntries(
+        document: Document,
+        comments: Map<String, String>
+    ): List<Pair<Int, String>> {
+        val entries = ArrayList<Pair<Int, String>>()
+        val lineEnds = HashSet<Int>()
+        for (line in 0 until document.lineCount) {
+            val lineStart = document.getLineStartOffset(line)
+            val lineEnd = document.getLineEndOffset(line)
+            val text = document.getText(TextRange(lineStart, lineEnd)).trim()
+            if (text.isEmpty() || text.startsWith("#") || text.startsWith("!")) {
+                continue
+            }
+            val separator = propertySeparator(text) ?: continue
+            val key = unescapePropertyKey(text.substring(0, separator).trim())
+            lookupComment(comments, key)?.let { comment ->
+                if (lineEnds.add(lineEnd)) {
+                    entries += lineEnd to comment
+                }
+            }
         }
+        return entries
+    }
+
+    /**
+     * 提交并取得文档对应的 PSI 管理器；注释按最新 PSI 路径匹配。
+     *
+     * 注释刷新发生在 EDT（切换数据类型/开关注释）。2024.2+ 平台要求
+     * `commitDocument` 处于写安全环境，直接调用会抛 write-intent 异常，
+     * 因此把提交包进写操作；提交完成后再进入读操作遍历 PSI。
+     */
+    private fun psiManagerOf(editor: Editor): PsiDocumentManager? {
+        val project = editor.project ?: return null
+        val psiManager = PsiDocumentManager.getInstance(project)
+        val document = editor.document
+        if (!psiManager.isCommitted(document)) {
+            ApplicationManager.getApplication().runWriteAction {
+                psiManager.commitDocument(document)
+            }
+        }
+        return psiManager
+    }
+
+    private fun lookupComment(comments: Map<String, String>, path: String): String? {
+        comments[path]?.let { return it }
+        // 数组字段在 Properties 里可能带 [index]，回退到去掉索引的字段路径
+        val normalized = path.replace(INDEX_SUFFIX, "").trimStart('.')
+        return comments[normalized]
+    }
+
+    private val INDEX_SUFFIX = Regex("""\[\d+]""")
+
+    /** YAML 键后的冒号位置；忽略引号内的冒号，只接受后跟空白或行尾的冒号。 */
+    private fun yamlKeySeparator(text: String): Int? {
+        var quote: Char? = null
+        var escaped = false
+        for (index in text.indices) {
+            val char = text[index]
+            if (quote != null) {
+                if (escaped) {
+                    escaped = false
+                } else if (char == '\\') {
+                    escaped = true
+                } else if (char == quote) {
+                    quote = null
+                }
+                continue
+            }
+            when (char) {
+                '"', '\'' -> quote = char
+                ':' -> {
+                    val next = text.getOrNull(index + 1)
+                    if (next == null || next.isWhitespace()) {
+                        return index
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun unquoteYamlKey(key: String): String = when {
+        key.length >= 2 && key.first() == '"' && key.last() == '"' ->
+            key.substring(1, key.length - 1)
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+
+        key.length >= 2 && key.first() == '\'' && key.last() == '\'' ->
+            key.substring(1, key.length - 1).replace("''", "'")
+
+        else -> key
+    }
+
+    /** 键值分隔符位置；键中被反斜杠转义的 `=`/`:` 跳过。 */
+    private fun propertySeparator(text: String): Int? {
+        var index = 0
+        while (index < text.length) {
+            val char = text[index]
+            if (char == '\\') {
+                index += 2
+                continue
+            }
+            if (char == '=' || char == ':') {
+                return index
+            }
+            index++
+        }
+        return null
+    }
+
+    /** 反转义 Properties 键，与转换器的转义规则互逆。 */
+    private fun unescapePropertyKey(key: String): String {
+        val result = StringBuilder(key.length)
+        var index = 0
+        while (index < key.length) {
+            val char = key[index]
+            if (char != '\\' || index + 1 >= key.length) {
+                result.append(char)
+                index++
+                continue
+            }
+            when (val next = key[index + 1]) {
+                'u' -> {
+                    val code = key.substring(index + 2, minOf(index + 6, key.length))
+                        .takeIf { it.length == 4 }
+                        ?.toIntOrNull(16)
+                    if (code != null) {
+                        result.append(code.toChar())
+                        index += 6
+                    } else {
+                        result.append(char)
+                        index++
+                    }
+                }
+
+                't' -> {
+                    result.append('\t')
+                    index += 2
+                }
+
+                'n' -> {
+                    result.append('\n')
+                    index += 2
+                }
+
+                'r' -> {
+                    result.append('\r')
+                    index += 2
+                }
+
+                else -> {
+                    result.append(next)
+                    index += 2
+                }
+            }
+        }
+        return result.toString()
     }
 
     /** 编辑器中当前挂着的字段注释数量。 */
@@ -141,15 +416,22 @@ internal object JsonFieldComments {
             ?.foregroundColor
             ?: UIUtil.getInactiveTextColor()
 
-    /** 行尾注释渲染器：固定显示在行末，不响应鼠标与编辑。 */
+    /** 行尾注释渲染器：按格式前缀/后缀显示，不响应鼠标与编辑。 */
     private class CommentRenderer(
         text: String,
         private val font: Font,
-        private val color: Color
+        private val color: Color,
+        style: FieldCommentStyle
     ) : EditorCustomElementRenderer {
 
-        private val display = "  // " + text.take(MAX_COMMENT_CHARS) +
-            if (text.length > MAX_COMMENT_CHARS) "…" else ""
+        private val display = buildString {
+            append("  ").append(style.prefix)
+            append(text.take(MAX_COMMENT_CHARS))
+            if (text.length > MAX_COMMENT_CHARS) {
+                append('…')
+            }
+            append(style.suffix)
+        }
 
         override fun calcWidthInPixels(inlay: Inlay<*>): Int {
             val metrics = inlay.editor.contentComponent.getFontMetrics(font)
@@ -188,6 +470,10 @@ internal object JsonFieldComments {
      * 三段分开绘制并按墨水宽度排布：`[` 的字形在字符格里靠右、`]` 靠左，
      * 直接写 `"[#]"` 会让 `#` 在方括号之间偏左；`#` 比方括号矮，
      * 垂直中心也要对齐画布中线。
+     *
+     * 墨水边界取 [GlyphVector.getVisualBounds]（用户空间），不能用
+     * [GlyphVector.getPixelBounds]：后者返回设备像素，Retina/HiDPI 的 2x
+     * 缩放下数值翻倍，再用于用户空间排版会让图标溢出画布、间距与重心错位。
      */
     private object CommentToggleIcon : Icon {
 
@@ -211,29 +497,36 @@ internal object JsonFieldComments {
                 val leftGlyph = g2.font.createGlyphVector(frc, "[")
                 val hashGlyph = g2.font.createGlyphVector(frc, "#")
                 val rightGlyph = g2.font.createGlyphVector(frc, "]")
-                val leftBounds = leftGlyph.getPixelBounds(frc, 0f, 0f)
-                val hashBounds = hashGlyph.getPixelBounds(frc, 0f, 0f)
-                val rightBounds = rightGlyph.getPixelBounds(frc, 0f, 0f)
+                // 视觉边界是用户空间坐标；像素边界是设备像素，HiDPI 下会翻倍
+                val leftBounds = leftGlyph.visualBounds
+                val hashBounds = hashGlyph.visualBounds
+                val rightBounds = rightGlyph.visualBounds
+                val leftWidth = leftBounds.width.toFloat()
+                val leftHeight = leftBounds.height.toFloat()
+                val hashWidth = hashBounds.width.toFloat()
+                val hashHeight = hashBounds.height.toFloat()
+                val rightWidth = rightBounds.width.toFloat()
+                val rightHeight = rightBounds.height.toFloat()
                 val gap = JBUI.scale(0.6f)
-                val total = leftBounds.width + gap + hashBounds.width + gap + rightBounds.width
+                val total = leftWidth + gap + hashWidth + gap + rightWidth
                 val centerY = iconHeight / 2f
                 var cursor = (iconWidth - total) / 2f
                 g2.drawGlyphVector(
                     leftGlyph,
-                    x + cursor - leftBounds.x,
-                    y + centerY - leftBounds.height / 2f - leftBounds.y
+                    x + cursor - leftBounds.x.toFloat(),
+                    y + centerY - leftHeight / 2f - leftBounds.y.toFloat()
                 )
-                cursor += leftBounds.width + gap
+                cursor += leftWidth + gap
                 g2.drawGlyphVector(
                     hashGlyph,
-                    x + cursor - hashBounds.x,
-                    y + centerY - hashBounds.height / 2f - hashBounds.y
+                    x + cursor - hashBounds.x.toFloat(),
+                    y + centerY - hashHeight / 2f - hashBounds.y.toFloat()
                 )
-                cursor += hashBounds.width + gap
+                cursor += hashWidth + gap
                 g2.drawGlyphVector(
                     rightGlyph,
-                    x + cursor - rightBounds.x,
-                    y + centerY - rightBounds.height / 2f - rightBounds.y
+                    x + cursor - rightBounds.x.toFloat(),
+                    y + centerY - rightHeight / 2f - rightBounds.y.toFloat()
                 )
             } finally {
                 g2.dispose()

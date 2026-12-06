@@ -45,6 +45,14 @@ object LuckyIcons {
     @JvmField
     val Send: Icon = loadIcon("/icons/lucky-send.svg")
 
+    /** 顶层调用记录页签：开口圆环 + 播放三角，配色与执行按钮纸飞机一致。 */
+    @JvmField
+    val History: Icon = loadIcon("/icons/lucky-history.svg")
+
+    /** 执行按钮右键菜单「重启容器并运行方法」：循环箭头 + 播放三角组合图标。 */
+    @JvmField
+    val RestartRun: Icon = loadIcon("/icons/lucky-restart-run.svg")
+
     /**
      * HTTP 请求方法徽标（GET/POST 等）。
      *

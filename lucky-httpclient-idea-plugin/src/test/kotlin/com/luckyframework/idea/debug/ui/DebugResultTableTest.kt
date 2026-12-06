@@ -1,5 +1,7 @@
 package com.luckyframework.idea.debug.ui
 
+import com.intellij.icons.AllIcons
+import com.intellij.json.highlighting.JsonSyntaxHighlighterFactory
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
@@ -11,6 +13,8 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
+import java.awt.Component
+import java.awt.Container
 import java.awt.Dimension
 import java.awt.event.ActionEvent
 import java.awt.event.MouseEvent
@@ -19,6 +23,7 @@ import javax.swing.JLabel
 import javax.swing.JMenuItem
 import javax.swing.JPopupMenu
 import javax.swing.JTable
+import javax.swing.SwingUtilities
 
 /**
  * Result 页的表格视图：入口只在 JSON 结果出现，
@@ -126,11 +131,32 @@ class DebugResultTableTest : BasePlatformTestCase() {
                     ).font
                 val chineseFont = cellFont(0, 0)
                 assertTrue("中文单元格不能显示成方框", chineseFont.canDisplay('中'))
-                // 整表统一：同一行的 ASCII 单元格、表头、行号、详情栏都用同一种字体
+                // 数据区、行号统一使用编辑器字体；表头改用平台表头字体（DataGrip 风格）
                 assertEquals("ASCII 单元格与中文单元格字体一致", chineseFont, cellFont(0, 1))
-                assertEquals(chineseFont, table.tableHeader.font)
+                assertEquals(panel.headerFontForTest(), table.tableHeader.font)
+                assertTrue("表头中文不能显示成方框", table.tableHeader.font.canDisplay('中'))
                 assertEquals(chineseFont, panel.rowHeaderTableForTest().font)
                 assertEquals(chineseFont, table.font)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test header uses datagrip style icons and platform font`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                val table = panel.tableForTest()
+
+                // id 列用主键图标，其余列用通用数据列图标
+                assertSame(AllIcons.Nodes.FieldPK, headerCell(table, 0).icon)
+                assertSame(AllIcons.Nodes.DataColumn, headerCell(table, 1).icon)
+                // 表头不再跟随数据区编辑器字体，使用平台表头 UI 字体
+                assertEquals(panel.headerFontForTest(), table.tableHeader.font)
             }
         } finally {
             disposeView(view)
@@ -298,9 +324,28 @@ class DebugResultTableTest : BasePlatformTestCase() {
                 assertEquals("5\ta", panel.lastCopiedTextForTest())
 
                 val headerMenu = panel.headerPopupForTest(1)
-                assertEquals(listOf("Copy Column"), menuTexts(headerMenu))
+                assertEquals(listOf("Copy Column", "Copy Column Name"), menuTexts(headerMenu))
+                clickMenuItem(headerMenu, "Copy Column Name")
+                assertEquals("projectName", panel.lastCopiedTextForTest())
                 clickMenuItem(headerMenu, "Copy Column")
                 assertEquals("a\nb", panel.lastCopiedTextForTest())
+
+                // 菜单项悬浮效果：移入高亮（armed），移出恢复
+                val copyItem = headerMenu.components.filterIsInstance<JMenuItem>().first()
+                copyItem.dispatchEvent(
+                    MouseEvent(
+                        copyItem, MouseEvent.MOUSE_ENTERED, System.currentTimeMillis(),
+                        0, 1, 1, 0, false
+                    )
+                )
+                assertTrue("鼠标悬停菜单项应高亮", copyItem.isArmed)
+                copyItem.dispatchEvent(
+                    MouseEvent(
+                        copyItem, MouseEvent.MOUSE_EXITED, System.currentTimeMillis(),
+                        0, -1, -1, 0, false
+                    )
+                )
+                assertFalse("鼠标移出后应恢复普通状态", copyItem.isArmed)
             }
         } finally {
             disposeView(view)
@@ -363,6 +408,248 @@ class DebugResultTableTest : BasePlatformTestCase() {
                 // 行号仍与行数对齐；排序后旧的选中状态已清空
                 assertEquals(listOf("1", "2", "3"), panel.rowNumbersForTest())
                 assertEquals(0, panel.tableForTest().selectedRowCount)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test header drag reorders columns and keeps filters and sorting`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.PageResult",
+                    "json",
+                    """[{"id":2,"name":"b"},{"id":1,"name":"a"},{"id":1,"name":"b"}]""",
+                    3
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+
+                // 先按 id=1 筛选、再按 name 升序，构造带筛选与排序的视图
+                panel.applyColumnFilterForTest(0, setOf("1"))
+                panel.sortByForTest(1, true)
+                assertEquals(listOf(listOf("1", "a"), listOf("1", "b")), panel.rowsForTest())
+
+                // 把 id 列拖到 name 后面：列、行、筛选键与排序键一起移动
+                panel.moveColumnForTest(0, 2)
+
+                assertEquals(listOf("name", "id"), panel.headersForTest())
+                assertEquals(listOf(listOf("a", "1"), listOf("b", "1")), panel.rowsForTest())
+                assertEquals(listOf(0 to true), panel.sortKeysForTest())
+
+                // 筛选仍然绑定在 id 列（新下标 1）：取消后其余行按 name 升序恢复
+                panel.applyColumnFilterForTest(1, null)
+                assertEquals(
+                    listOf(listOf("a", "1"), listOf("b", "2"), listOf("b", "1")),
+                    panel.rowsForTest()
+                )
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test dragging header reorders columns`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                val table = panel.tableForTest()
+                val header = table.tableHeader
+                header.size = Dimension(table.columnModel.totalColumnWidth, JBUI.scale(30))
+                val first = table.columnModel.getColumn(0).width
+                val second = table.columnModel.getColumn(1).width
+                val pressX = JBUI.scale(10)
+                val pressY = JBUI.scale(6)
+                // 越过第二列中线：第二列应实时移入缺口，被拖列落到位置 1
+                val dragX = first + second / 2 + JBUI.scale(10)
+                // 同时向下拖动，验证整列浮层支持二维移动
+                val dragY = pressY + JBUI.scale(12)
+                val now = System.currentTimeMillis()
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_PRESSED, now, 0,
+                        pressX, pressY, 1, false, MouseEvent.BUTTON1
+                    )
+                )
+                // 单击只选中列，还没超过拖动阈值
+                assertEquals("按下时还不应进入拖动", -1, panel.draggedColumnPositionForTest())
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_DRAGGED, now + 1,
+                        MouseEvent.BUTTON1_DOWN_MASK, dragX, dragY, 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
+                // 浮层二维偏移：水平越过中线、垂直保持鼠标位移
+                assertEquals(dragX - pressX to dragY - pressY, panel.dragOffsetForTest())
+                assertEquals("被拖列应实时落到位置 1", 1, panel.draggedColumnPositionForTest())
+                // 相邻列已经实时移入缺口，不需要等到松开
+                assertEquals(listOf("projectName", "id"), panel.headersForTest())
+                assertEquals(listOf(listOf("a", "5"), listOf("b", "15")), panel.rowsForTest())
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_RELEASED, now + 2,
+                        MouseEvent.BUTTON1_DOWN_MASK, dragX, dragY, 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
+                assertEquals("松开后整列浮层状态应清理", -1, panel.draggedColumnPositionForTest())
+                assertEquals(listOf("projectName", "id"), panel.headersForTest())
+                assertEquals(listOf(listOf("a", "5"), listOf("b", "15")), panel.rowsForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test dragging near viewport edge auto scrolls horizontally`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.Row",
+                    "json",
+                    """[{"c1":"1","c2":"2","c3":"3","c4":"4","c5":"5"}]""",
+                    1
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                panel.setSize(JBUI.scale(320), JBUI.scale(300))
+                val table = panel.tableForTest()
+                val header = table.tableHeader
+                panel.scrollPaneForTest().setColumnHeaderView(header)
+                layoutDeep(panel)
+                header.size = Dimension(table.columnModel.totalColumnWidth, JBUI.scale(24))
+                val viewport = panel.scrollPaneForTest().viewport
+                assertTrue(
+                    "测试场景必须存在横向滚动条",
+                    table.columnModel.totalColumnWidth > viewport.width
+                )
+
+                val now = System.currentTimeMillis()
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_PRESSED, now, 0,
+                        JBUI.scale(10), JBUI.scale(6), 1, false, MouseEvent.BUTTON1
+                    )
+                )
+                // 指针停在视口右边缘附近（内容坐标）
+                val edgeContentX = viewport.viewRect.x + viewport.width - JBUI.scale(4)
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_DRAGGED, now + 1,
+                        MouseEvent.BUTTON1_DOWN_MASK, edgeContentX, JBUI.scale(6), 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
+                assertEquals(0, viewport.viewPosition.x)
+                repeat(5) { panel.autoScrollForTest() }
+                assertTrue(
+                    "拖到右边缘应自动向右滚动",
+                    viewport.viewPosition.x > 0
+                )
+
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_RELEASED, now + 2,
+                        MouseEvent.BUTTON1_DOWN_MASK, edgeContentX, JBUI.scale(6), 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test dragging column ghost paints header and cells`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                panel.setSize(JBUI.scale(800), JBUI.scale(500))
+                val table = panel.tableForTest()
+                val header = table.tableHeader
+                // 无头测试不会触发 JTable.addNotify 的表头装配，手动把表头交给滚动面板
+                panel.scrollPaneForTest().setColumnHeaderView(header)
+                layoutDeep(panel)
+                header.size = Dimension(table.columnModel.totalColumnWidth, JBUI.scale(24))
+                val first = table.columnModel.getColumn(0).width
+                val second = table.columnModel.getColumn(1).width
+                val pressX = JBUI.scale(10)
+                val dragX = first + second / 2 + JBUI.scale(10)
+                val now = System.currentTimeMillis()
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_PRESSED, now, 0,
+                        pressX, JBUI.scale(6), 1, false, MouseEvent.BUTTON1
+                    )
+                )
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_DRAGGED, now + 1,
+                        MouseEvent.BUTTON1_DOWN_MASK, dragX, JBUI.scale(6), 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
+
+                val image = BufferedImage(panel.width, panel.height, BufferedImage.TYPE_INT_ARGB)
+                val graphics = image.createGraphics()
+                try {
+                    panel.paint(graphics)
+                } finally {
+                    graphics.dispose()
+                }
+
+                // 浮层表头内必须有列图标/文字等非背景像素，不能只有边框
+                val headerTop = SwingUtilities.convertPoint(header, 0, 0, panel).y
+                val ghostX = panel.dragGhostXForTest()
+                val background = UIUtil.getPanelBackground().rgb
+                var hasContent = false
+                for (x in ghostX + JBUI.scale(4) until ghostX + JBUI.scale(40)) {
+                    for (y in headerTop + JBUI.scale(2) until headerTop + header.height - JBUI.scale(2)) {
+                        if (image.getRGB(x, y) != background) {
+                            hasContent = true
+                            break
+                        }
+                    }
+                    if (hasContent) {
+                        break
+                    }
+                }
+                assertTrue("浮层表头应绘制列图标与文字，而不是只有边框", hasContent)
+
+                // 浮层数据区也必须画出单元格内容，而不是只有空框
+                val firstCellRect = table.getCellRect(0, 0, true)
+                val rowY = SwingUtilities.convertPoint(table, 0, firstCellRect.y, panel).y
+                var hasCellContent = false
+                for (x in ghostX + JBUI.scale(2) until ghostX + first - JBUI.scale(2)) {
+                    for (y in rowY + JBUI.scale(2) until rowY + firstCellRect.height - JBUI.scale(2)) {
+                        if (image.getRGB(x, y) != background) {
+                            hasCellContent = true
+                            break
+                        }
+                    }
+                    if (hasCellContent) {
+                        break
+                    }
+                }
+                assertTrue("浮层应绘制整列的数据单元格", hasCellContent)
+
+                header.dispatchEvent(
+                    MouseEvent(
+                        header, MouseEvent.MOUSE_RELEASED, now + 2,
+                        MouseEvent.BUTTON1_DOWN_MASK, dragX, JBUI.scale(6), 1, false,
+                        MouseEvent.BUTTON1
+                    )
+                )
             }
         } finally {
             disposeView(view)
@@ -473,16 +760,184 @@ class DebugResultTableTest : BasePlatformTestCase() {
                 panel.toggleColumnForTest(1)
                 assertEquals(2, table.selectedColumnCount)
                 val columnMenu = panel.headerPopupForTest(1)
-                assertEquals(listOf("Copy Columns"), menuTexts(columnMenu))
+                assertEquals(listOf("Copy Columns", "Copy Column Names"), menuTexts(columnMenu))
                 clickMenuItem(columnMenu, "Copy Columns")
                 assertEquals("5\ta\n15\tb", panel.lastCopiedTextForTest())
+                clickMenuItem(columnMenu, "Copy Column Names")
+                assertEquals("id\nprojectName", panel.lastCopiedTextForTest())
                 // 整列选中时在数据区右键同样只复制整列
-                assertEquals(listOf("Copy Columns"), menuTexts(panel.dataPopupForTest(1, 1)))
+                assertEquals(
+                    listOf("Copy Columns", "Copy Column Names"),
+                    menuTexts(panel.dataPopupForTest(1, 1))
+                )
                 panel.toggleColumnForTest(1)
                 assertEquals(1, table.selectedColumnCount)
-                assertEquals("Copy Column", menuTexts(panel.dataPopupForTest(0, 0)).single())
+                assertEquals(
+                    listOf("Copy Column", "Copy Column Name"),
+                    menuTexts(panel.dataPopupForTest(0, 0))
+                )
                 panel.selectColumnForTest(0)
                 assertEquals("再次点击唯一选中的列取消选择", 0, table.selectedColumnCount)
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test result json keys use the property key color`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                val editor = view.ensureEditorForTest()
+                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                assertNotNull(editor)
+                // json 里两个对象各有 id/projectName 两个属性名
+                assertEquals("属性名各有一条语义高亮", 4, view.jsonKeyHighlighterCountForTest())
+                val expected = editor!!.colorsScheme
+                    .getAttributes(JsonSyntaxHighlighterFactory.JSON_PROPERTY_KEY)
+                    ?.foregroundColor
+                assertNotNull("scheme 应定义 JSON 属性名颜色", expected)
+                assertEquals("应使用与 Args 相同的 JSON key 颜色", expected, view.jsonKeyForegroundForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test table header shows field comments on hover`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.PageResult",
+                    "json",
+                    json,
+                    3,
+                    comments = mapOf("id" to "主键", "projectName" to "项目名")
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                assertEquals("主键", panel.headerTooltipForTest(0))
+                assertEquals("项目名", panel.headerTooltipForTest(1))
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test table paginates large results`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                val body = (0 until 1201).joinToString(",", "[", "]") { """{"id":$it}""" }
+                view.showSuccess("demo.PageResult", "json", body, 3)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                assertEquals(1201, panel.totalRowsForTest())
+                assertEquals(500, panel.rowsForTest().size)
+                assertEquals("1", panel.rowNumbersForTest().first())
+                assertEquals("500", panel.rowNumbersForTest().last())
+                assertEquals("1-500 of 1201", panel.pageLabelForTest())
+                assertTrue(panel.pagerVisibleForTest())
+
+                // 翻到第 3 页：只剩 201 行，行号继续使用绝对序号
+                panel.goToPageForTest(3)
+                assertEquals(3, panel.currentPageForTest())
+                assertEquals(201, panel.rowsForTest().size)
+                assertEquals("1001", panel.rowNumbersForTest().first())
+                assertEquals("1201", panel.rowNumbersForTest().last())
+                assertEquals("1001-1201 of 1201", panel.pageLabelForTest())
+
+                // 切换每页行数：回到第 1 页
+                panel.setPageSizeForTest(1000)
+                assertEquals(1, panel.currentPageForTest())
+                assertEquals(1000, panel.rowsForTest().size)
+                assertEquals("1-1000 of 1201", panel.pageLabelForTest())
+
+                // 筛选后总页数收缩，自动回到第 1 页
+                panel.goToPageForTest(2)
+                panel.applyColumnFilterForTest(0, setOf("5"))
+                assertEquals(1, panel.currentPageForTest())
+                assertEquals(listOf(listOf("5")), panel.rowsForTest())
+                assertEquals("1-1 of 1", panel.pageLabelForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test toolbar copy follows table mode`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", json, 3)
+                assertEquals("JSON 模式复制正文", json, view.copyTextForTest())
+
+                view.toggleTableForTest()
+                assertEquals(
+                    "表格模式复制表头与当前可见行",
+                    "id\tprojectName\n5\ta\n15\tb",
+                    view.copyTextForTest()
+                )
+
+                // 过滤只影响表格视图：复制内容跟随表格里还剩的行
+                view.tablePanelForTest().applyColumnFilterForTest(0, setOf("15"))
+                assertEquals("id\tprojectName\n15\tb", view.copyTextForTest())
+
+                view.toggleTableForTest()
+                assertEquals("回到 JSON 模式继续复制正文", json, view.copyTextForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test dragging row numbers selects a row range`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess(
+                    "demo.PageResult",
+                    "json",
+                    """[{"id":1},{"id":2},{"id":3},{"id":4}]""",
+                    3
+                )
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+                val table = panel.tableForTest()
+                val rowTable = panel.rowHeaderTableForTest()
+                val x = JBUI.scale(6)
+                fun y(row: Int) = row * rowTable.rowHeight + rowTable.rowHeight / 2
+                fun fire(id: Int, modifiers: Int, row: Int) = rowTable.dispatchEvent(
+                    MouseEvent(
+                        rowTable, id, System.currentTimeMillis(), modifiers,
+                        x, y(row), 1, false, MouseEvent.BUTTON1
+                    )
+                )
+
+                // 按下第 1 行后拖到第 3 行：主表应连续选中 1~3 行
+                fire(MouseEvent.MOUSE_PRESSED, 0, 0)
+                fire(MouseEvent.MOUSE_DRAGGED, MouseEvent.BUTTON1_DOWN_MASK, 2)
+                assertEquals(
+                    "拖到第 3 行应选中 1~3 行",
+                    listOf(0, 1, 2),
+                    table.selectedRows.toList()
+                )
+                assertEquals(
+                    "行号高亮跟随主表多选",
+                    listOf(0, 1, 2),
+                    (0 until rowTable.rowCount).filter { rowTable.selectionModel.isSelectedIndex(it) }
+                )
+                panel.copySelectionForTest()
+                assertEquals("拖动选中的多行应整体复制", "1\n2\n3", panel.lastCopiedTextForTest())
+
+                // 拖回第 2 行：区间按当前落点收窄
+                fire(MouseEvent.MOUSE_DRAGGED, MouseEvent.BUTTON1_DOWN_MASK, 1)
+                assertEquals(listOf(0, 1), table.selectedRows.toList())
+
+                fire(MouseEvent.MOUSE_RELEASED, 0, 1)
+                assertEquals("松开后选择保持", listOf(0, 1), table.selectedRows.toList())
             }
         } finally {
             disposeView(view)
@@ -553,6 +1008,27 @@ class DebugResultTableTest : BasePlatformTestCase() {
                     panel.rowsForTest()
                 )
                 assertEquals(listOf("1", "2", "3"), panel.rowNumbersForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    fun `test empty column filter hides all rows`() {
+        val view = createView()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("demo.PageResult", "json", """[{"id":1},{"id":2}]""", 1)
+                view.toggleTableForTest()
+                val panel = view.tablePanelForTest()
+
+                // 主动切回全不选后应用空筛选：没有值被允许，表格显示 0 行
+                panel.applyColumnFilterForTest(0, emptySet())
+                assertEquals(emptyList<List<String>>(), panel.rowsForTest())
+
+                // 清除筛选后恢复全部行
+                panel.applyColumnFilterForTest(0, null)
+                assertEquals(listOf(listOf("1"), listOf("2")), panel.rowsForTest())
             }
         } finally {
             disposeView(view)
@@ -660,6 +1136,15 @@ class DebugResultTableTest : BasePlatformTestCase() {
 
     private fun disposeView(view: DebugResultView) {
         ApplicationManager.getApplication().invokeAndWait { Disposer.dispose(view) }
+    }
+
+    /** 递归布局：无头测试里面板没有真实窗口，手动让滚动面板/表头/表格拿到尺寸。 */
+    private fun layoutDeep(component: Component) {
+        component.doLayout()
+        if (component is Container) {
+            component.components.forEach { layoutDeep(it) }
+        }
+        component.validate()
     }
 
     private fun menuTexts(menu: JPopupMenu): List<String> =

@@ -225,6 +225,48 @@ class DebugArgumentCodecTest {
     }
 
     @Test
+    fun `json mode rejects parameter without jackson creator`() {
+        val page = parameter(
+            "page",
+            "com.example.Page",
+            DebugParameterKind.OBJECT,
+            jsonCreatable = false
+        )
+
+        val failure = try {
+            DebugArgumentCodec.encodeJson("""{"page":{"pageNum":0}}""", listOf(page))
+            null
+        } catch (e: DebugArgumentCodec.CodecException) {
+            e
+        }
+
+        // 自动模式选择之外的手动 Json/Form 切换也不能落到运行期反序列化异常
+        assertNotNull(failure)
+        assertTrue(failure!!.message.orEmpty().contains("无法由 JSON 构造"))
+    }
+
+    @Test
+    fun `label java mode encodes parameter without jackson creator`() {
+        val page = parameter(
+            "page",
+            "com.example.Page",
+            DebugParameterKind.OBJECT,
+            jsonCreatable = false
+        )
+        val source = "public class LuckyDebugArg0 {" +
+            " public static com.example.Page create() { return null; } }"
+
+        val encoded = DebugArgumentCodec.encodeLabel(
+            listOf(DebugLabelInput(0, DebugLabelMode.JAVA, source)),
+            listOf(page)
+        )
+
+        // 默认 Java 模式仍可正常提交，由 launcher 编译 create()
+        assertEquals("java", encoded[0].asJsonObject["type"].asString)
+        assertEquals(source, encoded[0].asJsonObject["source"].asString)
+    }
+
+    @Test
     fun `label text round trips java code as is`() {
         val listener = parameter("listener", "com.example.EventListener", DebugParameterKind.CODE)
         val source = "public class L {\n    public static X create() { return null; }\n}"
@@ -690,7 +732,8 @@ class DebugArgumentCodecTest {
         unsupportedReason: String? = null,
         description: String? = null,
         fields: List<DebugParameter> = emptyList(),
-        element: DebugParameter? = null
+        element: DebugParameter? = null,
+        jsonCreatable: Boolean = true
     ) = DebugParameter(
         index = 0,
         name = name,
@@ -700,6 +743,7 @@ class DebugArgumentCodecTest {
         unsupportedReason = unsupportedReason,
         description = description,
         fields = fields,
-        element = element
+        element = element,
+        jsonCreatable = jsonCreatable
     )
 }

@@ -1,0 +1,10 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+    <!--
+        Lucky HttpClient 调用记录页签图标（Light 主题）。
+        实心圆盘与 Navigator 四叶草、Debug 纸飞机一样以整块色块为主；
+        镂空指针用完整的直角 L 形轮廓绘制，交叉处没有凹口或实心块。
+    -->
+    <path fill-rule="evenodd" fill="#59A869"
+          d="M8 1.6A6.4 6.4 0 1 1 8 14.4A6.4 6.4 0 1 1 8 1.6Z
+             M7.3 4.1L8.7 4.1L8.7 7.3L11.9 7.3L11.9 8.7L7.3 8.7Z"/>
+</svg>

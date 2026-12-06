@@ -1,10 +1,12 @@
 package com.luckyframework.idea.debug.invoke
 
 import com.google.gson.JsonObject
+import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.debug.protocol.DebugRequest
 import com.luckyframework.idea.debug.protocol.DebugResponse
 import com.luckyframework.idea.debug.rpc.DebugTimeoutException
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -151,84 +153,64 @@ class DebugCallExecutorTest {
     }
 
     @Test
-    fun `bytes result reports base64 length`() {
+    fun `binary result carries raw frame body and size`() {
+        val content = byteArrayOf(1, 2, 3)
         val executor = executorWith(JsonObject().apply {
             addProperty("returnType", "byte[]")
-            addProperty("resultKind", "bytes")
-            addProperty("base64", "AQID")
-        })
+            addProperty("resultKind", "binary")
+            addProperty("size", content.size)
+        }, body = content)
 
         val outcome = executor.invoke(target()) as DebugCallOutcome.Success
 
-        assertTrue(outcome.body.contains("Base64 长度：4"))
-        assertTrue(outcome.body.contains("AQID"))
+        assertEquals("binary", outcome.kind)
+        assertArrayEquals(content, outcome.binary?.content)
+        assertEquals(3L, outcome.binary?.size)
+        assertEquals("", outcome.body)
     }
 
     @Test
-    fun `response result is expanded as json`() {
-        val response = JsonObject().apply {
-            addProperty("status", 200)
-            addProperty("contentType", "application/json")
-        }
-        val executor = executorWith(JsonObject().apply {
-            addProperty("returnType", "com.luckyframework.httpclient.core.meta.Response")
-            addProperty("resultKind", "response")
-            add("response", response)
-        })
-
-        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
-
-        assertEquals("response", outcome.kind)
-        assertTrue(outcome.body.contains("\"status\": 200"))
-    }
-
-    @Test
-    fun `truncated text result is flagged for the result view`() {
+    fun `large json skips pretty printing`() {
+        val value = "x".repeat(DebugRenderLimits.MAX_RENDERED_CHARS + 1)
         val executor = executorWith(JsonObject().apply {
             addProperty("returnType", "java.lang.String")
-            addProperty("resultKind", "text")
-            addProperty("result", "<!DOCTYPE html><html><head>")
-            addProperty("truncated", true)
+            addProperty("resultKind", "json")
+            addProperty("result", """{"v":"$value"}""")
         })
 
         val outcome = executor.invoke(target()) as DebugCallOutcome.Success
 
-        assertTrue("文本被截断时需要把标记带到 UI", outcome.truncated)
+        assertEquals("json", outcome.kind)
+        assertFalse("超过展示阈值时不应重新缩进", outcome.body.contains("\n"))
     }
 
     @Test
-    fun `bytes truncation stays in the body instead of the flag`() {
+    fun `file result exposes path and size`() {
         val executor = executorWith(JsonObject().apply {
-            addProperty("returnType", "byte[]")
-            addProperty("resultKind", "bytes")
-            addProperty("base64", "AQID")
-            addProperty("truncated", true)
+            addProperty("returnType", "java.io.File")
+            addProperty("resultKind", "file")
+            addProperty("filePath", "/tmp/lucky-debug/result.bin")
+            addProperty("size", 128)
+            addProperty("exists", true)
         })
 
         val outcome = executor.invoke(target()) as DebugCallOutcome.Success
 
-        assertFalse("二进制只在正文里标注截断", outcome.truncated)
-        assertTrue(outcome.body.contains("（已截断）"))
+        assertEquals("file", outcome.kind)
+        assertEquals("/tmp/lucky-debug/result.bin", outcome.file?.path)
+        assertEquals(128L, outcome.file?.size)
+        assertTrue(outcome.file?.exists == true)
+        assertEquals("", outcome.body)
     }
 
-    @Test
-    fun `response size marker is not treated as truncation`() {
-        val executor = executorWith(JsonObject().apply {
-            addProperty("returnType", "com.luckyframework.httpclient.core.meta.Response")
-            addProperty("resultKind", "response")
-            addProperty("truncated", true)
-            add("response", JsonObject().apply { addProperty("status", 200) })
-        })
+    private fun executorWith(payload: JsonObject, body: ByteArray? = null): DebugCallExecutor =
+        DebugCallExecutor { _, _ -> okResponse(payload, body = body) }
 
-        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
-
-        assertFalse("Response 的标记只表示体积大，正文并未截断", outcome.truncated)
-    }
-
-    private fun executorWith(payload: JsonObject): DebugCallExecutor =
-        DebugCallExecutor { _, _ -> okResponse(payload) }
-
-    private fun okResponse(payload: JsonObject, elapsedMs: Long = 12L): DebugResponse {
+    private fun okResponse(
+        payload: JsonObject,
+        elapsedMs: Long = 12L,
+        body: ByteArray? = null
+    ): DebugResponse {
         val root = JsonObject().apply {
             addProperty("id", "req-1")
             addProperty("op", "invoke")
@@ -237,7 +219,7 @@ class DebugCallExecutorTest {
             add("payload", payload)
             addProperty("elapsedMs", elapsedMs)
         }
-        return DebugResponse.parse(root.toString())
+        return DebugResponse.parse(root.toString(), body)
     }
 
     private fun errorResponse(code: String, message: String, stack: String?): DebugResponse {

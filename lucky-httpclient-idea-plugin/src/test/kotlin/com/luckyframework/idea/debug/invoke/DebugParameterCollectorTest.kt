@@ -636,6 +636,168 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals(DebugParameterKind.CODE, collect("listen").single().kind)
     }
 
+    fun testConcreteClassWithoutJacksonCreatorFallsBackToJavaCode() {
+        configure(
+            """
+            package p;
+
+            class Page {
+                private final Integer pageNum;
+                private final Integer pageSize;
+
+                private Page(Integer pageNum, Integer pageSize) {
+                    this.pageNum = pageNum;
+                    this.pageSize = pageSize;
+                }
+
+                public static Page of(Integer pageNum, Integer pageSize) {
+                    return new Page(pageNum, pageSize);
+                }
+            }
+
+            class Api {
+                void query(Page page) {
+                }
+            }
+            """
+        )
+
+        val parameter = collect("query").single()
+
+        // 只有带参构造与普通静态工厂，没有 @JsonCreator：Jackson 无法反序列化
+        assertEquals(DebugParameterKind.OBJECT, parameter.kind)
+        assertFalse(parameter.jsonCreatable)
+        assertEquals(DebugLabelMode.JAVA, parameter.defaultLabelMode)
+        // 字段仍保留，Form/Label 的 JSON 模板可以继续展示结构
+        assertEquals(listOf("pageNum", "pageSize"), parameter.fields.map { it.name })
+    }
+
+    fun testJacksonCreationEntryPointsKeepJsonMode() {
+        configure(
+            """
+            package p;
+
+            import com.fasterxml.jackson.annotation.JsonCreator;
+
+            class Implicit {
+                private String city;
+            }
+
+            class PrivateNoArg {
+                private PrivateNoArg() {
+                }
+            }
+
+            class Factory {
+                private Factory(String city) {
+                }
+
+                @JsonCreator
+                public static Factory of(String city) {
+                    return new Factory(city);
+                }
+            }
+
+            record Recorded(int pageNum) {
+            }
+
+            class Api {
+                void query(Implicit implicit, PrivateNoArg privateNoArg,
+                           Factory factory, Recorded recorded) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("query")
+
+        // 隐式无参构造、私有或无参构造、@JsonCreator 与 record 都有 Jackson 创建入口
+        assertTrue(parameters[0].jsonCreatable)
+        assertTrue(parameters[1].jsonCreatable)
+        assertTrue(parameters[2].jsonCreatable)
+        assertTrue(parameters[3].jsonCreatable)
+        assertEquals(DebugLabelMode.JSON, parameters[0].defaultLabelMode)
+        assertEquals(DebugLabelMode.JSON, parameters[2].defaultLabelMode)
+    }
+
+    fun testNestedNonCreatableTypesPropagateToOuterParameter() {
+        configure(
+            """
+            package p;
+
+            import java.util.List;
+            import java.util.Map;
+
+            class Page {
+                private Page(Integer pageNum) {
+                }
+            }
+
+            class Request {
+                private Page page;
+            }
+
+            class Outer {
+                class Inner {
+                }
+            }
+
+            class Api {
+                void query(Request request, List<Page> pages, Map<String, Page> pageMap,
+                           Outer.Inner inner) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("query")
+
+        // 上层对象、列表、Map 与内部类都要递归检查，否则运行期才会抛出反序列化异常
+        assertFalse(parameters[0].jsonCreatable)
+        assertFalse(parameters[1].jsonCreatable)
+        assertFalse(parameters[2].jsonCreatable)
+        assertFalse(parameters[3].jsonCreatable)
+        assertEquals(DebugLabelMode.JAVA, parameters[0].defaultLabelMode)
+    }
+
+    fun testJacksonPolymorphicAndCustomDeserializerFieldsKeepJsonMode() {
+        configure(
+            """
+            package p;
+
+            import com.fasterxml.jackson.annotation.JsonTypeInfo;
+            import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+
+            @JsonTypeInfo(use = JsonTypeInfo.Id.CLASS)
+            interface Event {
+            }
+
+            @JsonDeserialize(using = MoneyDeserializer.class)
+            class Money {
+                private Money(int cents) {
+                }
+            }
+
+            class Request {
+                private Event event;
+                private Money money;
+            }
+
+            class Api {
+                void send(Request request) {
+                }
+            }
+            """
+        )
+
+        val parameter = collect("send").single()
+
+        // 多态接口由 @JsonTypeInfo 按类型标识构造子类，
+        // @JsonDeserialize(using=...) 把实例化交给自定义反序列化器
+        assertTrue(parameter.jsonCreatable)
+        assertTrue(parameter.fields.all { it.jsonCreatable })
+    }
+
     fun testJsonCapableInterfacesStayJsonArguments() {
         configure(
             """
@@ -743,6 +905,70 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals(DebugLabelMode.JSON, parameters[7].defaultLabelMode)
         assertEquals(DebugLabelMode.JAVA, parameters[8].defaultLabelMode)
         assertEquals(DebugLabelMode.JAVA, parameters[9].defaultLabelMode)
+    }
+
+    fun testValidationRulesAreCollectedFromParametersAndFields() {
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/NotBlank.java",
+            "package jakarta.validation.constraints; public @interface NotBlank {}"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/NotNull.java",
+            "package jakarta.validation.constraints; public @interface NotNull {}"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/Size.java",
+            "package jakarta.validation.constraints; public @interface Size { int min() default 0; int max() default 0; }"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/Pattern.java",
+            "package jakarta.validation.constraints; public @interface Pattern { String regexp(); }"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/Min.java",
+            "package jakarta.validation.constraints; public @interface Min { long value(); }"
+        )
+        configure(
+            """
+            package p;
+
+            import jakarta.validation.constraints.*;
+
+            class Api {
+                static class User {
+                    @NotNull
+                    @Size(min = 2, max = 8)
+                    String name;
+
+                    @Min(1)
+                    int age;
+                }
+
+                void save(@NotBlank @Pattern(regexp = "\\d+") String code, User user) {
+                }
+            }
+            """
+        )
+
+        val parameters = collect("save")
+        val code = parameters[0]
+        assertEquals(
+            listOf(DebugValidationKind.NOT_BLANK, DebugValidationKind.PATTERN),
+            code.validationRules.map { it.kind }
+        )
+        assertEquals("\\d+", code.validationRules.last().attributes["regexp"])
+
+        val user = parameters[1]
+        val name = user.fields.first { it.name == "name" }
+        assertEquals(
+            listOf(DebugValidationKind.NOT_NULL, DebugValidationKind.SIZE),
+            name.validationRules.map { it.kind }
+        )
+        assertEquals("2", name.validationRules.last().attributes["min"])
+        assertEquals("8", name.validationRules.last().attributes["max"])
+        val age = user.fields.first { it.name == "age" }
+        assertEquals(DebugValidationKind.MIN, age.validationRules.single().kind)
+        assertEquals("1", age.validationRules.single().attributes["value"])
     }
 
     private fun configure(text: String) {

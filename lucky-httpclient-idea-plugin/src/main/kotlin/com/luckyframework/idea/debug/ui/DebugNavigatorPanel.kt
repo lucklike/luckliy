@@ -38,6 +38,7 @@ import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ErrorBorderCapable
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
@@ -49,6 +50,7 @@ import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiFileFactory
 import com.intellij.psi.codeStyle.CodeStyleManager
 import com.intellij.psi.util.PsiTreeUtil
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
@@ -63,6 +65,10 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.container.DebugContainerService
+import com.luckyframework.idea.debug.history.DebugCallArgumentMode
+import com.luckyframework.idea.debug.history.DebugCallHistoryService
+import com.luckyframework.idea.debug.history.DebugCallRecord
+import com.luckyframework.idea.debug.history.DebugCallRecordFactory
 import com.luckyframework.idea.debug.invoke.DebugArgumentCodec
 import com.luckyframework.idea.debug.invoke.DebugCallExecutor
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
@@ -74,7 +80,10 @@ import com.luckyframework.idea.debug.invoke.DebugLabelInput
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
+import com.luckyframework.idea.debug.invoke.DebugParameterValidator
+import com.luckyframework.idea.debug.invoke.DebugResultScript
 import com.luckyframework.idea.debug.invoke.DebugTarget
+import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BasicStroke
@@ -102,6 +111,7 @@ import java.awt.geom.RoundRectangle2D
 import java.io.File
 import java.nio.file.Files
 import java.util.Base64
+import javax.swing.BorderFactory
 import javax.swing.BoxLayout
 import javax.swing.DefaultListCellRenderer
 import javax.swing.Icon
@@ -114,15 +124,19 @@ import javax.swing.JList
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
+import javax.swing.JScrollPane
 import javax.swing.JTabbedPane
 import javax.swing.ListCellRenderer
 import javax.swing.ScrollPaneConstants
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
+import javax.swing.border.Border
 import javax.swing.border.EmptyBorder
+import javax.swing.event.DocumentEvent as SwingDocumentEvent
 import javax.swing.event.PopupMenuEvent
 import javax.swing.event.PopupMenuListener
+import javax.swing.text.JTextComponent
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -164,6 +178,9 @@ class DebugNavigatorPanel(
         ModuleManager.getInstance(project).findModuleByName(target.moduleName)
 
     private val service: DebugContainerService = DebugContainerService.getInstance(project)
+
+    /** 调用完成后写入项目级调用历史；History 页订阅该服务实时刷新。 */
+    private val historyService: DebugCallHistoryService = DebugCallHistoryService.getInstance(project)
 
     private val settings: LuckyHttpClientSettings = LuckyHttpClientSettings.getInstance()
 
@@ -249,7 +266,7 @@ class DebugNavigatorPanel(
     private val busySpinner = BusySpinnerIcon(LuckyIcons.Send.iconWidth)
 
     /** 执行按钮右键菜单项：先重启容器，成功后运行当前方法。 */
-    private val restartAndRunItem = JMenuItem("Restart Container and Run Method").apply {
+    private val restartAndRunItem = JMenuItem("Restart Run", LuckyIcons.RestartRun).apply {
         addActionListener { restartContainerAndRun() }
     }
 
@@ -418,18 +435,38 @@ class DebugNavigatorPanel(
      * 折叠区域由 JSON 语言的 folding builder 基于 PSI 构建；
      * 纯文本 document 没有 PsiFile，编辑器只会高亮、不会出现折叠箭头。
      * 字段文档索引也挂在这个文件上，悬停 key 时由平台文档链读取。
+     * 面板在 EDT 上构建，PSI 创建统一放进读操作（见 [jsonPsiDocument]）。
      */
-    private val jsonPsiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(
-            JSON_EDITOR_FILE_NAME,
-            JsonFileType.INSTANCE,
-            initialJsonTemplate
-        )
-        .also {
-            DebugJsonDocumentation.attach(it, target.parameters)
-            // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
-            DebugJsonPsiCopySupport.bindOriginalFile(it)
+    private val jsonPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
+        Computable {
+            PsiFileFactory.getInstance(project)
+                .createFileFromText(
+                    JSON_EDITOR_FILE_NAME,
+                    JsonFileType.INSTANCE,
+                    initialJsonTemplate,
+                    System.currentTimeMillis(),
+                    // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
+                    // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
+                    true
+                )
+                .also {
+                    DebugJsonDocumentation.attach(it, target.parameters)
+                    // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
+                    DebugJsonPsiCopySupport.bindOriginalFile(it)
+                }
         }
+    )
+
+    /**
+     * JSON 编辑器背后的文档。
+     *
+     * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
+     * `InternalPsiVersioning.assertReadAccessOrVersionedEnvironment`）；
+     * 面板在 EDT 上构建时没有读锁，必须先在读操作里取出文档再交给编辑器。
+     */
+    private val jsonPsiDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { jsonPsiFile.viewProvider.document }
+    )
 
     /** JSON 参数编辑器软换行；与 Result/Logs 一致，默认单行横向滚动。 */
     private var jsonWrapLines = false
@@ -454,7 +491,7 @@ class DebugNavigatorPanel(
      * 平台不会替它跑折叠更新。
      */
     private val jsonEditor = object : EditorTextField(
-        jsonPsiFile.viewProvider.document,
+        jsonPsiDocument,
         project,
         JsonFileType.INSTANCE
     ) {
@@ -502,6 +539,8 @@ class DebugNavigatorPanel(
         addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 scheduleJsonFoldRegions(editor)
+                // Json 输入实时写入项目存储，重启 IDE 后按方法恢复
+                persistArguments()
             }
         })
     }
@@ -523,6 +562,8 @@ class DebugNavigatorPanel(
         val document = editor.document
         if (document.textLength == 0 || editor.isDisposed) {
             refreshJsonSyntaxErrors(editor)
+            refreshMainJsonValidation(editor)
+            JsonPropertyKeyHighlighter.clear(editor)
             jsonActions.refreshComments(editor)
             jsonActions.update()
             return
@@ -533,6 +574,9 @@ class DebugNavigatorPanel(
             psiManager.commitDocument(document)
         }
         refreshJsonSyntaxErrors(editor)
+        refreshMainJsonValidation(editor)
+        // key 颜色直接按 PSI 立即绘制，不等 daemon 的语义高亮
+        JsonPropertyKeyHighlighter.refresh(editor)
         val ranges = ApplicationManager.getApplication().runReadAction(
             Computable<List<Triple<Int, Int, String>>> {
                 val psiFile = psiManager.getPsiFile(document)
@@ -596,6 +640,29 @@ class DebugNavigatorPanel(
                 installJsonFoldRegions(editor)
             }
         }
+    }
+
+    /** 每个编辑器复用一个提示器；inlay 的生命周期跟随编辑器。 */
+    private fun validationHintsFor(editor: Editor, psiFile: () -> PsiFile?): JsonValidationHints =
+        jsonValidationHints.getOrPut(editor) { JsonValidationHints(editor, psiFile) }
+
+    /**
+     * 主 JSON 编辑器的类型/JSR-380 校验。
+     *
+     * 正文为空或 JSON 语法不合法时解析不出值，只清空旧提示；
+     * 语法错误本身由红色波浪线提示，避免两套错误信息互相干扰。
+     */
+    private fun refreshMainJsonValidation(editor: Editor) {
+        if (editor.isDisposed) {
+            return
+        }
+        val hints = validationHintsFor(editor) { jsonPsiFile }
+        val issues = if (editor.document.textLength == 0) {
+            emptyList()
+        } else {
+            DebugParameterValidator.validateJson(editor.document.text, target.parameters)
+        }
+        hints.refresh(issues)
     }
 
     /**
@@ -994,11 +1061,24 @@ class DebugNavigatorPanel(
         /** JSON 模式的工具栏动作；只在创建过 JSON 编辑器后存在。 */
         private var jsonEditorActions: JsonEditorActions? = null
 
+        /** 页底错误提示：Simple 模式红字；JSON 模式改用编辑器行尾 inlay。 */
+        val errorLabel = JBLabel().apply {
+            isOpaque = false
+            isVisible = false
+            foreground = VALIDATION_ERROR_RED
+            font = VALIDATION_ERROR_FONT
+            border = JBUI.Borders.empty(2, 4, 2, 4)
+        }
+
+        /** 当前 Simple 编辑器的错误描边；切换模式/错误消失时清理。 */
+        private var editorHighlight: ErrorHighlight? = null
+
         /** 页主体：当前模式的编辑器 + JSON 模式时的右侧工具栏；模式入口在参数标签上。 */
         val component: JPanel = JPanel(BorderLayout()).apply {
             isOpaque = false
             add(cards, BorderLayout.CENTER)
             add(toolbarSlot, BorderLayout.EAST)
+            add(errorLabel, BorderLayout.SOUTH)
         }
 
         /** 当前模式显示的编辑器。 */
@@ -1034,6 +1114,7 @@ class DebugNavigatorPanel(
             labelEditors[parameter.index] = currentEditor
             refreshComments()
             updateToolbar()
+            refreshValidation()
             cards.revalidate()
             cards.repaint()
             toolbarSlot.revalidate()
@@ -1063,6 +1144,23 @@ class DebugNavigatorPanel(
             WriteCommandAction.runWriteCommandAction(project) { currentEditor.document.setText(text) }
         }
 
+        /**
+         * 历史回填：切到记录中的传参方式并写入原始文本。
+         *
+         * 与 [applyFormValue] 不同，这里不做跨模式的值转换，直接写入历史原文，
+         * 保证回填内容与当时提交的完全一致。
+         */
+        fun applyHistoryInput(targetMode: DebugLabelMode, text: String) {
+            selectMode(targetMode)
+            WriteCommandAction.runWriteCommandAction(project) {
+                currentEditor.document.setText(text)
+            }
+            labelEditors[parameter.index] = currentEditor
+            refreshComments()
+            updateToolbar()
+            refreshValidation()
+        }
+
         /** 按全局开关重建 JSON 编辑器的字段注释；未创建的编辑器在首次显示时再建。 */
         fun refreshComments() {
             val actions = jsonEditorActions ?: return
@@ -1073,6 +1171,109 @@ class DebugNavigatorPanel(
 
         fun setSoftWraps(value: Boolean) {
             editors.values.forEach { it.setSoftWraps(value) }
+        }
+
+        /**
+         * 当前模式的实时校验。
+         *
+         * Simple 用输入框红边 + 下方红字；JSON 用编辑器行尾的红色 inlay；
+         * Java 代码无法在插件进程执行，执行期交给编译/反射报错。
+         */
+        fun refreshValidation() {
+            when (mode) {
+                DebugLabelMode.SIMPLE -> {
+                    refreshJsonHints(emptyList())
+                    showPageError(DebugParameterValidator.validateText(currentText, parameter))
+                }
+
+                DebugLabelMode.JSON -> {
+                    showPageError(null)
+                    refreshJsonHints(jsonIssues())
+                    // 立即给 key 上色，避免 daemon 触发前的绿→紫闪烁
+                    editors[DebugLabelMode.JSON]?.currentEditor(false)?.let {
+                        JsonPropertyKeyHighlighter.refresh(it)
+                    }
+                }
+
+                DebugLabelMode.JAVA -> {
+                    showPageError(null)
+                    refreshJsonHints(emptyList())
+                }
+            }
+        }
+
+        /** 执行前收集本参数在当前模式下的错误，并把提示刷新到界面。 */
+        fun validationErrors(): List<String> {
+            refreshValidation()
+            return when (mode) {
+                DebugLabelMode.SIMPLE ->
+                    listOfNotNull(DebugParameterValidator.validateText(currentText, parameter))
+                        .map { "${parameter.name}：$it" }
+
+                DebugLabelMode.JSON -> jsonIssues().map { issue ->
+                    val relative = issue.jsonPath.drop(1).joinToString(".")
+                    if (relative.isEmpty()) {
+                        "${parameter.name}：${issue.message}"
+                    } else {
+                        "${parameter.name}.$relative：${issue.message}"
+                    }
+                }
+
+                DebugLabelMode.JAVA -> emptyList()
+            }
+        }
+
+        /** 测试：Simple 模式当前显示的错误文案。 */
+        fun errorForTest(): String? =
+            errorLabel.takeIf { it.isVisible }?.text
+
+        /** 测试：JSON 编辑器当前渲染的校验提示文本。 */
+        fun jsonValidationMessagesForTest(): List<String> {
+            val editor = editors[DebugLabelMode.JSON]?.currentEditor(false) ?: return emptyList()
+            return jsonValidationHints[editor]?.messages().orEmpty()
+        }
+
+        private fun jsonIssues(): List<DebugParameterValidator.Issue> =
+            if (currentText.isBlank()) {
+                emptyList()
+            } else {
+                DebugParameterValidator.validateJsonValueText(currentText, parameter)
+            }
+
+        /** JSON 页的 inlay 由页面对应的虚拟文件定位；编辑器未创建时直接跳过。 */
+        private fun refreshJsonHints(issues: List<DebugParameterValidator.Issue>) {
+            val editor = editors[DebugLabelMode.JSON]?.currentEditor(false) ?: return
+            if (editor.isDisposed) {
+                return
+            }
+            // Label 编辑器里根就是参数值本身，没有参数名那一层路径
+            val relative = issues.map { issue -> issue.copy(jsonPath = issue.jsonPath.drop(1)) }
+            validationHintsFor(editor) { labelPsiFiles[parameter.index] }.refresh(relative)
+        }
+
+        private fun showPageError(message: String?) {
+            if (message == null || mode != DebugLabelMode.SIMPLE) {
+                editorHighlight?.set(false)
+                editorHighlight = null
+                if (errorLabel.isVisible) {
+                    errorLabel.isVisible = false
+                    component.revalidate()
+                    component.repaint()
+                }
+                return
+            }
+            if (editorHighlight == null) {
+                editorHighlight = ErrorHighlight(currentEditor.component)
+                editorHighlight?.set(true)
+            }
+            if (errorLabel.text != message) {
+                errorLabel.text = message
+            }
+            if (!errorLabel.isVisible) {
+                errorLabel.isVisible = true
+            }
+            component.revalidate()
+            component.repaint()
         }
 
         /** 测试：模拟在下拉里选择模式。 */
@@ -1103,6 +1304,23 @@ class DebugNavigatorPanel(
             }
             editors[target] = editor
             cards.add(editor.component, target.name)
+            // 三种编辑器共用实时校验：Simple 红框、JSON 行尾提示；Java 不校验
+            editor.document.addDocumentListener(object : DocumentListener {
+                override fun documentChanged(event: DocumentEvent) {
+                    // Label 输入实时写入项目存储，重启 IDE 后按方法恢复
+                    persistArguments()
+                    if (target == DebugLabelMode.JSON) {
+                        // JSON 提示要基于已提交的 PSI 定位，等本次文档事件结束再刷新
+                        ApplicationManager.getApplication().invokeLater {
+                            if (editors[target] === editor) {
+                                refreshValidation()
+                            }
+                        }
+                    } else if (editors[mode] === editor) {
+                        refreshValidation()
+                    }
+                }
+            })
             return editor
         }
 
@@ -1115,18 +1333,30 @@ class DebugNavigatorPanel(
         /** JSON 模式：虚拟 JSON 文件支撑高亮/补全，并挂上字段悬停文档。 */
         private fun createJsonEditor(initialText: String): LabelEditor {
             val fileType = JsonFileType.INSTANCE
-            val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
-                LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
-                fileType,
-                initialText
+            // 2026.3 起文档获取要求读访问：虚拟文件、字段索引与文档一起在读操作里准备
+            val (psiFile, document) = ApplicationManager.getApplication().runReadAction(
+                Computable<Pair<PsiFile, Document?>> {
+                    val file = PsiFileFactory.getInstance(project).createFileFromText(
+                        LABEL_EDITOR_FILE_PREFIX + parameter.index + ".json",
+                        fileType,
+                        initialText,
+                        System.currentTimeMillis(),
+                        // 与主 JSON 文件一致：3 参重载没有 virtualFile，必须显式开启事件系统
+                        true
+                    )
+                    if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
+                        DebugJsonDocumentation.attachFields(file, parameter)
+                    }
+                    // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
+                    DebugJsonPsiCopySupport.bindOriginalFile(file)
+                    file to file.viewProvider.document
+                }
             )
-            if (parameter.kind == DebugParameterKind.OBJECT && parameter.fields.isNotEmpty()) {
-                DebugJsonDocumentation.attachFields(psiFile, parameter)
-            }
-            // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
-            DebugJsonPsiCopySupport.bindOriginalFile(psiFile)
             labelPsiFiles[parameter.index] = psiFile
-            val field = newLabelEditor(psiFile.viewProvider.document, initialText, fileType)
+            val field = newLabelEditor(document, initialText, fileType) { editor ->
+                // 编辑器首次创建时立即上色，不等 daemon 的语义高亮
+                JsonPropertyKeyHighlighter.refresh(editor)
+            }
             val actions = JsonEditorActions(
                 editor = field,
                 psiFile = { psiFile },
@@ -1154,12 +1384,17 @@ class DebugNavigatorPanel(
         /** Java 模式：DebugCodeFile 真实文件编辑器，daemon 提供补全与检查。 */
         private fun createJavaEditor(initialText: String): LabelEditor {
             val fileType = JavaFileType.INSTANCE
-            val codeFile = DebugCodeFile.create(
-                project,
-                DebugCodeArguments.classNameOf(parameter.index) + ".java",
-                initialText
+            // 2026.3 起文档获取要求读访问：虚拟文件创建与文档取出放在同一个读操作里
+            val (codeFile, document) = ApplicationManager.getApplication().runReadAction(
+                Computable<Pair<DebugCodeFile?, Document?>> {
+                    val file = DebugCodeFile.create(
+                        project,
+                        DebugCodeArguments.classNameOf(parameter.index) + ".java",
+                        initialText
+                    )
+                    file to file?.psiFile?.viewProvider?.document
+                }
             )
-            val document = codeFile?.psiFile?.viewProvider?.document
             if (codeFile == null || document == null) {
                 // 虚拟文件创建失败时退回纯文本：仍能编辑与提交，只是没有补全
                 codeFile?.release()
@@ -1200,6 +1435,124 @@ class DebugNavigatorPanel(
     private val resultPage = JPanel(BorderLayout()).apply {
         add(resultView.component, BorderLayout.CENTER)
     }
+
+    /** 脚本按接口方法持久化：类名 + 方法签名，重载方法各自独立。 */
+    private val scriptKey: String = "${target.className}#${target.signature}"
+
+    private val scriptStore: DebugScriptStore = DebugScriptStore.getInstance(project)
+
+    /** Args 与 Script 使用同一个方法标识，重启 IDE 后按方法恢复输入。 */
+    private val argumentsKey: String = scriptKey
+
+    private val argumentsStore: DebugArgumentsStore = DebugArgumentsStore.getInstance(project)
+
+    /** 恢复参数期间抑制文档监听触发的保存，避免中间状态覆盖存储。 */
+    private var restoringArguments = false
+
+    /** Script 页：首次选中时创建编辑器，未打开时直接读取持久化内容或默认骨架。 */
+    private val scriptPage = JPanel(BorderLayout()).apply { isOpaque = false }
+
+    /** 当前面板的脚本编辑器；按需创建，未创建时读取持久化脚本或骨架。 */
+    private var scriptEditorState: ScriptEditorState? = null
+
+    /**
+     * 首次选中 Script 标签时创建编辑器。
+     *
+     * 不打开 Script 页的执行不会创建编辑器：此时脚本内容来自项目存储，
+     * 没有存储时使用默认恒等骨架，省去每个面板都加载 Java PSI 的开销。
+     */
+    private fun ensureScriptEditor() {
+        if (tabs.selectedIndex != tabs.indexOfComponent(scriptPage) || scriptEditorState != null) {
+            return
+        }
+        val state = createScriptEditor()
+        scriptEditorState = state
+        scriptPage.add(state.component, BorderLayout.CENTER)
+        scriptPage.revalidate()
+        scriptPage.repaint()
+    }
+
+    /**
+     * 创建 Script 编辑器：与 Args 的 Java 模式相同，走 DebugCodeFile + 真实文件编辑器。
+     *
+     * 创建失败时退回纯文本编辑器，脚本仍可编辑与提交，只是没有补全/语法检查。
+     * 文档变化直接写入项目级存储，切换调试页或重启 IDE 后恢复。
+     */
+    private fun createScriptEditor(): ScriptEditorState {
+        val initial = scriptStore.scriptOf(scriptKey) ?: DebugResultScript.skeleton(target)
+        val (codeFile, document) = ApplicationManager.getApplication().runReadAction(
+            Computable<Pair<DebugCodeFile?, Document?>> {
+                val file = DebugCodeFile.create(
+                    project,
+                    DebugResultScript.CLASS_NAME + ".java",
+                    initial
+                )
+                file to file?.psiFile?.viewProvider?.document
+            }
+        )
+        if (codeFile == null || document == null) {
+            codeFile?.release()
+            val field = EditorTextField(initial, project, JavaFileType.INSTANCE).apply {
+                setOneLineMode(false)
+                minimumSize = Dimension(0, 0)
+            }
+            return ScriptEditorState(field, { field.text }, { field.text = it })
+        }
+        val writeDocument: (String) -> Unit = { text ->
+            WriteCommandAction.runWriteCommandAction(project) { document.setText(text) }
+        }
+        val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
+        if (host == null) {
+            val field = EditorTextField(document, project, JavaFileType.INSTANCE).apply {
+                setOneLineMode(false)
+                minimumSize = Dimension(0, 0)
+            }
+            return ScriptEditorState(field, { field.text }, writeDocument, codeFile)
+        }
+        Disposer.register(alarmDisposable, host)
+        document.addDocumentListener(object : DocumentListener {
+            override fun documentChanged(event: DocumentEvent) {
+                scriptStore.putScript(scriptKey, document.text)
+            }
+        })
+        return ScriptEditorState(host.component, { document.text }, writeDocument, codeFile)
+    }
+
+    /**
+     * 执行时读取当前脚本。
+     *
+     * 编辑器未创建时读取持久化内容；都没有时返回默认骨架（等价于 return result）。
+     * 必须在 EDT 调用：编辑器文档只能在 UI 线程读取。
+     */
+    private fun scriptText(): String {
+        val state = scriptEditorState
+        return state?.readText()
+            ?: scriptStore.scriptOf(scriptKey)
+            ?: DebugResultScript.skeleton(target)
+    }
+
+    /**
+     * 执行时提交的脚本：与默认骨架完全一致时视为没有自定义，不发送脚本。
+     *
+     * 这样默认调用不受骨架可编译性影响（例如泛型返回类型无法在脚本里表达），
+     * 也保持 void 方法显示 void；用户改动过骨架（或持久化过脚本）才真正执行。
+     */
+    private fun scriptSourceForExecute(): String {
+        val text = scriptText()
+        return if (text.trim() == DebugResultScript.skeleton(target).trim()) "" else text
+    }
+
+    /**
+     * Script 编辑器的组件、读写入口；[codeFile] 在面板销毁时释放。
+     *
+     * [writeText] 供历史回填使用：编辑器的文本修改必须经过写命令。
+     */
+    private class ScriptEditorState(
+        val component: JComponent,
+        val readText: () -> String,
+        val writeText: (String) -> Unit,
+        val codeFile: DebugCodeFile? = null
+    )
 
     /** Logs 渲染直接复用平台控制台，字体、颜色与缩进和 Run 控制台一致。 */
     private val logView = ConsoleLogView(project)
@@ -1292,7 +1645,9 @@ class DebugNavigatorPanel(
 
     private val tabs = JTabbedPane().apply {
         addTab("Result", resultPage)
+        addTab("Script", scriptPage)
         addTab("Logs", logsPanel)
+        addChangeListener { ensureScriptEditor() }
     }
 
     /** 参数区标题：与 Result/Logs 选中标签一致的 Args 胶囊。 */
@@ -1385,6 +1740,12 @@ class DebugNavigatorPanel(
 
     private val inputFields = LinkedHashMap<String, ValueInput>()
 
+    /** 表单字段的错误展示：输入控件 + 下方红字说明。 */
+    private val formErrorUis = LinkedHashMap<String, FormErrorUi>()
+
+    /** 每个 JSON 编辑器上的校验 inlay；编辑器销毁时随之释放。 */
+    private val jsonValidationHints = LinkedHashMap<Editor, JsonValidationHints>()
+
     /** 表单里带本地文件选择按钮的路径（FILE/BYTES/流参数）。 */
     private val filePickerPaths = LinkedHashSet<String>()
 
@@ -1439,9 +1800,18 @@ class DebugNavigatorPanel(
 
     private val hasUnsupported = target.parameters.any { it.kind == DebugParameterKind.UNSUPPORTED }
 
-    /** 默认模式：代码参数只有 Label 能编辑；复杂参数（对象/列表/Map）走 JSON，简单类型保留逐字段表单。 */
+    /** 参数是否必须写 Java 代码：接口/抽象类，以及 Jackson 无法由 JSON 构造的实体。 */
+    private val requiresJavaCode = target.parameters.any {
+        it.kind == DebugParameterKind.CODE || !it.jsonCreatable
+    }
+
+    /**
+     * 默认模式：Java 代码参数只有 Label 能编辑；无 Jackson 创建入口的实体同理，
+     * 默认就进入 Label 避免执行时才报无参构造缺失；复杂参数（对象/列表/Map）走 JSON，
+     * 简单类型保留逐字段表单。
+     */
     private val defaultArgumentMode = when {
-        target.parameters.any { it.kind == DebugParameterKind.CODE } -> ArgumentMode.LABEL
+        requiresJavaCode -> ArgumentMode.LABEL
         target.parameters.any { isComplexArgument(it) } -> ArgumentMode.JSON
         else -> ArgumentMode.FORM
     }
@@ -1452,9 +1822,9 @@ class DebugNavigatorPanel(
         argumentCards.add(formCard, CARD_FORM)
         argumentCards.add(jsonPanel, CARD_JSON)
         argumentCards.add(labelCard, CARD_LABEL)
-        // 对象、列表与 Map 在表单里只能整段填 JSON，首次打开直接切到 JSON 模式
-        argumentMode = defaultArgumentMode
-        switchArgumentMode()
+        // 对象、列表与 Map 在表单里只能整段填 JSON，首次打开直接切到 JSON 模式；
+        // 有项目级存储时优先恢复上次的输入模式与值
+        restoreArguments()
         updateRequestUrl()
         buildLayout()
         // 首次同步图标条状态，日志为空时复制/清空保持禁用
@@ -1585,6 +1955,28 @@ class DebugNavigatorPanel(
     internal fun setInputValueForTest(path: String, value: String) {
         inputFields[path]?.write?.invoke(value)
     }
+
+    /** 表单字段当前显示的错误文案；没有错误时为 null。 */
+    internal fun formErrorForTest(path: String): String? =
+        formErrorUis[path]?.takeIf { it.showing }?.errorLabel?.text
+
+    /** 表单字段是否处于红色描边状态。 */
+    internal fun formErrorBorderShownForTest(path: String): Boolean =
+        formErrorUis[path]?.highlight?.isError == true
+
+    /** 主 JSON 编辑器当前渲染的校验提示文本。 */
+    internal fun jsonValidationMessagesForTest(): List<String> {
+        val editor = jsonEditor.getEditor(false) ?: return emptyList()
+        return jsonValidationHints[editor]?.messages().orEmpty()
+    }
+
+    /** Label 页 Simple 模式的错误文案；没有错误时为 null。 */
+    internal fun labelErrorForTest(index: Int): String? =
+        labelPages[index]?.errorForTest()
+
+    /** Label 页 JSON 编辑器当前渲染的校验提示文本。 */
+    internal fun labelJsonValidationMessagesForTest(index: Int): List<String> =
+        labelPages[index]?.jsonValidationMessagesForTest().orEmpty()
 
     /** 模拟选择了本地文件：FILE 填绝对路径，BYTES/流填 Base64。 */
     internal fun applyFileForTest(path: String, file: File, base64: Boolean) {
@@ -1772,6 +2164,13 @@ class DebugNavigatorPanel(
         (executeButton.componentPopupMenu?.components ?: emptyArray())
             .filterIsInstance<JMenuItem>()
             .map { it.text }
+
+    /** 执行按钮右键菜单项的图标；用于验证「重启容器并运行方法」带组合图标。 */
+    internal fun executeMenuItemIconForTest(): Icon? =
+        (executeButton.componentPopupMenu?.components ?: emptyArray())
+            .filterIsInstance<JMenuItem>()
+            .firstOrNull()
+            ?.icon
 
     internal fun resultFontFamilyForTest(): String? = resultView.fontFamilyForTest()
 
@@ -2221,6 +2620,7 @@ class DebugNavigatorPanel(
     private fun buildParameterRows() {
         parameterPanel.removeAll()
         inputFields.clear()
+        formErrorUis.clear()
         inputDescriptions.clear()
         filePickerPaths.clear()
         groupLabels.clear()
@@ -2385,6 +2785,25 @@ class DebugNavigatorPanel(
         if (parameter.kind == DebugParameterKind.FILE || parameter.kind == DebugParameterKind.BYTES) {
             filePickerPaths.add(key)
         }
+        // 输入框下方留一条错误提示位；出错时只切换可见性，不重建表单
+        val errorLabel = JBLabel().apply {
+            isOpaque = false
+            isVisible = false
+            foreground = VALIDATION_ERROR_RED
+            font = VALIDATION_ERROR_FONT
+            border = JBUI.Borders.empty(1, 2, 2, 2)
+        }
+        val holder = JPanel(BorderLayout(0, JBUI.scale(1))).apply {
+            isOpaque = false
+            add(input.component, BorderLayout.CENTER)
+            add(errorLabel, BorderLayout.SOUTH)
+        }
+        formErrorUis[key] = FormErrorUi(
+            input.component,
+            errorLabel,
+            ErrorHighlight(errorTargetOf(input.component))
+        )
+        installInputValidation(key, input)
         val nameLabel = JBLabel(label).apply {
             font = editorFont()
             border = JBUI.Borders.emptyLeft(JBUI.scale(FIELD_INDENT) * depth)
@@ -2410,7 +2829,7 @@ class DebugNavigatorPanel(
             }
         )
         parameterPanel.add(
-            input.component,
+            holder,
             GridBagConstraints().apply {
                 gridx = 2
                 gridy = row
@@ -2421,7 +2840,7 @@ class DebugNavigatorPanel(
         )
         rows?.add(nameLabel)
         rows?.add(typeLabel)
-        rows?.add(input.component)
+        rows?.add(holder)
         if (description != null) {
             parameterPanel.add(
                 description,
@@ -2485,6 +2904,102 @@ class DebugNavigatorPanel(
             foreground = UIUtil.getLabelDisabledForeground()
             toolTipText = text
         }
+    }
+
+    /**
+     * 给表单控件挂实时校验：文本框按文档变化、下拉框按选择变化。
+     *
+     * 程序化写回（模式切换恢复表单值）同样会触发文档事件，
+     * 因此切模式后也能立刻看到类型/约束错误。
+     */
+    private fun installInputValidation(key: String, input: ValueInput) {
+        findTextComponent(input.component)?.document?.addDocumentListener(
+            object : DocumentAdapter() {
+                override fun textChanged(e: SwingDocumentEvent) {
+                    validateFormField(key)
+                    // Form 输入实时写入项目存储，重启 IDE 后按方法恢复
+                    persistArguments()
+                }
+            }
+        )
+        findCombo(input.component)?.addItemListener {
+            validateFormField(key)
+            persistArguments()
+        }
+    }
+
+    /** 深度查找控件里的文本组件：输入框可能被滚动面板/按钮面板包裹。 */
+    private fun findTextComponent(component: Component): JTextComponent? = when (component) {
+        is JTextComponent -> component
+        is JScrollPane -> component.viewport?.view?.let(::findTextComponent)
+        is Container -> component.components.firstNotNullOfOrNull(::findTextComponent)
+        else -> null
+    }
+
+    /** 深度查找控件里的下拉框；没有时返回 null。 */
+    private fun findCombo(component: Component): JComboBox<*>? = when (component) {
+        is JComboBox<*> -> component
+        is Container -> component.components.firstNotNullOfOrNull(::findCombo)
+        else -> null
+    }
+
+    private fun validateFormField(key: String) {
+        val input = inputFields[key] ?: return
+        showFormError(key, DebugParameterValidator.validateText(input.read(), input.parameter))
+    }
+
+    /** 视觉上承载边框的输入控件：滚动面板优先，其次下拉框/文本框。 */
+    private fun errorTargetOf(component: JComponent): JComponent {
+        findScrollPane(component)?.let { return it }
+        findCombo(component)?.let { return it }
+        findTextComponent(component)?.let { return it }
+        return component
+    }
+
+    /** 深度查找滚动面板：容器输入（List/Map/对象/字节）的可见边框在外层滚动面板上。 */
+    private fun findScrollPane(component: Component): JScrollPane? = when (component) {
+        is JScrollPane -> component
+        is Container -> component.components.firstNotNullOfOrNull(::findScrollPane)
+        else -> null
+    }
+
+    /** 显示/清除单个表单字段的错误：输入框描边变红，下方显示错误描述。 */
+    private fun showFormError(key: String, message: String?) {
+        val ui = formErrorUis[key] ?: return
+        if (message.isNullOrEmpty()) {
+            if (!ui.showing) {
+                return
+            }
+            ui.showing = false
+            ui.highlight.set(false)
+            ui.errorLabel.isVisible = false
+        } else {
+            if (!ui.showing) {
+                ui.showing = true
+                ui.highlight.set(true)
+            }
+            if (ui.errorLabel.text != message) {
+                ui.errorLabel.text = message
+            }
+            ui.errorLabel.isVisible = true
+        }
+        ui.component.parent?.let {
+            it.revalidate()
+            it.repaint()
+        }
+    }
+
+    /** 执行前校验整张表单；返回带字段路径的错误列表，同时刷新每个字段的错误态。 */
+    private fun validateFormInputs(): List<String> {
+        val errors = ArrayList<String>()
+        for ((path, input) in inputFields) {
+            val message = DebugParameterValidator.validateText(input.read(), input.parameter)
+            showFormError(path, message)
+            if (message != null) {
+                errors += "$path：$message"
+            }
+        }
+        return errors
     }
 
     private fun inputFor(parameter: DebugParameter): ValueInput = when (parameter.kind) {
@@ -2707,10 +3222,8 @@ class DebugNavigatorPanel(
             showMessage("This method has unsupported parameters and cannot be invoked yet.")
             return
         }
-        if (target.parameters.any { it.kind == DebugParameterKind.CODE } &&
-            argumentMode != ArgumentMode.LABEL
-        ) {
-            showMessage("Java code parameters are only supported in Label mode.")
+        if (requiresJavaCode && argumentMode != ArgumentMode.LABEL) {
+            showMessage("Some parameters can only be constructed by Java code; switch to Label mode.")
             return
         }
         val jsonMode = argumentMode == ArgumentMode.JSON
@@ -2720,6 +3233,12 @@ class DebugNavigatorPanel(
         val values = if (jsonMode || labelMode) {
             emptyMap()
         } else {
+            // 先跑类型与 JSR-380 校验：错误直接标到输入框，不再带到执行期
+            val validationErrors = validateFormInputs()
+            if (validationErrors.isNotEmpty()) {
+                showMessage("参数校验未通过\n\n${validationErrors.joinToString("\n")}")
+                return
+            }
             try {
                 collectFormValues()
             } catch (e: DebugArgumentCodec.CodecException) {
@@ -2728,8 +3247,29 @@ class DebugNavigatorPanel(
             }
         }
         val jsonText = if (jsonMode) jsonEditor.text else null
+        if (jsonMode) {
+            val issues = DebugParameterValidator.validateJson(jsonText.orEmpty(), target.parameters)
+            jsonEditor.getEditor(false)?.let { refreshMainJsonValidation(it) }
+            if (issues.isNotEmpty()) {
+                showMessage(
+                    "参数校验未通过\n\n" + issues.joinToString("\n") { issue ->
+                        val path = issue.jsonPath.joinToString(".")
+                        if (path.isEmpty()) issue.message else "$path：${issue.message}"
+                    }
+                )
+                return
+            }
+        }
         val labelInputs = if (labelMode) collectLabelInputs() else null
         if (labelInputs != null) {
+            // Label 页按当前传参方式刷新红框/行尾提示；Java 代码交给执行期编译
+            val labelErrors = target.parameters.flatMap { parameter ->
+                labelPages[parameter.index]?.validationErrors().orEmpty()
+            }
+            if (labelErrors.isNotEmpty()) {
+                showMessage("参数校验未通过\n\n${labelErrors.joinToString("\n")}")
+                return
+            }
             try {
                 // 编码器会逐个校验字面量/JSON，错误在后台线程返回前先展示
                 DebugArgumentCodec.encodeLabel(labelInputs, target.parameters)
@@ -2738,6 +3278,8 @@ class DebugNavigatorPanel(
                 return
             }
         }
+        // 文档只能在 EDT 读取：执行前取一次脚本快照，带到后台请求里
+        val scriptSource = scriptSourceForExecute()
 
         if (containerState() != DebugContainerService.State.READY) {
             // 容器未就绪：点击执行即先启动容器，启动成功后自动执行当前方法
@@ -2753,16 +3295,24 @@ class DebugNavigatorPanel(
         resultView.showLoading("Invoking method…", target.displayName)
         AppExecutorUtil.getAppExecutorService().execute {
             try {
-                val outcome = executor.invoke(target, values, jsonText, labelInputs)
+                val outcome = executor.invoke(
+                    target, values, jsonText, labelInputs, scriptSource = scriptSource
+                )
                 ui {
                     closeLogWindow(logWindow)
+                    recordCallHistory(values, jsonText, labelInputs, scriptSource, outcome)
                     renderOutcome(outcome)
                     refreshSnapshot()
                     setBusy(false, "")
                 }
             } catch (e: Throwable) {
+                val failure = DebugCallOutcome.Failure(
+                    DebugErrorCode.UNKNOWN,
+                    e.message ?: e.javaClass.name
+                )
                 ui {
                     closeLogWindow(logWindow)
+                    recordCallHistory(values, jsonText, labelInputs, scriptSource, failure)
                     showMessage("Unexpected error: ${e.message ?: e.javaClass.name}")
                     setBusy(false, "")
                 }
@@ -2868,7 +3418,167 @@ class DebugNavigatorPanel(
             "Index is not ready\n\n${result.message}"
     }
 
+    /**
+     * 调用结束（成功或失败）后写入历史记录。
+     *
+     * 在 EDT 上调用，History 页的监听器会同步刷新；历史只保存文本快照，
+     * 不依赖本面板后续的生命周期。
+     */
+    private fun recordCallHistory(
+        formValues: Map<String, String>,
+        jsonArguments: String?,
+        labelArguments: List<DebugLabelInput>?,
+        scriptSource: String?,
+        outcome: DebugCallOutcome
+    ) {
+        if (disposed) {
+            return
+        }
+        historyService.record(
+            DebugCallRecordFactory.create(
+                target = target,
+                formValues = formValues,
+                jsonArguments = jsonArguments,
+                labelArguments = labelArguments,
+                scriptSource = scriptSource,
+                outcome = outcome,
+                id = historyService.newRecordId()
+            )
+        )
+    }
+
+    /**
+     * 恢复上次关闭时保存的参数输入。
+     *
+     * 没有存储时使用默认模式；有存储时先切到保存的模式，再把该模式的原始值
+     * 写回。恢复期间抑制文档监听保存，避免写回过程把中间状态覆盖到存储。
+     */
+    private fun restoreArguments() {
+        val saved = argumentsStore.argumentsOf(argumentsKey)
+        if (saved == null) {
+            // 首次打开：初始化模式切换不写入存储，避免把默认模板当成用户输入
+            restoringArguments = true
+            try {
+                argumentMode = defaultArgumentMode
+                switchArgumentMode()
+            } finally {
+                restoringArguments = false
+            }
+            return
+        }
+        restoringArguments = true
+        try {
+            argumentMode = runCatching {
+                ArgumentMode.valueOf(saved.mode)
+            }.getOrDefault(defaultArgumentMode)
+            switchArgumentMode()
+            when (argumentMode) {
+                ArgumentMode.FORM -> target.parameters.forEach { parameter ->
+                    saved.formValues[parameter.name]?.let { writeParameter(parameter, it) }
+                }
+
+                ArgumentMode.JSON -> saved.jsonArguments
+                    .takeIf { it.isNotBlank() }
+                    ?.let { jsonActions.setText(it) }
+
+                ArgumentMode.LABEL -> saved.labelArguments.forEach { input ->
+                    labelPages[input.index]?.applyHistoryInput(
+                        runCatching {
+                            DebugLabelMode.valueOf(input.mode)
+                        }.getOrDefault(DebugLabelMode.SIMPLE),
+                        input.text
+                    )
+                }
+            }
+        } finally {
+            restoringArguments = false
+        }
+    }
+
+    /**
+     * 把当前参数输入写入项目存储，供切换调试标签或重启 IDE 后恢复。
+     *
+     * 输入控件与各模式编辑器的文档监听在每次变化后调用；没有用户输入时删除
+     * 条目。Json 未修改模板、Form 空字段不写入，避免为每个方法留下空记录；
+     * Label 保存用户当前看到的文本（包括从其它模式迁移来的值）。
+     */
+    private fun persistArguments() {
+        if (disposed || restoringArguments) {
+            return
+        }
+        val persisted = DebugArgumentsStore.PersistedArguments().apply {
+            mode = argumentMode.name
+            when (argumentMode) {
+                ArgumentMode.FORM -> formValues = LinkedHashMap(captureArgumentValues())
+                ArgumentMode.JSON -> if (jsonEditor.text != initialJsonTemplate) {
+                    jsonArguments = jsonEditor.text
+                }
+
+                ArgumentMode.LABEL -> labelArguments = collectLabelInputs()
+                    .filter { it.text.isNotBlank() }
+                    .map { input ->
+                        DebugArgumentsStore.PersistedLabelInput().apply {
+                            index = input.index
+                            mode = input.mode.name
+                            text = input.text
+                        }
+                    }
+                    .toMutableList()
+            }
+        }
+        argumentsStore.putArguments(argumentsKey, persisted.takeIf { it.hasContent() })
+    }
+
+    /**
+     * 用历史记录回填参数与 Result Script。
+     *
+     * 记录保存的是调用时的原始输入：Form 按参数名逐项写回，Json 覆盖整段
+     * 文本，Label 恢复每个参数的输入方式与原文；脚本覆盖当前编辑器并同步到
+     * 项目存储。调用方必须在 EDT 上调用。
+     */
+    fun applyHistoryRecord(record: DebugCallRecord) {
+        if (disposed) {
+            return
+        }
+        val mode = when (record.argumentMode) {
+            DebugCallArgumentMode.FORM -> ArgumentMode.FORM
+            DebugCallArgumentMode.JSON -> ArgumentMode.JSON
+            DebugCallArgumentMode.LABEL -> ArgumentMode.LABEL
+        }
+        if (argumentMode != mode) {
+            argumentMode = mode
+            switchArgumentMode()
+        }
+        when (record.argumentMode) {
+            DebugCallArgumentMode.FORM -> target.parameters.forEach { parameter ->
+                record.formValues[parameter.name]?.let { value ->
+                    writeParameter(parameter, value)
+                }
+            }
+
+            DebugCallArgumentMode.JSON -> record.jsonArguments?.let { jsonActions.setText(it) }
+
+            DebugCallArgumentMode.LABEL -> record.labelArguments.forEach { input ->
+                labelPages[input.index]?.applyHistoryInput(input.mode, input.text)
+            }
+        }
+        record.scriptSource?.takeIf { it.isNotBlank() }?.let(::applyHistoryScript)
+    }
+
+    /** 历史回填脚本：编辑器已创建时直接覆盖，否则写入项目存储供下次创建时读取。 */
+    private fun applyHistoryScript(script: String) {
+        val state = scriptEditorState
+        if (state != null) {
+            state.writeText(script)
+        } else {
+            scriptStore.putScript(scriptKey, script)
+        }
+    }
+
     private fun renderOutcome(outcome: DebugCallOutcome) {
+        // 方法执行结束（成功或失败）后统一回到 Result 页，
+        // 用户即使停留在 Script/Logs 也不会错过本次结果
+        tabs.selectedIndex = tabs.indexOfComponent(resultPage)
         when (outcome) {
             is DebugCallOutcome.Success -> resultView.showSuccess(
                 returnType = outcome.returnType,
@@ -2881,19 +3591,23 @@ class DebugNavigatorPanel(
                 // HTML 预览用完整请求地址解析相对资源
                 baseUrl = joinRequestUrl(target.baseUrl.orEmpty(), target.requestPath.orEmpty())
                     .first.takeIf { it.isNotBlank() },
-                truncated = outcome.truncated
+                scripted = outcome.scripted,
+                binary = outcome.binary,
+                file = outcome.file
             )
 
-            is DebugCallOutcome.Failure -> resultView.showFailure(
-                title = "ERROR [${outcome.code.code}] ${outcome.code.displayName}",
-                body = buildString {
-                    append(outcome.message)
-                    outcome.detail?.takeIf { it.isNotBlank() }?.let {
-                        append("\n\n").append(it)
-                    }
-                },
-                elapsedMs = outcome.elapsedMs
-            )
+            is DebugCallOutcome.Failure -> {
+                resultView.showFailure(
+                    title = "ERROR [${outcome.code.code}] ${outcome.code.displayName}",
+                    body = buildString {
+                        append(outcome.message)
+                        outcome.detail?.takeIf { it.isNotBlank() }?.let {
+                            append("\n\n").append(it)
+                        }
+                    },
+                    elapsedMs = outcome.elapsedMs
+                )
+            }
         }
     }
 
@@ -3244,10 +3958,21 @@ class DebugNavigatorPanel(
         jsonPanel.repaint()
         // JSON 工具栏的可用状态跟随当前文本与折叠区域
         jsonActions.update()
+        if (mode == ArgumentMode.JSON) {
+            // 首次显示时编辑器可能还没创建；延后一拍再校验，
+            // 保证模板默认值在每次切到 JSON 模式后都会被检查一遍
+            ApplicationManager.getApplication().invokeLater {
+                if (!disposed) {
+                    jsonEditor.getEditor(false)?.let { refreshMainJsonValidation(it) }
+                }
+            }
+        }
         // Args 行的模式下拉跟随内部状态（菜单已移除，它是唯一可见入口）
         syncArgumentModeCombo()
         argsHeader.revalidate()
         argsHeader.repaint()
+        // 模式本身也属于要恢复的状态；切换后立即保存当前模式的值
+        persistArguments()
     }
 
     /**
@@ -3409,6 +4134,14 @@ class DebugNavigatorPanel(
         (labelEditorCards.layout as CardLayout).show(labelEditorCards, labelCardName(parameter.index))
         page.refreshComments()
         page.updateToolbar()
+        // 首次显示/切回参数页时重新检查当前值，包括模板默认值
+        page.refreshValidation()
+        // 编辑器可能在这一拍之后才真正创建；等创建完成再补一次
+        ApplicationManager.getApplication().invokeLater {
+            if (!disposed && shownLabelIndex == parameter.index) {
+                page.refreshValidation()
+            }
+        }
         labelEditorCards.revalidate()
         labelEditorCards.repaint()
     }
@@ -3440,12 +4173,23 @@ class DebugNavigatorPanel(
     private fun newLabelEditor(
         document: Document?,
         text: String,
-        fileType: FileType
+        fileType: FileType,
+        onEditorAdded: ((Editor) -> Unit)? = null
     ): EditorTextField {
         val field = if (document == null) {
-            EditorTextField(text, project, fileType)
+            object : EditorTextField(text, project, fileType) {
+                override fun onEditorAdded(editor: Editor) {
+                    super.onEditorAdded(editor)
+                    onEditorAdded?.invoke(editor)
+                }
+            }
         } else {
-            EditorTextField(document, project, fileType)
+            object : EditorTextField(document, project, fileType) {
+                override fun onEditorAdded(editor: Editor) {
+                    super.onEditorAdded(editor)
+                    onEditorAdded?.invoke(editor)
+                }
+            }
         }
         return field.apply {
             setOneLineMode(false)
@@ -3613,6 +4357,8 @@ class DebugNavigatorPanel(
     }.getOrDefault(UIUtil.getPanelBackground())
 
     override fun dispose() {
+        // 关闭标签/退出 IDE 前再保存一次，确保最后一次编辑进入项目存储
+        persistArguments()
         disposed = true
         busySpinner.stop()
         alarm.cancelAllRequests()
@@ -3620,6 +4366,8 @@ class DebugNavigatorPanel(
         resultView.dispose()
         logView.dispose()
         // 编辑器已随 alarmDisposable 销毁，虚拟参数文件最后置为失效
+        scriptEditorState?.codeFile?.release()
+        scriptEditorState = null
         labelCodeFiles.values.forEach { it.release() }
         labelCodeFiles.clear()
         labelPsiFiles.clear()
@@ -3633,6 +4381,57 @@ class DebugNavigatorPanel(
         val read: () -> String,
         val write: (String) -> Unit = {}
     )
+
+    /**
+     * 表单字段的错误状态：输入框换红色描边，下方显示错误描述。
+     *
+     * [originalBorder] 在第一次出错前保存，恢复时原样换回，避免破坏
+     * 平台输入框自带的内边距与焦点边框。
+     */
+    private class FormErrorUi(
+        val component: JComponent,
+        val errorLabel: JBLabel,
+        val highlight: ErrorHighlight
+    ) {
+        var showing: Boolean = false
+    }
+
+    /**
+     * 输入控件的错误描边。
+     *
+     * 平台文本边框（DarculaTextBorder 等）会读取 `JComponent.outline`：
+     * 有焦点时把蓝色描边直接换成红色，不会出现蓝红两层边框；
+     * 对不支持 outline 的容器（如 JBScrollPane）退回替换边框。
+     */
+    private class ErrorHighlight(val target: JComponent) {
+
+        private val supportsOutline = target.border is ErrorBorderCapable
+        private var originalBorder: Border? = null
+
+        var isError: Boolean = false
+            private set
+
+        fun set(error: Boolean) {
+            if (isError == error) {
+                return
+            }
+            isError = error
+            if (supportsOutline) {
+                target.putClientProperty(OUTLINE_PROPERTY, if (error) "error" else null)
+            } else if (error) {
+                originalBorder = target.border
+                target.border = BorderFactory.createCompoundBorder(
+                    JBUI.Borders.customLine(VALIDATION_ERROR_RED),
+                    originalBorder ?: JBUI.Borders.empty()
+                )
+            } else {
+                target.border = originalBorder
+                originalBorder = null
+            }
+            target.revalidate()
+            target.repaint()
+        }
+    }
 
     /** 参数编辑模式：Form 逐字段、JSON 整段、Label 每个参数一个标签页。 */
     private data class ArgumentModeOption(
@@ -3845,6 +4644,14 @@ class DebugNavigatorPanel(
         private const val JSON_EDITOR_FILE_NAME = "lucky-arguments.json"
         // Label 模式单参数编辑器的虚拟文件名前缀，扩展名同样决定 JSON 语言
         private const val LABEL_EDITOR_FILE_PREFIX = "lucky-argument-"
+
+        /** 参数校验错误色与字体：与 Result 失败态一致，深浅主题都可读。 */
+        private val VALIDATION_ERROR_RED = JBColor(Color(0xC0392B), Color(0xF28B82))
+        private val VALIDATION_ERROR_FONT: Font =
+            UIUtil.getLabelFont().deriveFont(Font.PLAIN, 11f)
+
+        /** IntelliJ 平台标准错误描边属性；值 `error` 会把焦点蓝边换成红色。 */
+        private const val OUTLINE_PROPERTY = "JComponent.outline"
 
         // 日志由子进程持续写入；轮询间隔太长会让启动中的日志看起来卡住。
         private const val REFRESH_INTERVAL_MILLIS = 300L

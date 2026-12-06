@@ -2,6 +2,7 @@ package com.luckyframework.idea.debug.ui
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.BrowserUtil
+import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.ide.util.PsiNavigationSupport
 import com.intellij.json.JsonFileType
 import com.intellij.json.editor.folding.JsonFoldingBuilder
@@ -17,10 +18,14 @@ import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.EditorFontType
+import com.intellij.openapi.fileChooser.FileChooserFactory
+import com.intellij.openapi.fileChooser.FileSaverDescriptor
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.fileTypes.PlainTextFileType
@@ -45,16 +50,26 @@ import com.intellij.psi.xml.XmlFile
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.labels.LinkLabel
+import com.intellij.ui.components.labels.LinkListener
 import com.intellij.ui.jcef.JBCefApp
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.lang.folding.FoldingBuilder
+import com.intellij.util.ui.AsyncProcessIcon
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonParser
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultExpressionRegistry
 import com.luckyframework.idea.debug.expr.ResultJsonModel
 import com.luckyframework.idea.debug.expr.SpringResultExpressionEvaluator
+import com.luckyframework.idea.debug.invoke.DebugBinaryResult
+import com.luckyframework.idea.debug.invoke.DebugFileResult
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import java.awt.BasicStroke
@@ -70,16 +85,27 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.ItemEvent
 import java.awt.event.MouseAdapter
+import java.awt.Desktop
 import java.awt.event.MouseEvent
+import java.awt.font.GlyphVector
+import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import javax.imageio.ImageIO
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
@@ -90,8 +116,10 @@ import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.ListCellRenderer
+import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
+import kotlin.math.roundToInt
 
 /**
  * Result 页的只读结果视图。
@@ -126,15 +154,45 @@ internal class DebugResultView(
      * 结果 JSON 背后的虚拟 PSI 文件。
      *
      * 折叠区域由 JSON folding builder 基于 PSI 构建；纯 document 没有 PsiFile，
-     * 编辑器只会高亮、不会出现折叠箭头。
+     * 编辑器只会高亮、不会出现折叠箭头。面板在 EDT 上构建，PSI 创建统一放进读操作。
      */
-    private val jsonPsiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(JSON_FILE_NAME, JsonFileType.INSTANCE, "")
+    private val jsonPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
+        Computable {
+            PsiFileFactory.getInstance(project)
+                .createFileFromText(
+                    JSON_FILE_NAME,
+                    JsonFileType.INSTANCE,
+                    "",
+                    System.currentTimeMillis(),
+                    // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
+                    // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
+                    true
+                )
+        }
+    )
 
     private val jsonFoldingBuilder = JsonFoldingBuilder()
 
     /** XML/HTML 共用平台 [XmlFoldingBuilder]：平台也把它注册给 HTML 语言。 */
     private val xmlFoldingBuilder = XmlFoldingBuilder()
+
+    /**
+     * Java/YAML/SQL 折叠 builder 通过反射加载。
+     *
+     * Java 插件必有；YAML 插件可被禁用，SQL 依赖 Ultimate 数据库插件。
+     * 主类直接引用它们的实现会在插件缺失时类加载失败。
+     */
+    private val javaFoldingBuilder = reflectiveFoldingBuilder(
+        "com.intellij.codeInsight.folding.impl.JavaFoldingBuilder"
+    )
+    private val yamlFoldingBuilder = reflectiveFoldingBuilder(
+        "org.jetbrains.yaml.folding.YAMLFoldingBuilder"
+    )
+    private val sqlFoldingBuilder = reflectiveFoldingBuilder(
+        "com.intellij.sql.editor.SqlFoldingBuilder",
+        "com.intellij.sql.folding.SqlFoldingBuilder",
+        "com.intellij.database.sql.SqlFoldingBuilder"
+    )
 
     /**
      * XML/HTML 编辑器文件类型。
@@ -146,11 +204,88 @@ internal class DebugResultView(
     private val xmlFileType: FileType = FileTypeManager.getInstance().getFileTypeByExtension("xml")
     private val htmlFileType: FileType = FileTypeManager.getInstance().getFileTypeByExtension("html")
 
-    /** XML/HTML 结果背后的虚拟 PSI 文件：平台折叠 builder 只能基于 PSI 计算折叠区。 */
-    private val xmlPsiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(XML_FILE_NAME, xmlFileType, "")
-    private val htmlPsiFile = PsiFileFactory.getInstance(project)
-        .createFileFromText(HTML_FILE_NAME, htmlFileType, "")
+    /**
+     * YAML/Properties/SQL 的文件类型在运行时按扩展名获取。
+     *
+     * YAML 依赖可能被禁用的 YAML 插件，SQL 依赖 Ultimate 的数据库插件；
+     * 插件缺失时平台返回纯文本类型，编辑器退化为普通文本，但仍可复制/单行。
+     */
+    private val yamlFileType: FileType = resultFileType("yaml")
+    private val propertiesFileType: FileType = resultFileType("properties")
+    private val sqlFileType: FileType = resultFileType("sql")
+
+    /** 插件缺失时扩展名可能映射到 UnknownFileType；退回纯文本保证编辑器可用。 */
+    private fun resultFileType(extension: String): FileType {
+        val type = FileTypeManager.getInstance().getFileTypeByExtension(extension)
+        return if (type.name.equals("UNKNOWN", ignoreCase = true)) {
+            PlainTextFileType.INSTANCE
+        } else {
+            type
+        }
+    }
+
+    /**
+     * XML/HTML 结果背后的虚拟 PSI 文件：平台折叠 builder 只能基于 PSI 计算折叠区。
+     * 与 JSON 一样显式开启事件系统，否则 2026.3 中取不到 virtualFile。
+     */
+    private val xmlPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
+        Computable {
+            PsiFileFactory.getInstance(project).createFileFromText(
+                XML_FILE_NAME, xmlFileType, "", System.currentTimeMillis(), true
+            )
+        }
+    )
+    private val htmlPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
+        Computable {
+            PsiFileFactory.getInstance(project).createFileFromText(
+                HTML_FILE_NAME, htmlFileType, "", System.currentTimeMillis(), true
+            )
+        }
+    )
+    private val yamlPsiFile: PsiFile = createResultPsiFile(YAML_FILE_NAME, yamlFileType)
+    private val propertiesPsiFile: PsiFile =
+        createResultPsiFile(PROPERTIES_FILE_NAME, propertiesFileType)
+    private val javaPsiFile: PsiFile = createResultPsiFile(JAVA_FILE_NAME, JavaFileType.INSTANCE)
+    private val sqlPsiFile: PsiFile = createResultPsiFile(SQL_FILE_NAME, sqlFileType)
+
+    /** 结果编辑器用的虚拟 PSI 文件；事件系统开启后才能提交文档与构建折叠区。 */
+    private fun createResultPsiFile(name: String, fileType: FileType): PsiFile =
+        ApplicationManager.getApplication().runReadAction(
+            Computable {
+                PsiFileFactory.getInstance(project).createFileFromText(
+                    name, fileType, "", System.currentTimeMillis(), true
+                )
+            }
+        )
+
+    /**
+     * 三个虚拟文件的文档。
+     *
+     * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
+     * `InternalPsiVersioning.assertReadAccessOrVersionedEnvironment`）；
+     * 面板在 EDT 上构建时没有读锁，必须先在读操作里取出文档再交给编辑器。
+     */
+    private val jsonDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { jsonPsiFile.viewProvider.document }
+    )
+    private val xmlDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { xmlPsiFile.viewProvider.document }
+    )
+    private val htmlDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { htmlPsiFile.viewProvider.document }
+    )
+    private val yamlDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { yamlPsiFile.viewProvider.document }
+    )
+    private val propertiesDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { propertiesPsiFile.viewProvider.document }
+    )
+    private val javaDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { javaPsiFile.viewProvider.document }
+    )
+    private val sqlDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { sqlPsiFile.viewProvider.document }
+    )
 
     /** 折叠重建是否已排队；连续请求只保留最后一个待处理项。 */
     private val foldingScheduled = AtomicBoolean(false)
@@ -181,6 +316,29 @@ internal class DebugResultView(
     private var currentCard = CARD_PLAIN
 
     /**
+     * 当前结果是否超过展示阈值。
+     *
+     * 超过时正文落到纯文本编辑器，跳过 PSI、折叠、高亮与注释，
+     * 但逻辑语言（[displayLanguage]）与工具栏能力保持不变。
+     */
+    private var rawDisplay = false
+
+    /**
+     * 用户主动点击 Format Result 后置为 true：同一结果不再受展示阈值限制，
+     * 完整构建 PSI、折叠与语法高亮；新结果会重置。
+     */
+    private var fullRenderOverride = false
+
+    /** 当前结果的逻辑语言：类型标签、格式化、表格与 SpEL 等能力都以它为准。 */
+    private var displayLanguage: ResultLanguage = ResultLanguage.TEXT
+
+    /** 当前展示的正文是否由数据格式转换生成（JSON ↔ YAML ↔ XML）。 */
+    private var displayConverted = false
+
+    /** 手动选择的目标格式无法从当前正文转换：源不是结构化数据或解析失败。 */
+    private var conversionUnavailable = false
+
+    /**
      * 表格展示偏好：用户在 JSON 结果里选过表格后，后续正文替换
      * （SpEL 求值/回退、重复执行的新结果）只要仍是 JSON 就继续用表格展示。
      *
@@ -189,7 +347,7 @@ internal class DebugResultView(
     private var tableMode = false
 
     private val jsonField = object : EditorTextField(
-        jsonPsiFile.viewProvider.document,
+        jsonDocument,
         project,
         JsonFileType.INSTANCE
     ) {
@@ -197,28 +355,81 @@ internal class DebugResultView(
             super.onEditorAdded(editor)
             // 编辑器首次创建时文档可能已有内容（结果先于显示写入）
             installFoldRegions(editor, ResultLanguage.JSON)
+            // 从 YAML/XML/Properties/表格切回 JSON 时编辑器往往在这一拍才创建；
+            // 注释开关已开启时在这里补画行尾注释，否则 refreshComments 会因编辑器为空而跳过
+            refreshComments(editor)
         }
     }.apply { configureEditor() }
 
     private val xmlField = object : EditorTextField(
-        xmlPsiFile.viewProvider.document,
+        xmlDocument,
         project,
         xmlFileType
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
             installFoldRegions(editor, ResultLanguage.XML)
+            // 编辑器首次创建时补画 XML 行尾注释
+            refreshComments(editor)
         }
     }.apply { configureEditor() }
 
     private val htmlField = object : EditorTextField(
-        htmlPsiFile.viewProvider.document,
+        htmlDocument,
         project,
         htmlFileType
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
             installFoldRegions(editor, ResultLanguage.HTML)
+        }
+    }.apply { configureEditor() }
+
+    private val yamlField = object : EditorTextField(
+        yamlDocument,
+        project,
+        yamlFileType
+    ) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            installFoldRegions(editor, ResultLanguage.YAML)
+            // 编辑器首次创建时补画 YAML 行尾注释
+            refreshComments(editor)
+        }
+    }.apply { configureEditor() }
+
+    private val propertiesField = object : EditorTextField(
+        propertiesDocument,
+        project,
+        propertiesFileType
+    ) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            installFoldRegions(editor, ResultLanguage.PROPERTIES)
+            // 编辑器首次创建时补画 Properties 行尾注释
+            refreshComments(editor)
+        }
+    }.apply { configureEditor() }
+
+    private val javaField = object : EditorTextField(
+        javaDocument,
+        project,
+        JavaFileType.INSTANCE
+    ) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            installFoldRegions(editor, ResultLanguage.JAVA)
+        }
+    }.apply { configureEditor() }
+
+    private val sqlField = object : EditorTextField(
+        sqlDocument,
+        project,
+        sqlFileType
+    ) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            installFoldRegions(editor, ResultLanguage.SQL)
         }
     }.apply { configureEditor() }
 
@@ -325,10 +536,12 @@ internal class DebugResultView(
      */
     private var kindOverride: ResultLanguage? = null
 
-    /** 最近一次成功结果的正文、返回值类型与截断标记：手动切换类型时据此重绘。 */
+    /** 最近一次成功结果的正文与返回值类型：手动切换类型时据此重绘。 */
     private var lastBody: String? = null
     private var lastKind: String = KIND_TEXT
-    private var lastTruncated = false
+
+    /** 文件结果的扩展名提示；语言识别优先按扩展名，普通结果保持 null。 */
+    private var fileExtensionHint: String? = null
 
     /** 自动识别出的类型视觉；Auto 项与悬停提示都以它为准，不受手动选择影响。 */
     private var autoKind: KindVisual = TEXT_KIND
@@ -440,13 +653,44 @@ internal class DebugResultView(
     /** JSON 表格卡片：只在用户点开表格视图时展示，数据按当前正文重建。 */
     private val tablePanel = JsonTablePanel()
 
+    /** 不可渲染/加载中提示卡片：Save 与路径等操作由附件条提供。 */
+    private val binaryPanel = JPanel(BorderLayout()).apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+    }
+
+    /** 图片卡片：图片按 Result 视口宽度等比缩放。 */
+    private val imagePanel = JPanel(BorderLayout()).apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+    }
+
+    /** Binary/File 附件信息：大小、Save、保存路径与文件打开操作；普通结果隐藏。 */
+    private val attachmentPanel = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        isVisible = false
+    }
+
+    /** 当前展示的二进制/文件结果；异步读取文件内容时用于丢弃过期回调。 */
+    private var currentBinary: DebugBinaryResult? = null
+    private var currentFile: DebugFileResult? = null
+
+    /** 文件内容异步读取的代次。 */
+    private var fileLoadGeneration = 0
+
     private val cards = JPanel(CardLayout()).apply {
         add(jsonField, CARD_JSON)
         add(xmlField, CARD_XML)
         add(htmlField, CARD_HTML_SOURCE)
+        add(yamlField, CARD_YAML)
+        add(propertiesField, CARD_PROPERTIES)
+        add(javaField, CARD_JAVA)
+        add(sqlField, CARD_SQL)
         add(plainField, CARD_PLAIN)
         add(htmlPanel, CARD_HTML)
         add(tablePanel, CARD_TABLE)
+        add(binaryPanel, CARD_BINARY)
+        add(imagePanel, CARD_IMAGE)
         add(loadingPanel, CARD_LOADING)
     }
 
@@ -481,15 +725,16 @@ internal class DebugResultView(
     }
 
     /**
-     * 表格视图开关：只在 JSON 结果时出现，把正文投影成只读表格。
+     * 表格视图开关：只要当前数据能表示为 JSON，就以表格展示。
      *
-     * 表格与源码共用同一份 JSON：再次点击回到 JSON 编辑器；
+     * 数据模型始终是 JSON（[originalJsonBody]），与当前展示格式无关：
+     * XML/YAML/Properties 视图也能打开表格；再次点击回到当前格式的源码编辑器。
      * 单元格里的嵌套结构显示为紧凑 JSON，长内容悬停可看全量。
      * 选中后作为展示偏好，SpEL 求值与回退、新结果都会沿用。
      */
     private val tableAction = object : ToggleAction(
         "Show as Table",
-        "Show the JSON result as a table",
+        "Show the result as a table",
         TableIcon
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
@@ -502,17 +747,21 @@ internal class DebugResultView(
 
         override fun update(e: AnActionEvent) {
             val available = tableAvailable()
+            // 有 JSON 数据模型就保留表格入口；正文为空时置灰而不是隐藏
+            e.presentation.isVisible =
+                originalJsonBody != null || currentCard == CARD_TABLE
             e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-            e.presentation.description =
-                if (currentCard == CARD_TABLE) "Show the JSON source"
-                else "Show the JSON result as a table"
+            e.presentation.description = when {
+                currentCard == CARD_TABLE -> "Show the source"
+                !available -> "No JSON data to show as a table"
+                else -> "Show the result as a table"
+            }
         }
     }
 
     private val formatAction = object : AnAction(
         "Format Result",
-        "Reformat the JSON/XML/HTML result using the IDE code style",
+        "Reformat the structured result using the IDE code style",
         AllIcons.Actions.ReformatCode
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
@@ -521,9 +770,16 @@ internal class DebugResultView(
 
         override fun update(e: AnActionEvent) {
             val available = formatAvailable()
+            val language = languageOfCard(currentCard)
+            // 结构化正文始终保留格式化入口；插件缺失或正文为空时置灰而不是隐藏
+            e.presentation.isVisible = isEditorCard() &&
+                language != ResultLanguage.TEXT
             e.presentation.isEnabled = available
-            e.presentation.isVisible = available
-            e.presentation.description = formatDescription()
+            e.presentation.description = when {
+                available -> formatDescription()
+                !supportsFormatting(language) -> "${formatDescription()} (no formatter available)"
+                else -> "${formatDescription()} (nothing to format)"
+            }
         }
     }
 
@@ -553,24 +809,59 @@ internal class DebugResultView(
         }
     }
 
-    /** 字段注释开关：默认关闭。 */
+    /**
+     * 字段注释开关：默认关闭。
+     *
+     * 注释按当前数据格式渲染成对应语法：JSON `//`、XML `<!-- -->`、
+     * YAML/Properties `#`。表格视图没有文本行，点击会先退出表格回到当前
+     * 格式的源码编辑器再绘制。
+     */
     private val commentAction = object : ToggleAction(
         "Show Field Comments",
-        "Show Javadoc comments after JSON fields",
+        "Show field documentation after structured result fields",
         JsonFieldComments.icon()
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
         override fun isSelected(e: AnActionEvent): Boolean = showComments
 
-        override fun setSelected(e: AnActionEvent, state: Boolean) = setShowComments(state)
+        override fun setSelected(e: AnActionEvent, state: Boolean) = applyCommentToggle(state)
 
         override fun update(e: AnActionEvent) {
-            val available = !singleLine && currentCard == CARD_JSON && jsonField.document.textLength > 0
+            val json = originalJsonBody
+            val jsonTooLarge = json != null && !fullRenderOverride &&
+                json.length > DebugRenderLimits.MAX_RENDERED_CHARS
+            val language = if (currentCard == CARD_TABLE) {
+                displayLanguage
+            } else {
+                languageOfCard(currentCard)
+            }
+            val supportsComments = commentStyleOf(language) != null
+            val available = json != null && supportsComments && !singleLine &&
+                !expressionBusy && !jsonTooLarge &&
+                (currentCard == CARD_TABLE || !rawDisplay)
             e.presentation.isEnabled = available
-            e.presentation.isVisible = available
+            e.presentation.isVisible = json != null || currentCard == CARD_JSON
             e.presentation.icon = JsonFieldComments.icon()
+            e.presentation.description = when {
+                !available -> "Field comments are not available for this result"
+                currentCard == CARD_TABLE -> "Show field comments in the source view"
+                else -> "Show field documentation after ${language.label} fields"
+            }
         }
+    }
+
+    /**
+     * 字段注释开关的统一入口。
+     *
+     * 表格视图没有可挂注释的文本行：点击时先退出表格回到当前格式的源码，
+     * 再按该格式（JSON/XML/YAML/Properties）绘制行尾注释。
+     */
+    private fun applyCommentToggle(state: Boolean) {
+        if (state && currentCard == CARD_TABLE) {
+            showJsonSource()
+        }
+        setShowComments(state)
     }
 
     /**
@@ -630,6 +921,9 @@ internal class DebugResultView(
             val available = hasText()
             e.presentation.isEnabled = available
             e.presentation.isVisible = available
+            e.presentation.description =
+                if (currentCard == CARD_TABLE) "Copy the table as tab-separated values"
+                else "Copy the result body to the clipboard"
         }
     }
 
@@ -679,6 +973,8 @@ internal class DebugResultView(
         isOpaque = false
         add(metaPanel, BorderLayout.NORTH)
         add(expressionBar, BorderLayout.CENTER)
+        // Binary/File 附件条位于元信息/表达式栏下方、正文上方
+        add(attachmentPanel, BorderLayout.SOUTH)
     }
 
     /** 正文容器：编辑器居中，工具栏竖排在右侧（与 Logs 一致）。 */
@@ -699,6 +995,10 @@ internal class DebugResultView(
         jsonField.setDisposedWith(disposable)
         xmlField.setDisposedWith(disposable)
         htmlField.setDisposedWith(disposable)
+        yamlField.setDisposedWith(disposable)
+        propertiesField.setDisposedWith(disposable)
+        javaField.setDisposedWith(disposable)
+        sqlField.setDisposedWith(disposable)
         plainField.setDisposedWith(disposable)
         Disposer.register(disposable, expressionBar)
     }
@@ -721,35 +1021,504 @@ internal class DebugResultView(
         comments: Map<String, String> = emptyMap(),
         fields: DebugParameter? = null,
         baseUrl: String? = null,
-        truncated: Boolean = false
+        scripted: Boolean = false,
+        binary: DebugBinaryResult? = null,
+        file: DebugFileResult? = null
     ) {
         // 结果已到达：先停掉执行期的加载动画
         stopLoading()
+        clearAttachment()
         // 每个结果独立重置表达式栈，但手动选择的数据类型属于这个接口页
         lastBody = body
         lastKind = kind
-        lastTruncated = truncated
         metaPanel.isVisible = true
         statusBadge.text = SUCCESS_BADGE_TEXT
         statusBadge.style(SUCCESS_PALETTE.background, SUCCESS_PALETTE.foreground)
-        // JSON/XML/HTML 各自使用带语法高亮的编辑器；普通文本保持纯净
-        val language = effectiveLanguage(body)
-        refreshKindControl()
         renderReturnType(returnType?.takeIf { it.isNotBlank() } ?: "?")
         updateElapsed(elapsedMs)
         fieldComments = comments
+        htmlBaseUrl = baseUrl
+        // 二进制与本地文件：文本进入主编辑器、图片走缩放卡片、其余显示提示
+        if (kind == "binary" && binary != null) {
+            showBinaryPayload(binary)
+            refreshMeta()
+            return
+        }
+        if (kind == "file" && file != null) {
+            showFilePayload(file)
+            refreshMeta()
+            return
+        }
+        // 普通结果：清理上一次 Binary/File 的状态与异步读取回调
+        currentBinary = null
+        currentFile = null
+        fileLoadGeneration++
+        // 普通结果没有文件扩展名提示，语言按 kind 与正文内容识别
+        fileExtensionHint = null
+        // 手动选择的数据格式优先：结构化正文在这里完成 JSON ↔ YAML ↔ XML ↔ Properties 转换
+        val resolution = resolveDisplay(body)
+        val language = resolution.language
+        // 新结果回到默认展示策略：超过阈值先纯文本，用户点格式化后再完整渲染
+        fullRenderOverride = false
+        displayLanguage = language
+        rawDisplay = resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
+        refreshKindControl()
         // HTML 保留原文供预览；正文仍先按源码展示，预览由工具栏按钮触发
         htmlSource = body.takeIf { language == ResultLanguage.HTML }
-        htmlBaseUrl = baseUrl
-        // 新结果重置表达式栈：只有 JSON 结果允许继续变换
-        originalJsonBody = body.takeIf { language == ResultLanguage.JSON }
+        // 表格/表达式/字段注释以 JSON 数据模型为准，不随展示格式丢失
+        originalJsonBody = resolution.dataJson
         originalReturnFields = fields
         resetExpressions()
-        // 悬停字段 key 的文档与行尾注释共用同一份返回类型字段索引
-        DebugJsonDocumentation.attachFields(jsonPsiFile, if (language == ResultLanguage.JSON) fields else null)
-        showBody(body, language)
+        // 悬停字段 key 的文档与行尾注释共用同一份返回类型字段索引；
+        // 纯文本渲染时没有 JSON 编辑器，不再挂字段文档
+        DebugJsonDocumentation.attachFields(
+            jsonPsiFile,
+            if (!rawDisplay && language == ResultLanguage.JSON) fields else null
+        )
+        showBody(resolution.body, language)
         refreshMeta()
     }
+
+    // ===== 二进制与本地文件结果 =====
+
+    /**
+     * 二进制结果：Save/大小放在附件条；文本内容进入主编辑器并自动识别格式，
+     * 图片走自适应宽度卡片，PDF/Word 等无法渲染的内容显示提示。
+     */
+    private fun showBinaryPayload(result: DebugBinaryResult) {
+        currentBinary = result
+        currentFile = null
+        fileLoadGeneration++
+        fileExtensionHint = null
+        showBinaryAttachment(result)
+        when (val content = classifyBytes(result.content)) {
+            is ByteContent.Text -> showTextPreview(content.text, KIND_BINARY)
+            is ByteContent.Image -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showImageCard(content.image)
+            }
+            ByteContent.Unsupported -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showMessageCard(
+                    "No built-in preview for this binary content. Use Save… to save it locally."
+                )
+            }
+            ByteContent.Empty -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showMessageCard("The binary result is empty.")
+            }
+        }
+        refreshKindControl()
+    }
+
+    /**
+     * 本地文件结果：路径/打开操作放在附件条，内容由插件端同机读取。
+     *
+     * 文本进入主编辑器，图片按宽度缩放，其他类型提示用系统应用打开。
+     */
+    private fun showFilePayload(result: DebugFileResult) {
+        currentFile = result
+        currentBinary = null
+        lastShownBody = null
+        val generation = ++fileLoadGeneration
+        fileExtensionHint = result.path.substringAfterLast('.', "").takeIf { it.isNotBlank() }
+        showFileAttachment(result)
+
+        val file = File(result.path)
+        if (!result.exists || !file.isFile) {
+            prepareNonTextPreview(KIND_FILE)
+            showMessageCard("File not found: ${result.path}")
+            refreshKindControl()
+            return
+        }
+        prepareNonTextPreview(KIND_FILE)
+        showMessageCard("Loading file content…")
+        refreshKindControl()
+        AppExecutorUtil.getAppExecutorService().execute {
+            val bytes = readFilePreview(file)
+            // 图片解码与文本探测放在后台，避免大文件在 EDT 上卡顿
+            val content = bytes?.let { classifyBytes(it) }
+            ApplicationManager.getApplication().invokeLater {
+                if (disposed || generation != fileLoadGeneration || currentFile !== result) {
+                    return@invokeLater
+                }
+                if (content == null) {
+                    prepareNonTextPreview(KIND_FILE)
+                    showMessageCard("Cannot read the file content. Use Open to inspect it.")
+                    refreshKindControl()
+                    refreshMeta()
+                    return@invokeLater
+                }
+                when (content) {
+                    is ByteContent.Text -> showTextPreview(content.text, KIND_FILE)
+                    is ByteContent.Image -> {
+                        prepareNonTextPreview(KIND_FILE)
+                        showImageCard(content.image)
+                    }
+                    ByteContent.Unsupported -> {
+                        prepareNonTextPreview(KIND_FILE)
+                        showMessageCard("No built-in preview. Use Open to view it in a system application.")
+                    }
+                    ByteContent.Empty -> {
+                        prepareNonTextPreview(KIND_FILE)
+                        showMessageCard("The file is empty.")
+                    }
+                }
+                refreshKindControl()
+                refreshMeta()
+            }
+        }
+    }
+
+    /** 文本预览统一走主编辑器与工具栏：格式识别、高亮、折叠、格式化、单行、复制全部复用。 */
+    private fun showTextPreview(text: String, kind: String) {
+        lastBody = text
+        lastKind = kind
+        val resolution = resolveDisplay(text)
+        val language = resolution.language
+        fullRenderOverride = false
+        displayLanguage = language
+        rawDisplay = resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
+        htmlSource = text.takeIf { language == ResultLanguage.HTML }
+        originalJsonBody = resolution.dataJson
+        originalReturnFields = null
+        resetExpressions()
+        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+        showBody(resolution.body, language)
+        refreshKindControl()
+        refreshMeta()
+    }
+
+    /** 图片/不可渲染卡片的公共状态：没有文本正文，类型下拉禁用。 */
+    private fun prepareNonTextPreview(kind: String) {
+        lastBody = null
+        lastShownBody = null
+        lastKind = kind
+        rawDisplay = false
+        fullRenderOverride = false
+        displayLanguage = ResultLanguage.TEXT
+        htmlSource = null
+        originalJsonBody = null
+        originalReturnFields = null
+        resetExpressions()
+        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+    }
+
+    /** 图片卡片：图片宽度跟随 Result 视口，按比例缩放并在窗口变化时重绘。 */
+    private fun showImageCard(image: BufferedImage) {
+        imagePanel.removeAll()
+        val view = ScaledImageComponent(image)
+        val scroll = JBScrollPane(view).apply { border = JBUI.Borders.empty() }
+        scroll.viewport.addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(e: ComponentEvent) {
+                view.revalidate()
+                view.repaint()
+            }
+        })
+        imagePanel.add(scroll, BorderLayout.CENTER)
+        currentCard = CARD_IMAGE
+        (cards.layout as CardLayout).show(cards, CARD_IMAGE)
+        toolbar.updateActionsAsync()
+    }
+
+    /** 不可渲染/加载中的提示卡片。 */
+    private fun showMessageCard(message: String) {
+        binaryPanel.removeAll()
+        binaryPanel.add(centeredHint(message), BorderLayout.CENTER)
+        currentCard = CARD_BINARY
+        (cards.layout as CardLayout).show(cards, CARD_BINARY)
+        toolbar.updateActionsAsync()
+    }
+
+    /** Binary 附件条：大小、Save 与保存路径链接。 */
+    private fun showBinaryAttachment(result: DebugBinaryResult) {
+        attachmentPanel.removeAll()
+        val summary = JLabel(
+            "Binary result · ${formatSize(result.size)}"
+        ).apply {
+            font = metaFont
+            foreground = SECONDARY_FOREGROUND
+        }
+        val savedPathHost = JPanel(BorderLayout()).apply { isOpaque = false }
+        val actions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+        }
+        val save = JButton("Save…").apply {
+            addActionListener { saveBinary(result, this, actions, savedPathHost) }
+        }
+        actions.add(save)
+        val row = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(2, 8, 4, 8)
+            add(summary, BorderLayout.CENTER)
+            add(actions, BorderLayout.EAST)
+        }
+        attachmentPanel.add(row, BorderLayout.NORTH)
+        attachmentPanel.add(savedPathHost, BorderLayout.SOUTH)
+        attachmentPanel.isVisible = true
+        attachmentPanel.revalidate()
+        attachmentPanel.repaint()
+        headerPanel.revalidate()
+        headerPanel.repaint()
+    }
+
+    /** File 附件条：路径链接、大小、Open / Show in Folder。 */
+    private fun showFileAttachment(result: DebugFileResult) {
+        attachmentPanel.removeAll()
+        val file = File(result.path)
+        val pathLabel = LinkLabel<Unit>(
+            result.path,
+            null,
+            LinkListener { _, _ -> openFile(file) }
+        ).apply { toolTipText = "Open ${result.path}" }
+        val sizeLabel = JLabel(formatSize(result.size)).apply {
+            font = metaFont
+            foreground = SECONDARY_FOREGROUND
+        }
+        val openButton = JButton("Open").apply { addActionListener { openFile(file) } }
+        val folderButton = JButton("Show in Folder").apply {
+            addActionListener { showInFolder(file) }
+        }
+        val heading = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(pathLabel, BorderLayout.NORTH)
+            add(sizeLabel, BorderLayout.SOUTH)
+        }
+        val actions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            add(openButton)
+            add(folderButton)
+        }
+        val row = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(2, 8, 4, 8)
+            add(heading, BorderLayout.CENTER)
+            add(actions, BorderLayout.EAST)
+        }
+        attachmentPanel.add(row, BorderLayout.NORTH)
+        attachmentPanel.isVisible = true
+        attachmentPanel.revalidate()
+        attachmentPanel.repaint()
+        headerPanel.revalidate()
+        headerPanel.repaint()
+    }
+
+    private fun clearAttachment() {
+        if (!attachmentPanel.isVisible && attachmentPanel.componentCount == 0) {
+            return
+        }
+        attachmentPanel.removeAll()
+        attachmentPanel.isVisible = false
+        attachmentPanel.revalidate()
+        attachmentPanel.repaint()
+        headerPanel.revalidate()
+        headerPanel.repaint()
+    }
+
+    /** 字节内容分类：PDF/Office 等已知文档优先判定不可渲染，其次图片、UTF-8 文本。 */
+    private fun classifyBytes(bytes: ByteArray): ByteContent {
+        if (bytes.isEmpty()) {
+            return ByteContent.Empty
+        }
+        if (isKnownBinaryDocument(bytes)) {
+            return ByteContent.Unsupported
+        }
+        imageOf(bytes)?.let { return ByteContent.Image(it) }
+        decodeText(bytes)?.let { return ByteContent.Text(it) }
+        return ByteContent.Unsupported
+    }
+
+    /** PDF / ZIP(docx/xlsx/pptx) / OLE(doc/xls/ppt) 等无法内嵌渲染的文件格式。 */
+    private fun isKnownBinaryDocument(bytes: ByteArray): Boolean {
+        fun startsWith(vararg prefix: Int): Boolean {
+            if (bytes.size < prefix.size) {
+                return false
+            }
+            return prefix.indices.all { (bytes[it].toInt() and 0xFF) == prefix[it] }
+        }
+        return startsWith(0x25, 0x50, 0x44, 0x46) || // %PDF
+            startsWith(0x50, 0x4B, 0x03, 0x04) || // ZIP: docx/xlsx/pptx
+            startsWith(0xD0, 0xCF, 0x11, 0xE0) // OLE: doc/xls/ppt
+    }
+
+    private sealed interface ByteContent {
+        object Empty : ByteContent
+        data class Text(val text: String) : ByteContent
+        data class Image(val image: BufferedImage) : ByteContent
+        object Unsupported : ByteContent
+    }
+
+    /**
+     * 保存二进制结果到本地：文件对话框确定路径后后台写入，按钮旁显示旋转动画；
+     * 完成后把保存路径作为可点击链接显示在 Result 顶部。
+     */
+    private fun saveBinary(
+        result: DebugBinaryResult,
+        saveButton: JButton,
+        actions: JPanel,
+        savedPathHost: JPanel
+    ) {
+        val bytes = result.content
+        val descriptor = FileSaverDescriptor(
+            "Save Binary Result",
+            "Save the binary result to a local file"
+        )
+        val dialog = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
+        val wrapper = dialog.save(defaultBinaryFileName(bytes)) ?: return
+        val target = wrapper.file
+
+        saveButton.isEnabled = false
+        saveButton.text = "Saving…"
+        val spinner = AsyncProcessIcon("Saving binary result")
+        actions.add(spinner, 0)
+        actions.revalidate()
+        actions.repaint()
+        spinner.resume()
+
+        AppExecutorUtil.getAppExecutorService().execute {
+            val startedAt = System.currentTimeMillis()
+            val error = runCatching { Files.write(target.toPath(), bytes) }.exceptionOrNull()
+            // 小文件写入几乎瞬间完成；保留最短反馈时间，让动画和完成状态可见
+            val remaining = MIN_SAVE_FEEDBACK_MS - (System.currentTimeMillis() - startedAt)
+            if (remaining > 0) {
+                try {
+                    Thread.sleep(remaining)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            ApplicationManager.getApplication().invokeLater {
+                spinner.suspend()
+                actions.remove(spinner)
+                spinner.dispose()
+                saveButton.text = "Save…"
+                saveButton.isEnabled = true
+                actions.revalidate()
+                actions.repaint()
+                if (disposed) {
+                    return@invokeLater
+                }
+                if (error != null) {
+                    Messages.showErrorDialog(
+                        project,
+                        "Cannot save the result: ${error.message}",
+                        "Save Binary Result"
+                    )
+                    return@invokeLater
+                }
+                // 结果已被新的二进制结果替换时，不再往旧卡片上追加路径
+                if (currentBinary !== result) {
+                    return@invokeLater
+                }
+                showSavedPath(savedPathHost, target)
+            }
+        }
+    }
+
+    /** 保存完成后的路径链接：点击直接打开保存的文件。 */
+    private fun showSavedPath(host: JPanel, file: File) {
+        host.removeAll()
+        val link = LinkLabel<Unit>(
+            "Saved to: ${file.absolutePath}",
+            null,
+            LinkListener { _, _ -> openFile(file) }
+        ).apply {
+            toolTipText = file.absolutePath
+            border = JBUI.Borders.empty(0, 16, 8, 16)
+        }
+        host.add(link, BorderLayout.WEST)
+        host.revalidate()
+        host.repaint()
+    }
+
+    private fun centeredHint(text: String): JComponent = JLabel(text).apply {
+        horizontalAlignment = SwingConstants.CENTER
+        foreground = SECONDARY_FOREGROUND
+        border = JBUI.Borders.empty(16)
+    }
+
+    private fun openFile(file: File) {
+        runCatching {
+            if (!Desktop.isDesktopSupported()) {
+                error("Desktop API is not supported")
+            }
+            Desktop.getDesktop().open(file)
+        }.onFailure {
+            Messages.showErrorDialog(project, "Cannot open ${file.path}: ${it.message}", "Open File")
+        }
+    }
+
+    private fun showInFolder(file: File) {
+        runCatching {
+            if (!Desktop.isDesktopSupported()) {
+                error("Desktop API is not supported")
+            }
+            Desktop.getDesktop().browseFileDirectory(file)
+        }.onFailure {
+            Messages.showErrorDialog(
+                project,
+                "Cannot show ${file.path} in the file manager: ${it.message}",
+                "Show in Folder"
+            )
+        }
+    }
+
+    private fun imageOf(bytes: ByteArray): BufferedImage? = runCatching {
+        if (bytes.isEmpty()) null else ImageIO.read(ByteArrayInputStream(bytes))
+    }.getOrNull()
+
+    /**
+     * UTF-8 文本探测：严格解码失败或含控制字符时视为二进制。
+     *
+     * 只用于预览选择，不改变保存的原始字节。
+     */
+    private fun decodeText(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) {
+            return ""
+        }
+        val decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val text = runCatching {
+            decoder.decode(ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull() ?: return null
+        return text.takeIf { value ->
+            value.all { it == '\n' || it == '\r' || it == '\t' || it >= ' ' }
+        }
+    }
+
+    /** 读取本地文件预览的字节；读取失败时返回 null，由卡片提示用系统应用打开。 */
+    private fun readFilePreview(file: File): ByteArray? =
+        runCatching { Files.readAllBytes(file.toPath()) }.getOrNull()
+
+    /** 保存对话框的建议文件名：按 PNJ/JPEG/GIF/BMP/PDF/ZIP 魔数给出扩展名。 */
+    private fun defaultBinaryFileName(bytes: ByteArray): String {
+        fun startsWith(vararg prefix: Int): Boolean {
+            if (bytes.size < prefix.size) {
+                return false
+            }
+            return prefix.indices.all { (bytes[it].toInt() and 0xFF) == prefix[it] }
+        }
+        return when {
+            startsWith(0x89, 0x50, 0x4E, 0x47) -> "debug-result.png"
+            startsWith(0xFF, 0xD8, 0xFF) -> "debug-result.jpg"
+            startsWith(0x47, 0x49, 0x46) -> "debug-result.gif"
+            startsWith(0x42, 0x4D) -> "debug-result.bmp"
+            startsWith(0x25, 0x50, 0x44, 0x46) -> "debug-result.pdf"
+            startsWith(0x50, 0x4B) -> "debug-result.zip"
+            else -> "debug-result.bin"
+        }
+    }
+
+    private fun formatSize(size: Long): String = when {
+        size < 1024 -> "$size B"
+        size < 1024 * 1024 -> String.format(Locale.ROOT, "%.1f KB", size / 1024.0)
+        else -> String.format(Locale.ROOT, "%.1f MB", size / (1024.0 * 1024.0))
+    }
+
+    private fun resultEditorFont(): Font = runCatching {
+        EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN)
+    }.getOrDefault(UIUtil.getLabelFont())
 
     /** 失败结果：状态胶囊变红，第三个胶囊展示错误标题，正文是消息与堆栈。 */
     fun showFailure(title: String, body: String, elapsedMs: Long) {
@@ -808,13 +1577,23 @@ internal class DebugResultView(
         loadingSpinner.stop()
     }
 
-    /** 清空四个结果编辑器：执行期间不保留上一次正文。 */
+    /** 清空结果正文卡片：执行期间不保留上一次正文。 */
     private fun clearEditors() {
         lastShownBody = null
         jsonField.setText("")
         xmlField.setText("")
         htmlField.setText("")
+        yamlField.setText("")
+        javaField.setText("")
+        sqlField.setText("")
         plainField.setText("")
+        binaryPanel.removeAll()
+        imagePanel.removeAll()
+        clearAttachment()
+        currentBinary = null
+        currentFile = null
+        fileExtensionHint = null
+        fileLoadGeneration++
     }
 
     /**
@@ -834,12 +1613,19 @@ internal class DebugResultView(
     private fun resetResultState() {
         lastBody = null
         lastKind = KIND_TEXT
-        lastTruncated = false
+        rawDisplay = false
+        fullRenderOverride = false
+        displayLanguage = ResultLanguage.TEXT
         fieldComments = emptyMap()
         htmlSource = null
         htmlBaseUrl = null
         originalJsonBody = null
         originalReturnFields = null
+        currentBinary = null
+        currentFile = null
+        fileExtensionHint = null
+        fileLoadGeneration++
+        clearAttachment()
         resetExpressions()
         DebugJsonDocumentation.attachFields(jsonPsiFile, null)
     }
@@ -859,6 +1645,8 @@ internal class DebugResultView(
         // 工具栏图标同步选中态与悬停提示
         toolbar.updateActionsAsync()
         if (visible) {
+            // 纯文本渲染与格式化升级后的模型可能尚未构建，展开时兜底解析一次
+            updateExpressionModels()
             expressionBar.requestInputFocus()
         }
     }
@@ -982,12 +1770,36 @@ internal class DebugResultView(
         expressionBar.beginEdit(expression)
     }
 
-    /** 展示表达式结果：JSON 编辑器 + 折叠/注释/补全模型与正文保持同步。 */
+    /**
+     * 展示表达式结果：JSON 数据模型 + 折叠/注释/补全与当前展示格式保持同步。
+     *
+     * 表达式结果始终是 JSON；当前用户选择 YAML/XML/Properties 时先转换成
+     * 对应格式再写回编辑器，避免数据类型下拉与正文不一致。无法转换时退回
+     * JSON 视图并同步下拉选择。
+     */
     private fun showExpressionResult(json: String) {
-        showBody(json, ResultLanguage.JSON)
-        // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致。
-        // 表格展示时当前卡片不是编辑器，必须显式指定 JSON 编辑器，格式化与折叠才不会被跳过
-        formatWithPlatform(jsonPsiFile, jsonField)
+        val targetLanguage = displayLanguage
+        val targetFormat = dataFormatOf(targetLanguage)
+        val display = if (targetFormat == null || targetFormat == DebugDataFormat.JSON) {
+            null
+        } else {
+            DebugResultFormatConverter.convert(json, DebugDataFormat.JSON, targetFormat)
+        }
+        if (display == null) {
+            // 当前格式没有可用的转换结果（或本来就是 JSON）：以 JSON 展示并同步下拉
+            if (targetFormat != DebugDataFormat.JSON) {
+                kindOverride = ResultLanguage.JSON
+                refreshKindControl()
+            }
+            showBody(json, ResultLanguage.JSON)
+        } else {
+            showBody(display, targetLanguage)
+        }
+        if (!rawDisplay) {
+            // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致。
+            // 表格展示时当前卡片不是编辑器，必须显式指定 JSON 编辑器，格式化与折叠才不会被跳过
+            formatWithPlatform(jsonPsiFile, jsonField)
+        }
         updateJsonDocumentation()
         refreshComments()
         updateExpressionModels()
@@ -998,7 +1810,11 @@ internal class DebugResultView(
     private fun updateJsonDocumentation() {
         DebugJsonDocumentation.attachFields(
             jsonPsiFile,
-            if (appliedExpressions.isEmpty()) originalReturnFields else null
+            if (!rawDisplay && displayLanguage == ResultLanguage.JSON && appliedExpressions.isEmpty()) {
+                originalReturnFields
+            } else {
+                null
+            }
         )
     }
 
@@ -1006,6 +1822,11 @@ internal class DebugResultView(
     private fun updateExpressionModels() {
         val original = originalJsonBody
         if (original == null) {
+            expressionBar.updateModels(null, null)
+            return
+        }
+        // 纯文本渲染的大正文默认不解析 JSON 模型；展开表达式栏时再构建
+        if (rawDisplay && !expressionBar.isVisible) {
             expressionBar.updateModels(null, null)
             return
         }
@@ -1024,13 +1845,16 @@ internal class DebugResultView(
      */
     private fun refreshKindControl() {
         autoKind = autoKindVisual()
-        currentKind = kindOverride?.let { visualOf(it) } ?: autoKind
+        // 文本预览（含 Binary/File 的文本内容）允许手动切换格式；
+        // 图片/不可渲染卡片的 lastBody 为 null，下拉自动禁用。
+        val override = kindOverride
+        currentKind = override?.let { visualOf(it) } ?: autoKind
         val options = ArrayList<KindOption>(ResultLanguage.values().size + 1)
         options += KindOption(null)
         ResultLanguage.values().forEach { options += KindOption(it) }
         updatingKindModel = true
         kindCombo.model = DefaultComboBoxModel(options.toTypedArray())
-        kindCombo.selectedItem = options.first { it.language == kindOverride }
+        kindCombo.selectedItem = options.first { it.language == override }
         updatingKindModel = false
         kindCombo.isEnabled = lastBody != null
         kindCombo.toolTipText = kindHint()
@@ -1051,56 +1875,68 @@ internal class DebugResultView(
     /**
      * 自动识别出的数据类型视觉：文案、图标与颜色都按返回值类型与正文推断。
      *
-     * JSON / HTML / XML 由 kind 与正文开头识别；二进制只在 Base64 头部命中
-     * 常见图片魔数时显示 Image，否则回退到 kind 本身（如 Bytes）。
+     * JSON / HTML / XML 由 kind 与正文开头识别；二进制结果没有文本正文，
+     * 直接回退到 kind 本身（如 Binary）。
      */
     private fun autoKindVisual(): KindVisual {
-        val body = lastBody ?: return TEXT_KIND
-        val language = resultLanguage(lastKind, body)
-        return when {
-            language == ResultLanguage.JSON -> JSON_KIND
-            language == ResultLanguage.HTML -> HTML_KIND
-            language == ResultLanguage.XML -> XML_KIND
-            looksLikeImage(lastKind, body) -> IMAGE_KIND
-            lastKind.equals(KIND_TEXT, ignoreCase = true) -> TEXT_KIND
-            else -> KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+        val body = lastBody
+        if (body == null) {
+            return if (lastKind.equals(KIND_BINARY, ignoreCase = true) ||
+                lastKind.equals(KIND_FILE, ignoreCase = true)
+            ) {
+                KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+            } else {
+                TEXT_KIND
+            }
+        }
+        return when (resultLanguage(lastKind, body)) {
+            ResultLanguage.JSON -> JSON_KIND
+            ResultLanguage.HTML -> HTML_KIND
+            ResultLanguage.XML -> XML_KIND
+            ResultLanguage.YAML -> YAML_KIND
+            ResultLanguage.PROPERTIES -> PROPERTIES_KIND
+            ResultLanguage.JAVA -> JAVA_KIND
+            ResultLanguage.SQL -> SQL_KIND
+            ResultLanguage.TEXT -> if (lastKind.equals(KIND_TEXT, ignoreCase = true)) {
+                TEXT_KIND
+            } else {
+                KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+            }
         }
     }
 
-    /**
-     * 数据类型下拉的悬停说明：写明当前类型来自自动识别还是手动选择；
-     * 正文被截断时追加预览不完整的说明。
-     */
+    /** 数据类型下拉的悬停说明：当前类型来源、是否经过格式转换以及转换是否可用。 */
     private fun kindHint(): String? {
-        val body = lastBody ?: return null
+        lastBody ?: return null
         val source = if (kindOverride == null) "auto" else "manual"
-        val type = kindOverride?.label ?: resultLanguage(lastKind, body).label
-        val hint = "Data type: $type ($source) — choose how the body is rendered"
-        return if (lastTruncated) "$hint\n$TRUNCATED_HINT" else hint
+        val type = kindOverride?.label ?: autoKind.text
+        return buildString {
+            append("Data type: ").append(type).append(" (").append(source).append(')')
+            if (displayConverted) {
+                append(" — body converted for display")
+            }
+            if (conversionUnavailable) {
+                append(" — conversion unavailable for this body")
+            }
+            append(" — choose how the body is rendered")
+        }
     }
 
-    /** 下拉框选中变化：切到对应语言；超大正文下不建 PSI，直接回到原选择。 */
+    /** 下拉框选中变化：切到对应语言。 */
     private fun onKindOptionSelected(option: KindOption?) {
         if (updatingKindModel || option == null) {
             return
         }
-        val language = option.language
-        if (language != null && !language.allowsBody(lastBody.orEmpty())) {
-            refreshKindControl()
-            return
-        }
-        applyKindOverride(language)
+        applyKindOverride(option.language)
     }
-
-    /** 结构化语言只在正文不超过阈值时可用：建 PSI 与折叠区会卡住 EDT。 */
-    private fun ResultLanguage.allowsBody(body: String): Boolean =
-        this == ResultLanguage.TEXT || body.length <= MAX_STRUCTURED_CHARS
 
     /**
      * 手动切换数据类型：按选择的语言重新渲染当前结果。
      *
-     * [language] 为 null 时回到自动识别。切换会重置表达式栈并回到原始正文：
-     * SpEL 变换只对 JSON 有意义，换了展示语言后旧表达式与正文不再对应。
+     * JSON / YAML / XML 之间会把原始正文转换成目标格式后再展示；
+     * [language] 为 null 时回到自动识别与原正文。切换会重置表达式栈并回到
+     * 原始正文：SpEL 变换只对 JSON 有意义，换了展示语言后旧表达式与正文
+     * 不再对应。
      */
     private fun applyKindOverride(language: ResultLanguage?) {
         val body = lastBody ?: return
@@ -1108,23 +1944,111 @@ internal class DebugResultView(
             return
         }
         kindOverride = language
-        val effective = effectiveLanguage(body)
+        val resolution = resolveDisplay(body)
+        val effective = resolution.language
+        displayLanguage = effective
+        rawDisplay = !fullRenderOverride && resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
         htmlSource = body.takeIf { effective == ResultLanguage.HTML }
-        originalJsonBody = body.takeIf { effective == ResultLanguage.JSON }
+        originalJsonBody = resolution.dataJson
         resetExpressions()
-        // 悬停 key 的字段文档只对 JSON 正文有效
+        // 悬停 key 的字段文档只对 JSON 正文有效；纯文本渲染没有 JSON 编辑器
         DebugJsonDocumentation.attachFields(
             jsonPsiFile,
-            originalReturnFields.takeIf { effective == ResultLanguage.JSON }
+            originalReturnFields.takeIf { !rawDisplay && effective == ResultLanguage.JSON }
         )
         refreshKindControl()
-        showBody(body, effective)
+        showBody(resolution.body, effective)
         refreshMeta()
     }
 
-    /** 当前生效的展示语言：手动选择优先，否则按返回值类型与正文自动识别。 */
-    private fun effectiveLanguage(body: String): ResultLanguage =
-        kindOverride ?: resultLanguage(lastKind, body)
+    /**
+     * [resolveDisplay] 的结果。
+     *
+     * [body]/[language] 是实际写入编辑器的正文与语言；[dataJson] 是当前数据
+     * 对应的 JSON 表示，表格、SpEL 表达式与字段注释都以它为数据模型
+     * （源是 YAML/Properties 等无法解析的格式时为 null）。
+     */
+    private data class DisplayResolution(
+        val body: String,
+        val language: ResultLanguage,
+        val dataJson: String?
+    )
+
+    /**
+     * 根据手动格式选择解析要展示的正文与实际语言。
+     *
+     * - 自动模式：原正文 + 自动识别语言；
+     * - 手动选择 JSON/YAML/XML/Properties：源是结构化数据时转换到目标格式；
+     *   源不可转换或转换失败时保持原正文并按目标语言展示（与改造前的行为一致）；
+     * - 其他语言（Html/Java/Sql/Txt）：不参与数据转换。
+     *
+     * 同时更新 [displayConverted] 与 [conversionUnavailable]，供数据类型
+     * 下拉的悬停提示说明当前状态。
+     */
+    private fun resolveDisplay(body: String): DisplayResolution {
+        val sourceLanguage = resultLanguage(lastKind, body)
+        val sourceFormat = dataFormatOf(sourceLanguage)
+        // 表达式、表格与表格里的字段注释都以 JSON 为数据模型：
+        // 源是 JSON 直接复用；源是 XML 时先转成 JSON；YAML/Properties 暂不支持解析
+        val dataJson = when (sourceFormat) {
+            DebugDataFormat.JSON -> body
+            DebugDataFormat.XML ->
+                DebugResultFormatConverter.convert(body, DebugDataFormat.XML, DebugDataFormat.JSON)
+
+            else -> null
+        }
+        val override = kindOverride
+        if (override == null) {
+            displayConverted = false
+            conversionUnavailable = false
+            return resolution(body, sourceLanguage, dataJson)
+        }
+        val targetFormat = dataFormatOf(override)
+        if (sourceFormat == null || targetFormat == null) {
+            // 源不是 JSON/XML/YAML/Properties，或目标格式本身不支持转换
+            displayConverted = false
+            conversionUnavailable = targetFormat != null
+            return resolution(body, override, dataJson)
+        }
+        if (sourceFormat == targetFormat) {
+            displayConverted = false
+            conversionUnavailable = false
+            return resolution(body, override, dataJson)
+        }
+        val converted = DebugResultFormatConverter.convert(body, sourceFormat, targetFormat)
+        displayConverted = converted != null
+        conversionUnavailable = converted == null
+        return resolution(converted ?: body, override, dataJson)
+    }
+
+    /**
+     * 组装展示结果：只有 JSON/YAML/XML/Properties 使用 JSON 数据模型
+     * （表格、表达式、字段注释）；Txt/Html/Java/Sql 不暴露这些 JSON 专属能力。
+     */
+    private fun resolution(
+        body: String,
+        language: ResultLanguage,
+        dataJson: String?
+    ): DisplayResolution = DisplayResolution(
+        body,
+        language,
+        dataJson.takeIf { language.supportsJsonDataModel() }
+    )
+
+    private fun ResultLanguage.supportsJsonDataModel(): Boolean =
+        this == ResultLanguage.JSON ||
+            this == ResultLanguage.YAML ||
+            this == ResultLanguage.XML ||
+            this == ResultLanguage.PROPERTIES
+
+    /** 展示语言对应的可转换数据格式；Html/Java/Sql/Txt 不参与转换。 */
+    private fun dataFormatOf(language: ResultLanguage): DebugDataFormat? = when (language) {
+        ResultLanguage.JSON -> DebugDataFormat.JSON
+        ResultLanguage.YAML -> DebugDataFormat.YAML
+        ResultLanguage.XML -> DebugDataFormat.XML
+        ResultLanguage.PROPERTIES -> DebugDataFormat.PROPERTIES
+        else -> null
+    }
 
     var wrapLinesEnabled: Boolean
         get() = wrapLines
@@ -1135,12 +2059,27 @@ internal class DebugResultView(
      *
      * 按结果语言选编辑器：JSON/XML/HTML 都带语法高亮与折叠，
      * 其余文本走 [plainField]；四者字体与行号行为一致，
-     * 卡片切换不影响工具栏状态。
+     * 卡片切换不影响工具栏状态。正文超过展示阈值时只写纯文本编辑器，
+     * 逻辑语言与工具栏能力仍按 [language] 保留。
      */
     private fun showBody(text: String, language: ResultLanguage) {
         // 记住原始正文：切换单行显示时按原样重绘，换行不会永久丢失
         lastShownBody = text
+        displayLanguage = language
+        rawDisplay = !fullRenderOverride && text.length > DebugRenderLimits.MAX_RENDERED_CHARS
         val body = normalizeForEditor(if (singleLine) toSingleLine(text) else text)
+        if (rawDisplay) {
+            // 超过展示阈值：只做纯文本渲染，不建 PSI、不折叠、不高亮
+            sourceCard = CARD_PLAIN
+            currentCard = CARD_PLAIN
+            plainField.setText(body)
+            refreshComments()
+            (cards.layout as CardLayout).show(cards, currentCard)
+            val editor = cardField(currentCard)?.getEditor(false)
+            runCatching { editor?.scrollingModel?.scrollVertically(0) }
+            toolbar.updateActionsAsync()
+            return
+        }
         // 新正文先落到源码卡片；表格展示由 [tableMode] 决定，HTML 预览由工具栏按钮主动切换
         sourceCard = cardOf(language)
         currentCard = sourceCard
@@ -1148,6 +2087,8 @@ internal class DebugResultView(
             ResultLanguage.JSON -> {
                 jsonField.setText(body)
                 scheduleFoldRegions(jsonField.getEditor(false), language)
+                // 切换格式/表达式回退后重建行尾注释；编辑器尚未创建时由 onEditorAdded 补画
+                refreshComments()
             }
             ResultLanguage.XML -> {
                 xmlField.setText(body)
@@ -1157,6 +2098,25 @@ internal class DebugResultView(
             ResultLanguage.HTML -> {
                 htmlField.setText(body)
                 scheduleFoldRegions(htmlField.getEditor(false), language)
+                refreshComments()
+            }
+            ResultLanguage.YAML -> {
+                yamlField.setText(body)
+                scheduleFoldRegions(yamlField.getEditor(false), language)
+                refreshComments()
+            }
+            ResultLanguage.PROPERTIES -> {
+                propertiesField.setText(body)
+                refreshComments()
+            }
+            ResultLanguage.JAVA -> {
+                javaField.setText(body)
+                scheduleFoldRegions(javaField.getEditor(false), language)
+                refreshComments()
+            }
+            ResultLanguage.SQL -> {
+                sqlField.setText(body)
+                scheduleFoldRegions(sqlField.getEditor(false), language)
                 refreshComments()
             }
             ResultLanguage.TEXT -> {
@@ -1169,8 +2129,9 @@ internal class DebugResultView(
         // 新结果从第一行开始阅读；编辑器延迟创建时由 onEditorAdded 负责定位
         val editor = cardField(currentCard)?.getEditor(false)
         runCatching { editor?.scrollingModel?.scrollVertically(0) }
-        // 用户选过表格且新正文仍是 JSON：直接恢复表格，表达式求值/回退与新结果都沿用
-        if (language == ResultLanguage.JSON && tableMode) {
+        // 用户选过表格且当前数据有 JSON 模型：直接恢复表格，表达式求值/回退与新结果都沿用；
+        // 用户主动格式化升级到完整渲染时停留在源码，方便查看折叠与高亮
+        if (tableMode && !fullRenderOverride && originalJsonBody != null) {
             showTable(interactive = false)
         }
         toolbar.updateActionsAsync()
@@ -1181,23 +2142,41 @@ internal class DebugResultView(
         ResultLanguage.JSON -> CARD_JSON
         ResultLanguage.XML -> CARD_XML
         ResultLanguage.HTML -> CARD_HTML_SOURCE
+        ResultLanguage.YAML -> CARD_YAML
+        ResultLanguage.PROPERTIES -> CARD_PROPERTIES
+        ResultLanguage.JAVA -> CARD_JAVA
+        ResultLanguage.SQL -> CARD_SQL
         ResultLanguage.TEXT -> CARD_PLAIN
     }
 
-    /** 卡片对应的编辑器；HTML 预览卡片不是编辑器。 */
+    /** 卡片对应的编辑器；HTML 预览、图片和不可渲染卡片不是编辑器。 */
     private fun cardField(card: String): EditorTextField? = when (card) {
         CARD_JSON -> jsonField
         CARD_XML -> xmlField
         CARD_HTML_SOURCE -> htmlField
+        CARD_YAML -> yamlField
+        CARD_PROPERTIES -> propertiesField
+        CARD_JAVA -> javaField
+        CARD_SQL -> sqlField
         CARD_PLAIN -> plainField
         else -> null
     }
 
-    /** 卡片对应的结果语言；预览卡片按纯文本处理。 */
+    /**
+     * 卡片对应的结果语言；预览/图片/二进制卡片按纯文本处理。
+     *
+     * 超过展示阈值时正文落在 [CARD_PLAIN]，但逻辑语言仍按 [displayLanguage]，
+     * 保证格式化、表格与 SpEL 等工具栏能力不受影响。
+     */
     private fun languageOfCard(card: String): ResultLanguage = when (card) {
         CARD_JSON -> ResultLanguage.JSON
         CARD_XML -> ResultLanguage.XML
         CARD_HTML_SOURCE -> ResultLanguage.HTML
+        CARD_YAML -> ResultLanguage.YAML
+        CARD_PROPERTIES -> ResultLanguage.PROPERTIES
+        CARD_JAVA -> ResultLanguage.JAVA
+        CARD_SQL -> ResultLanguage.SQL
+        CARD_PLAIN -> if (rawDisplay) displayLanguage else ResultLanguage.TEXT
         else -> ResultLanguage.TEXT
     }
 
@@ -1206,6 +2185,10 @@ internal class DebugResultView(
         jsonField -> ResultLanguage.JSON
         xmlField -> ResultLanguage.XML
         htmlField -> ResultLanguage.HTML
+        yamlField -> ResultLanguage.YAML
+        propertiesField -> ResultLanguage.PROPERTIES
+        javaField -> ResultLanguage.JAVA
+        sqlField -> ResultLanguage.SQL
         else -> ResultLanguage.TEXT
     }
 
@@ -1291,27 +2274,22 @@ internal class DebugResultView(
 
     // ===== HTML 预览 =====
 
-    /** 结果语言：可解析 JSON 走 JSON，其次 HTML/XML，其余按纯文本展示。 */
-    private fun resultLanguage(kind: String, body: String): ResultLanguage = when {
-        isJsonKind(kind) && looksLikeJson(body) -> ResultLanguage.JSON
-        looksLikeHtml(body) -> ResultLanguage.HTML
-        looksLikeXml(body) -> ResultLanguage.XML
-        else -> ResultLanguage.TEXT
-    }
-
-    /** HTML 结果识别：跳过前导注释后只看开头，避免对整段文本做无谓扫描。 */
-    private fun looksLikeHtml(text: String): Boolean {
-        var head = text.trimStart()
-        while (head.startsWith("<!--")) {
-            val end = head.indexOf("-->")
-            if (end < 0) {
-                return false
-            }
-            head = head.substring(end + 3).trimStart()
+    /**
+     * 结果语言：文件结果优先按扩展名，其余按 kind 与正文内容识别。
+     *
+     * 识别结果只是默认展示，用户可以在数据类型下拉框手动切换。
+     */
+    private fun resultLanguage(kind: String, body: String): ResultLanguage =
+        when (DebugTextFormatDetector.detect(kind, body, fileExtensionHint)) {
+            DebugTextFormat.JSON -> ResultLanguage.JSON
+            DebugTextFormat.XML -> ResultLanguage.XML
+            DebugTextFormat.HTML -> ResultLanguage.HTML
+            DebugTextFormat.YAML -> ResultLanguage.YAML
+            DebugTextFormat.PROPERTIES -> ResultLanguage.PROPERTIES
+            DebugTextFormat.JAVA -> ResultLanguage.JAVA
+            DebugTextFormat.SQL -> ResultLanguage.SQL
+            DebugTextFormat.TEXT -> ResultLanguage.TEXT
         }
-        val sniff = head.take(HTML_SNIFF_CHARS).lowercase(Locale.ROOT)
-        return sniff.startsWith("<!doctype html") || sniff.startsWith("<html")
-    }
 
     /**
      * 切到 HTML 预览。
@@ -1352,8 +2330,8 @@ internal class DebugResultView(
      * 正文刷新时的自动恢复传 false，失败就静默留在源码视图，不打断表达式操作。
      */
     private fun showTable(interactive: Boolean = true) {
-        val json = jsonField.document.text
-        val data = if (json.isEmpty() || json.length > MAX_STRUCTURED_CHARS) {
+        val json = currentJsonText()
+        val data = if (json.isEmpty()) {
             null
         } else {
             JsonTableBuilder.build(json)
@@ -1371,28 +2349,31 @@ internal class DebugResultView(
         }
         tableMode = true
         // 表格自带主题面板底色，不跟随编辑器配色方案
-        tablePanel.showData(data)
+        // 结果经过表达式变换后列与返回类型字段不再对应，此时不展示字段注释
+        tablePanel.showData(data, if (appliedExpressions.isEmpty()) fieldComments else emptyMap())
         currentCard = CARD_TABLE
         (cards.layout as CardLayout).show(cards, CARD_TABLE)
         toolbar.updateActionsAsync()
     }
 
-    /** 从表格视图回到 JSON 源码编辑器；手动关闭表格同时清掉展示偏好。 */
+    /** 从表格视图回到当前格式的源码；纯文本渲染时回到纯文本卡片。 */
     private fun showJsonSource() {
         tableMode = false
-        currentCard = CARD_JSON
-        (cards.layout as CardLayout).show(cards, CARD_JSON)
+        currentCard = sourceCard
+        (cards.layout as CardLayout).show(cards, sourceCard)
         toolbar.updateActionsAsync()
     }
 
     /**
-     * 表格入口可用：当前停在 JSON 源码/表格卡片，且正文长度在结构化阈值内。
+     * 表格入口可用：当前数据有非空 JSON 表示。
      *
-     * 提示、失败与其它语言的卡片没有可投影的 JSON，按钮直接隐藏。
+     * XML/YAML/Properties 视图与表达式结果都共享同一份 JSON 数据模型。
      */
-    private fun tableAvailable(): Boolean =
-        (currentCard == CARD_JSON || currentCard == CARD_TABLE) &&
-            jsonField.document.textLength in 1..MAX_STRUCTURED_CHARS
+    private fun tableAvailable(): Boolean = currentJsonText().isNotEmpty()
+
+    /** 当前数据的 JSON 表示：优先表达式结果，其次原始数据。 */
+    private fun currentJsonText(): String =
+        appliedExpressions.lastOrNull()?.json ?: originalJsonBody.orEmpty()
 
     /** 首次预览时才创建 JCEF；环境不支持时返回 null。 */
     private fun ensureHtmlBrowser(): Any? {
@@ -1563,6 +2544,10 @@ internal class DebugResultView(
         ResultLanguage.JSON -> JSON_KIND
         ResultLanguage.XML -> XML_KIND
         ResultLanguage.HTML -> HTML_KIND
+        ResultLanguage.YAML -> YAML_KIND
+        ResultLanguage.PROPERTIES -> PROPERTIES_KIND
+        ResultLanguage.JAVA -> JAVA_KIND
+        ResultLanguage.SQL -> SQL_KIND
         ResultLanguage.TEXT -> TEXT_KIND
     }
 
@@ -1570,55 +2555,10 @@ internal class DebugResultView(
     private fun kindDisplayName(kind: String): String =
         kind.lowercase(Locale.ROOT).replaceFirstChar { it.uppercaseChar() }
 
-    /**
-     * XML 结果识别：XML 声明，或以标签开头且含闭合标签的正文。
-     *
-     * HTML 在调用前已经排除；要求出现 `</` 可避免 `<no rows>` 这类
-     * 普通文本被当成标签语言。
-     */
-    private fun looksLikeXml(text: String): Boolean {
-        val trimmed = text.trimStart()
-        if (trimmed.startsWith("<?xml", ignoreCase = true)) {
-            return true
-        }
-        return trimmed.startsWith("<") && trimmed.contains("</")
-    }
-
-    /** 二进制结果的 Base64 头部是否命中常见图片魔数。 */
-    private fun looksLikeImage(kind: String, body: String): Boolean {
-        if (!kind.equals("bytes", ignoreCase = true)) {
-            return false
-        }
-        val base64 = body.substringAfter("\n\n", "").trimStart()
-        return IMAGE_BASE64_PREFIXES.any { base64.startsWith(it) }
-    }
-
     private fun errorForeground(): Color = runCatching {
         EditorColorsManager.getInstance().globalScheme
             .getAttributes(CodeInsightColors.ERRORS_ATTRIBUTES)?.foregroundColor
     }.getOrNull() ?: JBColor.RED
-
-    /** 只把结构化结果交给 JSON 编辑器；普通文本保持原样。 */
-    private fun isJsonKind(kind: String): Boolean {
-        val normalized = kind.lowercase(Locale.ROOT)
-        return normalized == "json" || normalized == "response"
-    }
-
-    /**
-     * 结果是否按 JSON 展示。
-     *
-     * kind 已经限定为 JSON/response，正文以 `{` 或 `[` 开头即按 JSON 处理：
-     * 严格解析会把带 `//` 注释或尾部截断的响应判成纯文本，连高亮、折叠和
-     * 格式化一起丢掉；平台 JSON 解析器与格式化器对这两类输入本身就能容错。
-     * 大文本建 PSI 与折叠区域会卡住 EDT，超过阈值仍按普通文本展示。
-     */
-    private fun looksLikeJson(text: String): Boolean {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty() || trimmed.length > MAX_STRUCTURED_CHARS) {
-            return false
-        }
-        return trimmed[0] == '{' || trimmed[0] == '['
-    }
 
     // ===== 折叠 =====
 
@@ -1636,6 +2576,7 @@ internal class DebugResultView(
         val document = editor.document
         if (document.textLength == 0) {
             if (language == ResultLanguage.JSON) {
+                JsonPropertyKeyHighlighter.clear(editor)
                 refreshComments(editor)
             }
             return
@@ -1656,6 +2597,7 @@ internal class DebugResultView(
         )
         // 折叠区域装好后「折叠/展开全部」才可用
         if (language == ResultLanguage.JSON) {
+            JsonPropertyKeyHighlighter.refresh(editor)
             refreshComments(editor)
         }
         toolbar.updateActionsAsync()
@@ -1664,9 +2606,45 @@ internal class DebugResultView(
     /** 按语言计算折叠区：全部交给平台 folding builder，且都基于 PSI。 */
     private fun foldRanges(document: Document, language: ResultLanguage): List<FoldRange> = when (language) {
         ResultLanguage.JSON -> jsonFoldRanges(document)
-        ResultLanguage.XML, ResultLanguage.HTML ->
-            if (document.textLength > MAX_STRUCTURED_CHARS) emptyList() else xmlFoldRanges(document)
+        ResultLanguage.XML, ResultLanguage.HTML -> xmlFoldRanges(document)
+        ResultLanguage.JAVA -> genericFoldRanges(document, javaFoldingBuilder)
+        ResultLanguage.YAML -> genericFoldRanges(document, yamlFoldingBuilder)
+        ResultLanguage.PROPERTIES -> emptyList()
+        ResultLanguage.SQL -> genericFoldRanges(document, sqlFoldingBuilder)
         ResultLanguage.TEXT -> emptyList()
+    }
+
+    /**
+     * Java/YAML/SQL 的通用折叠计算。
+     *
+     * builder 缺失（插件未安装/被禁用）时返回空列表，
+     * 编辑器仍保留语法高亮与滚动能力。
+     */
+    private fun genericFoldRanges(document: Document, builder: FoldingBuilder?): List<FoldRange> {
+        if (builder == null) {
+            return emptyList()
+        }
+        val psiManager = PsiDocumentManager.getInstance(project)
+        if (!psiManager.isCommitted(document)) {
+            psiManager.commitDocument(document)
+        }
+        return ApplicationManager.getApplication().runReadAction(
+            Computable {
+                val psiFile = psiManager.getPsiFile(document) ?: return@Computable emptyList()
+                val descriptors = runCatching { builder.buildFoldRegions(psiFile.node, document) }
+                    .getOrNull() ?: return@Computable emptyList()
+                descriptors.mapNotNull { descriptor ->
+                    val range = descriptor.range
+                    if (range.isEmpty || range.endOffset > document.textLength) {
+                        return@mapNotNull null
+                    }
+                    val placeholder = descriptor.placeholderText
+                        ?: builder.getPlaceholderText(descriptor.element)
+                        ?: "..."
+                    FoldRange(range.startOffset, range.endOffset, placeholder)
+                }
+            }
+        )
     }
 
     private fun jsonFoldRanges(document: Document): List<FoldRange> {
@@ -1724,14 +2702,33 @@ internal class DebugResultView(
         )
     }
 
-    /** 按开关重建字段行尾注释；编辑器尚未创建时跳过。 */
-    private fun refreshComments(editor: Editor? = jsonField.getEditor(false)) {
-        if (editor == null) {
-            return
-        }
+    /**
+     * 按开关重建当前编辑器的字段行尾注释；编辑器尚未创建时跳过。
+     *
+     * 注释语法跟随编辑器对应的数据格式：JSON `//`、XML `<!-- -->`、
+     * YAML/Properties `#`。
+     */
+    private fun refreshComments(editor: Editor? = currentEditor()) {
+        val current = editor ?: return
+        val field = fieldOfEditor(current) ?: return
+        val style = commentStyleOf(languageOfField(field)) ?: return
         // 表达式结果与返回类型字段不再对应：应用期间不画原字段注释
         val comments = if (appliedExpressions.isEmpty()) fieldComments else emptyMap()
-        JsonFieldComments.refresh(editor, comments, showComments && !singleLine && currentCard == CARD_JSON)
+        JsonFieldComments.refresh(current, comments, showComments && !singleLine, style)
+    }
+
+    /** 编辑器所属的源码字段；HTML 预览等非编辑器卡片返回 null。 */
+    private fun fieldOfEditor(editor: Editor): EditorTextField? =
+        listOf(jsonField, xmlField, htmlField, yamlField, propertiesField, javaField, sqlField, plainField)
+            .firstOrNull { it.getEditor(false) === editor }
+
+    /** 数据格式对应的行尾注释语法；纯文本/代码类语言不提供注释。 */
+    private fun commentStyleOf(language: ResultLanguage): FieldCommentStyle? = when (language) {
+        ResultLanguage.JSON -> FieldCommentStyle.JSON
+        ResultLanguage.XML -> FieldCommentStyle.XML
+        ResultLanguage.YAML -> FieldCommentStyle.YAML
+        ResultLanguage.PROPERTIES -> FieldCommentStyle.PROPERTIES
+        else -> null
     }
 
     /** 切换字段注释：立即重建 inlay，并刷新工具栏图标状态。 */
@@ -1773,42 +2770,138 @@ internal class DebugResultView(
         // 预览卡片没有编辑器：复制/工具栏按原始 HTML 源码处理
         CARD_HTML -> htmlSource.orEmpty()
         // 表格视图没有文本编辑器：复制仍给原始 JSON 正文
-        CARD_TABLE -> jsonField.text
+        CARD_TABLE -> currentJsonText()
         else -> cardField(currentCard)?.text.orEmpty()
     }
 
     /** 只判断文档长度，避免 action 每次更新都复制整段正文。 */
     private fun hasText(): Boolean = when (currentCard) {
         CARD_HTML -> !htmlSource.isNullOrEmpty()
-        CARD_TABLE -> jsonField.document.textLength > 0
+        CARD_TABLE -> currentJsonText().isNotEmpty()
         else -> (cardField(currentCard)?.document?.textLength ?: 0) > 0
     }
 
-    /** 当前卡片能否格式化：只限 JSON/XML/HTML 源码卡片，且正文不超过阈值。 */
+    /** 当前卡片能否格式化：只限 JSON/XML/HTML 源码卡片，且正文非空。 */
     private fun formatAvailable(): Boolean {
-        if (!isEditorCard() || languageOfCard(currentCard) == ResultLanguage.TEXT) {
+        if (!isEditorCard() || !supportsFormatting(languageOfCard(currentCard))) {
             return false
         }
-        val length = cardField(currentCard)?.document?.textLength ?: 0
-        return length in 1..MAX_STRUCTURED_CHARS
+        return (cardField(currentCard)?.document?.textLength ?: 0) > 0
     }
 
-    /** 格式化动作的悬停说明：三种结构化正文都遵循 IDE 代码风格。 */
+    /**
+     * 当前语言是否有平台格式化器。
+     *
+     * YAML 依赖 YAML 插件、SQL 依赖 Ultimate 数据库插件；插件缺失时文件类型
+     * 退化为纯文本，格式化入口置灰而不是点击无反应。
+     */
+    private fun supportsFormatting(language: ResultLanguage): Boolean = when (language) {
+        ResultLanguage.JSON,
+        ResultLanguage.XML,
+        ResultLanguage.HTML,
+        ResultLanguage.JAVA -> true
+        ResultLanguage.YAML -> !isPlainTextFileType(yamlFileType)
+        ResultLanguage.PROPERTIES -> !isPlainTextFileType(propertiesFileType)
+        ResultLanguage.SQL -> !isPlainTextFileType(sqlFileType)
+        ResultLanguage.TEXT -> false
+    }
+
+    private fun isPlainTextFileType(fileType: FileType): Boolean =
+        fileType is PlainTextFileType ||
+            fileType.name.equals("PLAIN_TEXT", ignoreCase = true) ||
+            fileType.name.equals("UNKNOWN", ignoreCase = true)
+
+    /** 格式化动作的悬停说明：结构化正文都遵循 IDE 代码风格。 */
     private fun formatDescription(): String = when (languageOfCard(currentCard)) {
         ResultLanguage.JSON -> "Reformat the JSON result using the IDE code style"
         ResultLanguage.XML -> "Reformat the XML result using the IDE code style"
         ResultLanguage.HTML -> "Reformat the HTML result using the IDE code style"
+        ResultLanguage.YAML -> "Reformat the YAML result using the IDE code style"
+        ResultLanguage.PROPERTIES -> "Reformat the Properties result using the IDE code style"
+        ResultLanguage.JAVA -> "Reformat the Java result using the IDE code style"
+        ResultLanguage.SQL -> "Reformat the SQL result using the IDE code style"
         ResultLanguage.TEXT -> "Reformat the result"
     }
 
-    /** 按当前卡片语言分派格式化；纯文本没有可重排的结构，直接忽略。 */
+    /** 按当前卡片语言分派格式化；纯文本/缺少格式化器的语言直接忽略。 */
     private fun formatCurrent() {
+        if (rawDisplay) {
+            formatAndRenderRaw(displayLanguage)
+            return
+        }
         when (languageOfCard(currentCard)) {
             ResultLanguage.JSON -> formatWithPlatform(jsonPsiFile)
             ResultLanguage.XML -> formatWithPlatform(xmlPsiFile)
             ResultLanguage.HTML -> formatWithPlatform(htmlPsiFile)
+            ResultLanguage.YAML -> formatWithPlatform(yamlPsiFile)
+            ResultLanguage.PROPERTIES -> formatWithPlatform(propertiesPsiFile)
+            ResultLanguage.JAVA -> formatWithPlatform(javaPsiFile)
+            ResultLanguage.SQL -> formatWithPlatform(sqlPsiFile)
             ResultLanguage.TEXT -> Unit
         }
+    }
+
+    /**
+     * 纯文本渲染下点击 Format Result：先格式化，再升级为完整渲染。
+     *
+     * 格式化后的正文可能仍然超过展示阈值，但这是用户主动选择：
+     * 本次结果不再降级，直接构建 PSI、折叠、语法高亮与字段注释。
+     */
+    private fun formatAndRenderRaw(language: ResultLanguage) {
+        val raw = lastShownBody ?: return
+        val formatted = when (language) {
+            ResultLanguage.JSON -> runCatching {
+                PRETTY_JSON.toJson(JsonParser.parseString(raw))
+            }.getOrNull()
+            else -> formatWithTemporaryEditor(raw, language)
+        } ?: raw
+        // 用户主动格式化后升级为完整渲染；同一结果后续切换单行等仍保持完整渲染
+        fullRenderOverride = true
+        rawDisplay = false
+        when (language) {
+            ResultLanguage.JSON -> originalJsonBody = formatted
+            ResultLanguage.HTML -> htmlSource = formatted
+            else -> Unit
+        }
+        updateJsonDocumentation()
+        showBody(formatted, language)
+        refreshMeta()
+        toolbar.updateActionsAsync()
+    }
+
+    /** 用对应语言的编辑器做一次平台格式化，读回结果后清空临时内容。 */
+    private fun formatWithTemporaryEditor(raw: String, language: ResultLanguage): String? {
+        val field = fieldOf(language) ?: return null
+        val psiFile = psiFileOf(language) ?: return null
+        field.setText(normalizeForEditor(raw))
+        formatWithPlatform(psiFile, field, rebuildFolding = false)
+        val formatted = field.document.text
+        field.setText("")
+        return formatted.takeIf { it.isNotBlank() }
+    }
+
+    /** 逻辑语言对应的源码编辑器。 */
+    private fun fieldOf(language: ResultLanguage): EditorTextField? = when (language) {
+        ResultLanguage.JSON -> jsonField
+        ResultLanguage.XML -> xmlField
+        ResultLanguage.HTML -> htmlField
+        ResultLanguage.YAML -> yamlField
+        ResultLanguage.PROPERTIES -> propertiesField
+        ResultLanguage.JAVA -> javaField
+        ResultLanguage.SQL -> sqlField
+        ResultLanguage.TEXT -> null
+    }
+
+    /** 逻辑语言对应的虚拟 PSI 文件。 */
+    private fun psiFileOf(language: ResultLanguage): PsiFile? = when (language) {
+        ResultLanguage.JSON -> jsonPsiFile
+        ResultLanguage.XML -> xmlPsiFile
+        ResultLanguage.HTML -> htmlPsiFile
+        ResultLanguage.YAML -> yamlPsiFile
+        ResultLanguage.PROPERTIES -> propertiesPsiFile
+        ResultLanguage.JAVA -> javaPsiFile
+        ResultLanguage.SQL -> sqlPsiFile
+        ResultLanguage.TEXT -> null
     }
 
     /**
@@ -1816,23 +2909,28 @@ internal class DebugResultView(
      * Reformat Code 同一套实现；缩进、换行、注释排版都遵循 IDE 代码风格。
      * 平台对带注释与不完整 JSON 同样有效，格式化后重建折叠区。
      */
-    private fun formatWithPlatform(psiFile: PsiFile, field: EditorTextField? = cardField(currentCard)) {
+    private fun formatWithPlatform(
+        psiFile: PsiFile,
+        field: EditorTextField? = cardField(currentCard),
+        rebuildFolding: Boolean = true
+    ) {
         val target = field ?: return
         val document = target.document
-        if (document.textLength == 0 || document.textLength > MAX_STRUCTURED_CHARS) {
+        if (document.textLength == 0) {
             return
         }
         val before = document.text
         val formatted = runCatching {
-            ApplicationManager.getApplication().runWriteAction(
-                Computable {
-                    val psiManager = PsiDocumentManager.getInstance(project)
-                    psiManager.commitDocument(document)
-                    CodeStyleManager.getInstance(project).reformatText(psiFile, 0, document.textLength)
-                    psiManager.commitDocument(document)
-                    document.text
-                }
-            )
+            // 事件系统开启后虚拟文件是“物理文件”：格式化会改写文档，
+            // 平台要求这类修改必须位于命令内，否则断言拒绝修改；
+            // 文本在命令结束后读取，确保延迟格式化已经写回文档。
+            WriteCommandAction.runWriteCommandAction(project) {
+                val psiManager = PsiDocumentManager.getInstance(project)
+                psiManager.commitDocument(document)
+                CodeStyleManager.getInstance(project).reformatText(psiFile, 0, document.textLength)
+                psiManager.commitDocument(document)
+            }
+            document.text
         }.getOrNull() ?: return
         if (formatted == before) {
             return
@@ -1841,11 +2939,20 @@ internal class DebugResultView(
         if (singleLine) {
             target.setText(toSingleLine(formatted))
         }
-        scheduleFoldRegions(target.getEditor(false), languageOfField(target))
+        if (rebuildFolding) {
+            scheduleFoldRegions(target.getEditor(false), languageOfField(target))
+        }
     }
 
+    /**
+     * 复制内容随当前卡片：表格模式复制表格（表头 + 当前可见行，制表符分隔），
+     * 其余模式复制正文。工具栏复制与手动复制保持同一套模式语义。
+     */
+    private fun copyText(): String =
+        if (currentCard == CARD_TABLE) tablePanel.tableText() else currentText()
+
     private fun copyResult() {
-        val text = currentText()
+        val text = copyText()
         if (text.isEmpty()) {
             return
         }
@@ -1854,7 +2961,7 @@ internal class DebugResultView(
 
     private fun setWrapLines(value: Boolean) {
         wrapLines = value
-        for (field in listOf(jsonField, xmlField, htmlField, plainField)) {
+        for (field in listOf(jsonField, xmlField, htmlField, propertiesField, plainField)) {
             field.getEditor(false)?.settings?.isUseSoftWraps = value
         }
         toolbar.updateActionsAsync()
@@ -1877,6 +2984,7 @@ internal class DebugResultView(
     override fun dispose() {
         disposed = true
         loadingSpinner.stop()
+        jsonField.getEditor(false)?.let(JsonPropertyKeyHighlighter::clear)
         htmlBrowser?.let { HtmlPreviewBridge.dispose(it) }
         htmlBrowser = null
         Disposer.dispose(disposable)
@@ -1893,7 +3001,27 @@ internal class DebugResultView(
 
     internal fun foldRegionCountForTest(): Int = foldRegionCount()
 
+    /** 结果 JSON 属性名语义高亮的数量。 */
+    internal fun jsonKeyHighlighterCountForTest(): Int =
+        jsonField.getEditor(false)?.let(JsonPropertyKeyHighlighter::count) ?: 0
+
+    /** 第一条属性名高亮使用的前景色；应与全局 scheme 的 JSON_PROPERTY_KEY 一致。 */
+    internal fun jsonKeyForegroundForTest(): Color? =
+        jsonField.getEditor(false)?.let(JsonPropertyKeyHighlighter::foreground)
+
     internal fun jsonModeForTest(): Boolean = currentCard == CARD_JSON
+
+    internal fun yamlModeForTest(): Boolean = currentCard == CARD_YAML
+
+    internal fun javaModeForTest(): Boolean = currentCard == CARD_JAVA
+
+    internal fun sqlModeForTest(): Boolean = currentCard == CARD_SQL
+
+    internal fun imageModeForTest(): Boolean = currentCard == CARD_IMAGE
+
+    internal fun messageModeForTest(): Boolean = currentCard == CARD_BINARY
+
+    internal fun attachmentVisibleForTest(): Boolean = attachmentPanel.isVisible
 
     /** 当前结果是否停留在 JSON 表格视图。 */
     internal fun tableModeForTest(): Boolean = currentCard == CARD_TABLE
@@ -1935,6 +3063,9 @@ internal class DebugResultView(
 
     internal fun textForTest(): String = currentText()
 
+    /** 工具栏复制按钮实际写入剪贴板的文本。 */
+    internal fun copyTextForTest(): String = copyText()
+
     /** 当前是否停在执行中的加载卡片。 */
     internal fun loadingShownForTest(): Boolean = currentCard == CARD_LOADING
 
@@ -1967,9 +3098,12 @@ internal class DebugResultView(
     /** 切换字段注释开关，验证行尾注释数量。 */
     internal fun setCommentsForTest(value: Boolean) = setShowComments(value)
 
-    /** JSON 编辑器中的字段注释 inlay 数量。 */
+    /** 模拟工具栏点击字段注释开关：非 JSON 视图会自动切回 JSON 并开启。 */
+    internal fun toggleCommentsForTest(value: Boolean) = applyCommentToggle(value)
+
+    /** 当前源码编辑器中的字段注释 inlay 数量（JSON/XML/YAML/Properties）。 */
     internal fun commentInlayCountForTest(): Int =
-        jsonField.getEditor(true)?.let { JsonFieldComments.count(it) } ?: 0
+        cardField(currentCard)?.getEditor(true)?.let { JsonFieldComments.count(it) } ?: 0
 
     /** 结果 JSON 背后的虚拟 PSI 文件；用于验证悬停 key 的字段文档。 */
     internal fun jsonPsiFileForTest(): PsiFile = jsonPsiFile
@@ -2021,6 +3155,15 @@ internal class DebugResultView(
 
     /** 当前结果是否提供 SpEL 表达式入口（只有 JSON 结果）。 */
     internal fun expressionToggleVisibleForTest(): Boolean = originalJsonBody != null
+
+    /** 当前正文是否走纯文本渲染（超过展示阈值）。 */
+    internal fun rawDisplayForTest(): Boolean = rawDisplay
+
+    /** 模拟点击工具栏 Format Result。 */
+    internal fun formatResultForTest() = formatCurrent()
+
+    /** 当前是否使用 Properties 源码编辑器。 */
+    internal fun propertiesModeForTest(): Boolean = currentCard == CARD_PROPERTIES
 
     /** 表达式图标是否位于正文右侧工具栏的第一个位置。 */
     internal fun expressionToggleFirstOnToolbarForTest(): Boolean =
@@ -2099,9 +3242,8 @@ internal class DebugResultView(
     internal fun expressionExecuteButtonCountForTest(): Int =
         expressionBar.executeButtonCountForTest()
 
-    /** 当前数据类型文字（含截断标记）；用于验证 Json/Txt/Html/Xml/Image 的映射。 */
-    internal fun kindTextForTest(): String =
-        if (lastTruncated) "${currentKind.text}（已截断）" else currentKind.text
+    /** 当前数据类型文字；用于验证 Json/Txt/Html/Xml/Image 的映射。 */
+    internal fun kindTextForTest(): String = currentKind.text
 
     /** 当前数据类型文字颜色；应与平台文件类型图标主色一致。 */
     internal fun kindColorForTest(): Color = currentKind.color
@@ -2139,6 +3281,12 @@ internal class DebugResultView(
 
     /** 数据类型下拉自身的背景色；用于校验它不跟随编辑器配色方案。 */
     internal fun kindComboBackgroundForTest(): Color = kindCombo.background
+
+    /** 当前实际展示的正文；格式转换后返回转换结果。 */
+    internal fun shownBodyForTest(): String? = lastShownBody
+
+    /** 当前展示正文是否由 JSON ↔ YAML ↔ XML 转换生成。 */
+    internal fun displayConvertedForTest(): Boolean = displayConverted
 
     /** 布局后数据类型下拉是否贴住元信息行右缘（箭头不再占位）。 */
     internal fun kindComboFlushRightForTest(): Boolean {
@@ -2313,13 +3461,7 @@ internal class DebugResultView(
             val option = value ?: return JBLabel()
             val visual = option.language?.let { visualOf(it) } ?: autoKind
             val autoLabel = option.language == null && index >= 0
-            val text = buildString {
-                append(if (autoLabel) "Auto (${visual.text})" else visual.text)
-                // 截断标记只出现在折叠显示上，下拉项保持类型名
-                if (index < 0 && lastTruncated) {
-                    append("（已截断）")
-                }
-            }
+            val text = if (autoLabel) "Auto (${visual.text})" else visual.text
             return object : JBLabel(text) {
                 // ComboBox 绘制当前值时会调用 setForeground 覆盖类型色，
                 // 这里固定返回类型色，保证切换数据类型后颜色不丢
@@ -2424,6 +3566,10 @@ internal class DebugResultView(
         JSON("Json"),
         XML("Xml"),
         HTML("Html"),
+        YAML("Yaml"),
+        PROPERTIES("Properties"),
+        JAVA("Java"),
+        SQL("Sql"),
         TEXT("Txt")
     }
 
@@ -2463,36 +3609,69 @@ internal class DebugResultView(
         private const val CARD_JSON = "json"
         private const val CARD_XML = "xml"
         private const val CARD_HTML_SOURCE = "html-source"
+        private const val CARD_YAML = "yaml"
+        private const val CARD_PROPERTIES = "properties"
+        private const val CARD_JAVA = "java"
+        private const val CARD_SQL = "sql"
         private const val CARD_PLAIN = "plain"
         private const val CARD_HTML = "html"
         private const val CARD_TABLE = "table"
+        private const val CARD_BINARY = "binary"
+        private const val CARD_IMAGE = "image"
         private const val CARD_LOADING = "loading"
         private const val JSON_FILE_NAME = "lucky-result.json"
         private const val XML_FILE_NAME = "lucky-result.xml"
         private const val HTML_FILE_NAME = "lucky-result.html"
+        private const val YAML_FILE_NAME = "lucky-result.yaml"
+        private const val PROPERTIES_FILE_NAME = "lucky-result.properties"
+        private const val JAVA_FILE_NAME = "lucky-result.java"
+        private const val SQL_FILE_NAME = "lucky-result.sql"
         private const val ERROR_BADGE_TEXT = "ERROR"
         private const val SUCCESS_BADGE_TEXT = "SUCCESS"
         private const val JSON_BADGE_TEXT = "Json"
         private const val TXT_BADGE_TEXT = "Txt"
         private const val HTML_BADGE_TEXT = "Html"
         private const val XML_BADGE_TEXT = "Xml"
-        private const val IMAGE_BADGE_TEXT = "Image"
+        private const val YAML_BADGE_TEXT = "Yaml"
+        private const val PROPERTIES_BADGE_TEXT = "Properties"
+        private const val JAVA_BADGE_TEXT = "Java"
+        private const val SQL_BADGE_TEXT = "Sql"
 
         /** 自动识别中纯文本的 kind 名。 */
         private const val KIND_TEXT = "text"
+
+        /** 二进制与本地文件的 kind 名：没有可切换的文本语言。 */
+        private const val KIND_BINARY = "binary"
+        private const val KIND_FILE = "file"
+
+        /** 保存反馈的最短显示时间：避免小文件写入时动画一闪而过。 */
+        private const val MIN_SAVE_FEEDBACK_MS = 300L
+
+        /** 纯文本渲染下 JSON 格式化：不建 PSI，直接输出带缩进的 JSON。 */
+        private val PRETTY_JSON = GsonBuilder()
+            .setPrettyPrinting()
+            .disableHtmlEscaping()
+            .create()
 
         /** 数据类型文字配色：与平台文件类型图标的主色一致（浅色/深色主题）。 */
         private val JSON_KIND_COLOR = JBColor(Color(0x834DF0), Color(0xB589EC))
         private val HTML_KIND_COLOR = JBColor(Color(0x369650), Color(0x57965C))
         private val XML_KIND_COLOR = JBColor(Color(0xE66D17), Color(0xC77D55))
-        private val IMAGE_KIND_COLOR = JBColor(Color(0x3574F0), Color(0x548AF7))
+        private val YAML_KIND_COLOR = JBColor(Color(0xC26B0A), Color(0xD99A4A))
+        private val PROPERTIES_KIND_COLOR = JBColor(Color(0x5E7A4A), Color(0x9DBB8A))
+        private val JAVA_KIND_COLOR = JBColor(Color(0xB0701C), Color(0xD0A15E))
+        private val SQL_KIND_COLOR = JBColor(Color(0x2A7E3B), Color(0x5FA36D))
         private val TEXT_KIND_COLOR = JBColor(Color(0x6C707E), Color(0xCED0D6))
         private val NEUTRAL_KIND_COLOR = TEXT_KIND_COLOR
         private val TEXT_KIND = KindVisual(TXT_BADGE_TEXT, TEXT_KIND_COLOR, kindIcon("txt"))
-        private val IMAGE_KIND = KindVisual(IMAGE_BADGE_TEXT, IMAGE_KIND_COLOR, kindIcon("png"))
         private val JSON_KIND = KindVisual(JSON_BADGE_TEXT, JSON_KIND_COLOR, kindIcon("json"))
         private val XML_KIND = KindVisual(XML_BADGE_TEXT, XML_KIND_COLOR, kindIcon("xml"))
         private val HTML_KIND = KindVisual(HTML_BADGE_TEXT, HTML_KIND_COLOR, kindIcon("html"))
+        private val YAML_KIND = KindVisual(YAML_BADGE_TEXT, YAML_KIND_COLOR, kindIcon("yaml"))
+        private val PROPERTIES_KIND =
+            KindVisual(PROPERTIES_BADGE_TEXT, PROPERTIES_KIND_COLOR, kindIcon("properties"))
+        private val JAVA_KIND = KindVisual(JAVA_BADGE_TEXT, JAVA_KIND_COLOR, kindIcon("java"))
+        private val SQL_KIND = KindVisual(SQL_BADGE_TEXT, SQL_KIND_COLOR, kindIcon("sql"))
 
         /** 类型的平台文件类型图标：按扩展名取，缺失时回退纯文本图标。 */
         private fun kindIcon(extension: String): Icon =
@@ -2514,10 +3693,10 @@ internal class DebugResultView(
         /** 泛型参数链接色：紫色，和容器类明确区分。 */
         private val TYPE_ARGUMENT_LINK_COLOR = JBColor(Color(0x7B3FBF), Color(0xC9A0FF))
 
-        /** 收起态：括号中性灰，`#` 用高对比中性色，小尺寸下也能看清。 */
+        /** 收起态：与工具栏其他图标一致的中性灰，`#` 与括号不再分色。 */
         private val EXPRESSION_ICON_NORMAL = SpelExpressionIcon(
-            bracket = JBColor(Color(0x6C707E), Color(0xCED0D6)),
-            hash = JBColor(Color(0x2B2D30), Color(0xF2F3F5))
+            bracket = JBColor(Color(0x6C707E), Color(0xA8A8A8)),
+            hash = JBColor(Color(0x6C707E), Color(0xA8A8A8))
         )
 
         /** 展开态：括号用 SpEL 紫，`#` 用提亮的定界符橙，呼应编辑器里的表达式配色。 */
@@ -2538,9 +3717,6 @@ internal class DebugResultView(
             JBColor(Color(0xB25E00), Color(0xFFB74D))
         )
 
-        /** 超过该字符数的结构化结果不建 PSI、不折叠、不格式化，避免 EDT 卡顿。 */
-        private const val MAX_STRUCTURED_CHARS = 1_000_000
-
         /** 加载副文案最多显示的字符数；超出保留尾部，完整文本放进悬停提示。 */
         private const val LOADING_DETAIL_MAX_CHARS = 64
 
@@ -2549,21 +3725,6 @@ internal class DebugResultView(
 
         /** 每行行尾的空白（不含换行）：软换行会把它们折成一条空续行。 */
         private val TRAILING_WHITESPACE = Regex("(?m)[ \\t]+$")
-
-        /** Base64 头部魔数：PNG / JPEG / GIF / WEBP。 */
-        private val IMAGE_BASE64_PREFIXES = listOf(
-            "iVBORw0KGgo",
-            "/9j/",
-            "R0lGOD",
-            "UklGR"
-        )
-
-        /** HTML 嗅探只看开头这么多字符，足够覆盖 doctype 与首个标签。 */
-        private const val HTML_SNIFF_CHARS = 256
-
-        /** 正文被 launcher 截断时数据类型下拉的悬停提示。 */
-        private const val TRUNCATED_HINT =
-            "The body is too large; only the beginning is shown, so the HTML preview may be incomplete"
 
         private val SUCCESS_PALETTE = BadgePalette(
             JBColor(Color(0xE6F4EA), Color(0x1E3A24)),
@@ -2665,6 +3826,9 @@ private object TableIcon : Icon {
  * 与工具栏 `[#]` 字段注释图标同款：18px 画布 + SansSerif Bold 10px 文本。
  * 按字形墨水边界排版：字符 advance 自带左右留白，直接 drawString 会让
  * `#` 看起来偏离花括号中心；`#` 与 `{}` 的墨水垂直中心都对齐画布中线。
+ * 墨水边界取 [GlyphVector.getVisualBounds]（用户空间），不能用
+ * [GlyphVector.getPixelBounds]：后者返回设备像素，在 Retina/HiDPI 的 2x
+ * 缩放下数值翻倍，再拿去排用户空间坐标会让图标溢出画布、间距与重心错位。
  * 两类颜色由调用方传入：收起用中性灰，展开后换成 SpEL 紫与定界符橙。
  */
 private class SpelExpressionIcon(
@@ -2687,24 +3851,29 @@ private class SpelExpressionIcon(
             val frc = g2.fontRenderContext
             val hashGlyph = g2.font.createGlyphVector(frc, HASH)
             val braceGlyph = g2.font.createGlyphVector(frc, BRACES)
-            val hashBounds = hashGlyph.getPixelBounds(frc, 0f, 0f)
-            val braceBounds = braceGlyph.getPixelBounds(frc, 0f, 0f)
+            // 视觉边界是用户空间坐标；像素边界是设备像素，HiDPI 下会翻倍
+            val hashBounds = hashGlyph.visualBounds
+            val braceBounds = braceGlyph.visualBounds
+            val hashWidth = hashBounds.width.toFloat()
+            val hashHeight = hashBounds.height.toFloat()
+            val braceWidth = braceBounds.width.toFloat()
+            val braceHeight = braceBounds.height.toFloat()
             // 以墨水宽度排版，两端不留白；`#` 比花括号矮，垂直中心也要对齐
             val gap = JBUI.scale(1.5f)
-            val total = hashBounds.width + gap + braceBounds.width
+            val total = hashWidth + gap + braceWidth
             val left = (iconWidth - total) / 2f
             val centerY = iconHeight / 2f
             g2.color = hash
             g2.drawGlyphVector(
                 hashGlyph,
-                x + left - hashBounds.x,
-                y + centerY - hashBounds.height / 2f - hashBounds.y
+                x + left - hashBounds.x.toFloat(),
+                y + centerY - hashHeight / 2f - hashBounds.y.toFloat()
             )
             g2.color = bracket
             g2.drawGlyphVector(
                 braceGlyph,
-                x + left + hashBounds.width + gap - braceBounds.x,
-                y + centerY - braceBounds.height / 2f - braceBounds.y
+                x + left + hashWidth + gap - braceBounds.x.toFloat(),
+                y + centerY - braceHeight / 2f - braceBounds.y.toFloat()
             )
         } finally {
             g2.dispose()
@@ -2716,4 +3885,78 @@ private class SpelExpressionIcon(
         const val HASH = "#"
         const val BRACES = "{}"
     }
+}
+
+
+/**
+ * 按语言反射加载折叠 builder。
+ *
+ * Java 插件必有，YAML 插件可被禁用，SQL 依赖 Ultimate 数据库插件；
+ * 缺失时返回 null，由通用折叠计算退化为空列表。
+ */
+private fun reflectiveFoldingBuilder(vararg classNames: String): FoldingBuilder? =
+    classNames.firstNotNullOfOrNull { className ->
+        runCatching {
+            Class.forName(className).getDeclaredConstructor().newInstance() as FoldingBuilder
+        }.getOrNull()
+    }
+
+/**
+ * 自适应宽度的只读图片组件。
+ *
+ * 作为 [Scrollable] 放进结果滚动面板：宽度始终跟踪视口宽度，
+ * 高度按原始宽高比计算；窗口尺寸变化时重新计算并重绘。
+ */
+internal class ScaledImageComponent(private val image: BufferedImage) : JComponent(), Scrollable {
+
+    override fun getPreferredSize(): Dimension {
+        val width = width.takeIf { it > 0 } ?: image.width
+        val height = (image.height.toDouble() * width / image.width)
+            .roundToInt()
+            .coerceAtLeast(1)
+        return Dimension(width, height)
+    }
+
+    /** 允许视口把宽度压到窗口宽度，避免出现过宽的最小尺寸导致横向滚动。 */
+    override fun getMinimumSize(): Dimension = Dimension(0, 0)
+
+    override fun paintComponent(g: Graphics) {
+        super.paintComponent(g)
+        if (width <= 0 || height <= 0) {
+            return
+        }
+        val drawWidth = width
+        val drawHeight = (image.height.toDouble() * drawWidth / image.width)
+            .roundToInt()
+            .coerceAtLeast(1)
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BILINEAR
+            )
+            g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+            g2.drawImage(image, 0, 0, drawWidth, drawHeight, null)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    override fun getPreferredScrollableViewportSize(): Dimension = preferredSize
+
+    override fun getScrollableUnitIncrement(
+        visibleRect: Rectangle,
+        orientation: Int,
+        direction: Int
+    ): Int = JBUI.scale(16)
+
+    override fun getScrollableBlockIncrement(
+        visibleRect: Rectangle,
+        orientation: Int,
+        direction: Int
+    ): Int = if (orientation == SwingConstants.VERTICAL) visibleRect.height else visibleRect.width
+
+    override fun getScrollableTracksViewportWidth(): Boolean = true
+
+    override fun getScrollableTracksViewportHeight(): Boolean = false
 }

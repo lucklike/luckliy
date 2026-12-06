@@ -27,7 +27,7 @@ class DebugRequest(
  * 一条调试响应。
  *
  * elapsedMs 由 launcher 在发送前统一写入；连接断开等异常路径可能缺失，
- * 因此解析时允许缺省为 0。
+ * 因此解析时允许缺省为 0。[body] 是帧体里的原始二进制内容。
  */
 class DebugResponse(
     val id: String,
@@ -37,7 +37,8 @@ class DebugResponse(
     val errorMessage: String?,
     val stackTrace: String?,
     val elapsedMs: Long,
-    val payload: JsonObject
+    val payload: JsonObject,
+    val body: ByteArray? = null
 ) {
     val error: DebugErrorCode
         get() = DebugErrorCode.of(errorCode)
@@ -47,9 +48,12 @@ class DebugResponse(
     fun payloadBoolean(name: String): Boolean? =
         payload.get(name)?.takeIf { !it.isJsonNull }?.asBoolean
 
+    fun payloadLong(name: String): Long =
+        payload.get(name)?.takeIf { !it.isJsonNull }?.asLong ?: 0L
+
     companion object {
-        fun parse(line: String): DebugResponse {
-            val json = JsonParser.parseString(line).asJsonObject
+        fun parse(header: String, body: ByteArray? = null): DebugResponse {
+            val json = JsonParser.parseString(header).asJsonObject
             return DebugResponse(
                 id = json.string("id"),
                 op = json.string("op"),
@@ -58,7 +62,8 @@ class DebugResponse(
                 errorMessage = json.stringOrNull("errorMessage"),
                 stackTrace = json.stringOrNull("stackTrace"),
                 elapsedMs = json.get("elapsedMs")?.takeIf { !it.isJsonNull }?.asLong ?: 0L,
-                payload = json.getAsJsonObject("payload") ?: JsonObject()
+                payload = json.getAsJsonObject("payload") ?: JsonObject(),
+                body = body
             )
         }
     }

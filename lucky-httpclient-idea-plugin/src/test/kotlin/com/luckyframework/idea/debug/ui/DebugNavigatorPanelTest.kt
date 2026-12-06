@@ -20,24 +20,34 @@ import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.platform.backend.documentation.DocumentationTarget
 import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiJavaFile
+import com.intellij.psi.PsiMethod
 import com.intellij.psi.impl.ResolveScopeManager
+import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.invoke.DebugBinaryResult
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentationTargetProvider
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
+import com.luckyframework.idea.debug.invoke.DebugParameterCollector
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugTarget
+import com.luckyframework.idea.debug.invoke.DebugValidationKind
+import com.luckyframework.idea.debug.invoke.DebugValidationRule
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
+import javax.imageio.ImageIO
 import java.io.File
 import java.util.Base64
 import javax.swing.JMenuItem
@@ -62,6 +72,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         val settings = LuckyHttpClientSettings.getInstance()
         originalSettings = settings.getState().copy()
         settings.loadState(LuckyHttpClientSettings.State())
+        // Args 是项目级持久化，测试方法之间清空，避免上一个用例的输入被下一个恢复
+        DebugArgumentsStore.getInstance(project).getState().entries.clear()
     }
 
     override fun tearDown() {
@@ -428,8 +440,13 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         try {
             // 右键菜单只有「重启容器+执行方法」一项，固定英文，不支持切换
             assertEquals(
-                listOf("Restart Container and Run Method"),
+                listOf("Restart Run"),
                 panel.executeMenuTextsForTest()
+            )
+            // 菜单项文本前带循环箭头+播放三角的组合图标
+            assertNotNull(
+                "restart and run menu item should show its icon",
+                panel.executeMenuItemIconForTest()
             )
         } finally {
             Disposer.dispose(panel)
@@ -1723,9 +1740,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             render("text", "<!DOCTYPE html><html><body>x</body></html>")
             assertKind("Html")
 
-            // 二进制结果按 Base64 头部魔数区分图片与普通字节
+            // 旧的 bytes 文本结果统一按 kind 展示，不再嗅探 Base64 内容
             render("bytes", "Base64 长度：8\n\niVBORw0KGgo")
-            assertKind("Image")
+            assertKind("Bytes")
 
             render("bytes", "Base64 长度：4\n\nAAAA")
             assertKind("Bytes")
@@ -1770,7 +1787,10 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
                 assertEquals(
-                    listOf("Auto (Html)", "Json", "Xml", "Html", "Txt"),
+                    listOf(
+                        "Auto (Html)", "Json", "Xml", "Html", "Yaml",
+                        "Properties", "Java", "Sql", "Txt"
+                    ),
                     view.kindOptionsForTest()
                 )
                 val kindFont = view.kindFontForTest()
@@ -1803,7 +1823,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
     fun `test result data type can be switched manually`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
-            // 接口签名写了 String，实际返回 JSON：自动识别只能给出纯文本
+            // 接口签名写了 String，实际返回 JSON：正文内容自动识别为 JSON
             ApplicationManager.getApplication().invokeAndWait {
                 panel.renderOutcomeForTest(
                     DebugCallOutcome.Success(
@@ -1816,9 +1836,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
-                assertEquals("Txt", view.kindTextForTest())
-                assertFalse("string body should start as plain text", view.jsonModeForTest())
-                assertFalse("plain text has no SpEL entry", view.expressionToggleVisibleForTest())
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue("string JSON body should use the json editor", view.jsonModeForTest())
+                assertTrue("string JSON body should offer SpEL", view.expressionToggleVisibleForTest())
                 assertTrue("success result should allow switching", view.kindSwitchableForTest())
 
                 // 手动切到 JSON：高亮、折叠、格式化与 SpEL 入口一起生效
@@ -1837,11 +1857,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     view.kindValueForegroundAfterRepaintForTest()
                 )
 
-                // 回到 Auto：重新按返回值类型与正文识别
+                // 回到 Auto：重新按返回值类型与正文识别，String JSON 仍识别为 JSON
                 view.selectKindForTest(null)
-                assertEquals("Txt", view.kindTextForTest())
-                assertFalse(view.jsonModeForTest())
-                assertFalse(view.expressionToggleVisibleForTest())
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+                assertTrue(view.expressionToggleVisibleForTest())
             }
         } finally {
             Disposer.dispose(panel)
@@ -2077,6 +2097,25 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             // Simple 模式直接输入字面量，不需要 JSON 引号
             assertEquals("中文参数", panel.labelEditorTextForTest(0))
             assertEquals("中文参数", panel.labelValuesForTest()["token"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test non json creatable parameter defaults to label java mode`() {
+        val panel = panel(
+            parameter("page", "demo.Page", DebugParameterKind.OBJECT, jsonCreatable = false),
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            // 没有无参构造/@JsonCreator 的实体无法用 Json 构造，默认进 Label 并给 Java 骨架
+            assertTrue("immutable object should open in Label mode", panel.isLabelModeForTest())
+            assertEquals("Label", panel.argumentModeComboSelectedForTest())
+            assertEquals(DebugLabelMode.JAVA, panel.labelArgumentModeForTest(0))
+            assertEquals(DebugLabelMode.SIMPLE, panel.labelArgumentModeForTest(1))
+            assertEquals(JavaFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(0))
+            val source = panel.labelEditorTextForTest(0).orEmpty()
+            assertTrue(source, source.contains("public static Page create()"))
         } finally {
             Disposer.dispose(panel)
         }
@@ -2319,6 +2358,328 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             panel.selectArgumentModeForTest(0)
             assertEquals("中文参数", panel.formValuesForTest()["token"])
             assertEquals("8", panel.formValuesForTest()["count"])
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test form input shows type and constraint errors`() {
+        val panel = panel(
+            parameter("count", "int", DebugParameterKind.INT),
+            parameter(
+                "name",
+                "java.lang.String",
+                DebugParameterKind.STRING,
+                validationRules = listOf(
+                    DebugValidationRule(DebugValidationKind.NOT_BLANK),
+                    DebugValidationRule(
+                        DebugValidationKind.SIZE,
+                        mapOf("min" to "2", "max" to "4")
+                    )
+                )
+            ),
+            parameter(
+                "type",
+                "java.lang.String",
+                DebugParameterKind.STRING,
+                validationRules = listOf(
+                    DebugValidationRule(
+                        DebugValidationKind.PATTERN,
+                        mapOf("regexp" to "^(A|B|C)?${'$'}")
+                    )
+                )
+            ),
+            parameter(
+                "email",
+                "java.lang.String",
+                DebugParameterKind.STRING,
+                validationRules = listOf(DebugValidationRule(DebugValidationKind.EMAIL))
+            )
+        )
+        try {
+            // 类型错误：Integer 输入 asc；提示回显输入且不带图标
+            panel.setInputValueForTest("count", "asc")
+            assertTrue("非法整数应显示红框", panel.formErrorBorderShownForTest("count"))
+            assertEquals("asc不是合法整数", panel.formErrorForTest("count"))
+            panel.setInputValueForTest("count", "12")
+            assertFalse("修复后应恢复边框", panel.formErrorBorderShownForTest("count"))
+            assertNull(panel.formErrorForTest("count"))
+
+            // JSR-380：@NotBlank 与 @Size
+            panel.setInputValueForTest("name", "  ")
+            assertTrue(
+                "空白应触发 @NotBlank",
+                panel.formErrorForTest("name").orEmpty().contains("不能为空白")
+            )
+            panel.setInputValueForTest("name", "a")
+            assertTrue(
+                "长度不足应触发 @Size",
+                panel.formErrorForTest("name").orEmpty().contains("长度")
+            )
+            panel.setInputValueForTest("name", "ab")
+            assertNull(panel.formErrorForTest("name"))
+
+            // 空串同样触发格式/邮箱约束，且提示不重复回显空值
+            panel.setInputValueForTest("type", "D")
+            assertEquals(
+                "D格式不匹配：^(A|B|C)?${'$'}",
+                panel.formErrorForTest("type")
+            )
+            panel.setInputValueForTest("type", "")
+            assertEquals("格式不匹配：^(A|B|C)?${'$'}", panel.formErrorForTest("type"))
+            panel.setInputValueForTest("type", "A")
+            assertNull(panel.formErrorForTest("type"))
+
+            panel.setInputValueForTest("email", "not-an-email")
+            assertEquals("not-an-email不是合法的邮箱地址", panel.formErrorForTest("email"))
+            panel.setInputValueForTest("email", "")
+            assertEquals("不是合法的邮箱地址", panel.formErrorForTest("email"))
+            panel.setInputValueForTest("email", "a@b.com")
+            assertNull(panel.formErrorForTest("email"))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json mode shows inline validation hints`() {
+        val panel = panel(
+            parameter("count", "int", DebugParameterKind.INT),
+            parameter(
+                "name",
+                "java.lang.String",
+                DebugParameterKind.STRING,
+                validationRules = listOf(DebugValidationRule(DebugValidationKind.NOT_BLANK))
+            )
+        )
+        try {
+            panel.jsonEditorForTest().setDisposedWith(panel)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.jsonEditorForTest().getEditor(true)
+            }
+            panel.selectArgumentModeForTest(1)
+            panel.setJsonTextForTest("""{"count":"asc","name":"  "}""")
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val messages = panel.jsonValidationMessagesForTest()
+            assertEquals(2, messages.size)
+            assertTrue("提示应回显非法输入", messages.any { it == "asc不是合法整数" })
+            assertTrue(messages.any { it == "不能为空白" })
+            assertFalse(
+                "JSON 行尾提示不应带括号或图标",
+                messages.any { it.contains("【") || it.contains("❌") }
+            )
+
+            panel.setJsonTextForTest("""{"count":42,"name":"lucky"}""")
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue("修复后应清空行尾提示", panel.jsonValidationMessagesForTest().isEmpty())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json key colors apply when editors are created`() {
+        val entity = parameter(
+            "entity",
+            "demo.Entity",
+            DebugParameterKind.OBJECT,
+            fields = listOf(
+                parameter("id", "java.lang.Integer", DebugParameterKind.INT),
+                parameter("name", "java.lang.String", DebugParameterKind.STRING)
+            )
+        )
+        val panel = panel(entity)
+        try {
+            // 对象参数默认进入 JSON 模式；编辑器创建时应立即给两个 key 上色
+            panel.jsonEditorForTest().setDisposedWith(panel)
+            var argsKeyCount = 0
+            ApplicationManager.getApplication().invokeAndWait {
+                val editor = panel.jsonEditorForTest().getEditor(true)!!
+                argsKeyCount = JsonPropertyKeyHighlighter.count(editor)
+            }
+            // 整段 JSON 有外层 entity 与 id/name 三个属性名
+            assertEquals("Args JSON 的属性名应立即着色", 3, argsKeyCount)
+
+            // Label 页的 JSON 子模式同样在编辑器创建时上色
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val labelEditor = panel.labelEditorForTest(0)!!
+            assertEquals(
+                "Label JSON 的两个属性名应立即着色",
+                2,
+                JsonPropertyKeyHighlighter.count(labelEditor)
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test collected field constraints validate json template defaults`() {
+        myFixture.addFileToProject("java/lang/String.java", "package java.lang; public class String {}")
+        myFixture.addFileToProject("java/lang/Integer.java", "package java.lang; public class Integer {}")
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/NotBlank.java",
+            "package jakarta.validation.constraints; public @interface NotBlank {}"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/NotNull.java",
+            "package jakarta.validation.constraints; public @interface NotNull {}"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/Pattern.java",
+            "package jakarta.validation.constraints; public @interface Pattern { String regexp(); }"
+        )
+        myFixture.addFileToProject(
+            "jakarta/validation/constraints/Email.java",
+            "package jakarta.validation.constraints; public @interface Email {}"
+        )
+        myFixture.configureByText(
+            "Api.java",
+            """
+            package p;
+
+            import jakarta.validation.constraints.*;
+
+            class Api {
+                static class Entity {
+                    @NotNull
+                    Integer id;
+
+                    @Pattern(regexp = "^([A|B|C])?${'$'}")
+                    String type;
+
+                    @NotBlank
+                    String name;
+
+                    @Email
+                    String email;
+                }
+
+                void save(Entity entity) {
+                }
+            }
+            """
+        )
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { it.name == "save" }
+        val parameters = DebugParameterCollector().collect(method)
+        val entity = parameters.single()
+        assertTrue(
+            "字段注解应被收集到参数模型",
+            entity.fields.first { it.name == "name" }.validationRules.isNotEmpty()
+        )
+
+        val panel = panel(entity)
+        try {
+            panel.jsonEditorForTest().setDisposedWith(panel)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.jsonEditorForTest().getEditor(true)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val messages = panel.jsonValidationMessagesForTest()
+            assertTrue(
+                "空 type 应提示格式不匹配，实际提示：$messages",
+                messages.any { it == "格式不匹配：^([A|B|C])?${'$'}" }
+            )
+            assertTrue(
+                "空 name 应触发 @NotBlank，实际提示：$messages",
+                messages.any { it == "不能为空白" }
+            )
+            assertTrue(
+                "空 email 应提示非法邮箱，实际提示：$messages",
+                messages.any { it == "不是合法的邮箱地址" }
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test json template defaults are validated`() {
+        val entity = parameter(
+            "entity",
+            "demo.Entity",
+            DebugParameterKind.OBJECT,
+            fields = listOf(
+                parameter(
+                    "id",
+                    "java.lang.Integer",
+                    DebugParameterKind.INT,
+                    validationRules = listOf(DebugValidationRule(DebugValidationKind.NOT_NULL))
+                ),
+                parameter(
+                    "type",
+                    "java.lang.String",
+                    DebugParameterKind.STRING,
+                    validationRules = listOf(
+                        DebugValidationRule(
+                            DebugValidationKind.PATTERN,
+                            mapOf("regexp" to "^([A|B|C])?$")
+                        )
+                    )
+                ),
+                parameter(
+                    "name",
+                    "java.lang.String",
+                    DebugParameterKind.STRING,
+                    validationRules = listOf(DebugValidationRule(DebugValidationKind.NOT_BLANK))
+                ),
+                parameter(
+                    "email",
+                    "java.lang.String",
+                    DebugParameterKind.STRING,
+                    validationRules = listOf(DebugValidationRule(DebugValidationKind.EMAIL))
+                )
+            )
+        )
+        val panel = panel(entity)
+        try {
+            panel.jsonEditorForTest().setDisposedWith(panel)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.jsonEditorForTest().getEditor(true)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val messages = panel.jsonValidationMessagesForTest()
+            assertTrue(
+                "模板里的空 name 也应触发 @NotBlank，实际提示：$messages",
+                messages.any { it.contains("不能为空白") }
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label modes show validation errors`() {
+        val panel = panel(
+            parameter(
+                "name",
+                "java.lang.String",
+                DebugParameterKind.STRING,
+                validationRules = listOf(DebugValidationRule(DebugValidationKind.NOT_BLANK))
+            ),
+            parameter("count", "java.lang.Integer", DebugParameterKind.INT)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            // name 默认 Simple：空白触发 @NotBlank，红字显示在页底
+            panel.selectLabelTabForTest(0)
+            panel.setLabelEditorTextForTest(0, "  ")
+            assertEquals("不能为空白", panel.labelErrorForTest(0))
+            panel.setLabelEditorTextForTest(0, "lucky")
+            assertNull(panel.labelErrorForTest(0))
+
+            // count 默认 Json：字符串 asc 不是合法整数，行尾红色提示
+            panel.selectLabelTabForTest(1)
+            panel.labelEditorForTest(1)
+            panel.setLabelEditorTextForTest(1, "\"asc\"")
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(
+                "Json 模式应显示带输入值的整数类型错误",
+                panel.labelJsonValidationMessagesForTest(1).any { it == "asc不是合法整数" }
+            )
+            panel.setLabelEditorTextForTest(1, "42")
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(
+                "修复后应清空行尾提示",
+                panel.labelJsonValidationMessagesForTest(1).isEmpty()
+            )
         } finally {
             Disposer.dispose(panel)
         }
@@ -2802,6 +3163,171 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         )
     )
 
+    /** YAML / Java / SQL 文本结果自动选择对应编辑器。 */
+    fun `test yaml java and sql text results use their editors`() {
+        val panel = panel()
+        try {
+            fun render(body: String) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    panel.renderOutcomeForTest(
+                        DebugCallOutcome.Success(
+                            returnType = "java.lang.String",
+                            kind = "text",
+                            body = body,
+                            elapsedMs = 1
+                        )
+                    )
+                }
+            }
+
+            render(
+                """
+                server:
+                  port: 8088
+                spring:
+                  application:
+                    name: demo
+                """.trimIndent()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                assertTrue("YAML should use its editor", panel.resultViewForTest().yamlModeForTest())
+            }
+
+            render(
+                """
+                public class Demo {
+                    public String hello() {
+                        return "ok";
+                    }
+                }
+                """.trimIndent()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                assertTrue("Java should use its editor", panel.resultViewForTest().javaModeForTest())
+            }
+
+            render("SELECT id, name FROM users WHERE id = 1")
+            ApplicationManager.getApplication().invokeAndWait {
+                assertTrue("SQL should use its editor", panel.resultViewForTest().sqlModeForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Java 结果使用 Java 编辑器，并可走平台格式化。 */
+    fun `test java result formats with the platform formatter`() {
+        val panel = panel()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = """public class Demo{public String hello(){return "ok";}}""",
+                        elapsedMs = 1
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(view.javaModeForTest())
+                assertTrue("Java should use the platform formatter", view.formatAvailableForTest())
+                view.formatForTest()
+                assertTrue(
+                    "Java formatting should introduce line breaks",
+                    view.textForTest().contains('\n')
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Binary 文本内容自动识别为 JSON，并复用主编辑器与工具栏。 */
+    fun `test binary json text uses the main editor and keeps save attachment`() {
+        val panel = panel()
+        try {
+            val bytes = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(bytes, bytes.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+                assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** PDF/Word 等无法渲染的二进制只显示提示卡片，Save 入口仍在附件条。 */
+    fun `test binary pdf uses the message card and keeps save attachment`() {
+        val panel = panel()
+        try {
+            val bytes = "%PDF-1.4\n1 0 obj\n".toByteArray(StandardCharsets.UTF_8)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(bytes, bytes.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Binary", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 图片二进制走自适应宽度卡片，而不是文本编辑器。 */
+    fun `test binary image uses the scaled image card`() {
+        val panel = panel()
+        try {
+            val image = BufferedImage(4, 2, BufferedImage.TYPE_INT_RGB)
+            val out = ByteArrayOutputStream()
+            ImageIO.write(image, "png", out)
+            val bytes = out.toByteArray()
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(bytes, bytes.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Binary", view.kindTextForTest())
+                assertTrue(view.imageModeForTest())
+                assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     private fun parameter(
         name: String,
         typeName: String,
@@ -2809,7 +3335,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         unsupportedReason: String? = null,
         description: String? = null,
         fields: List<DebugParameter> = emptyList(),
-        element: DebugParameter? = null
+        element: DebugParameter? = null,
+        jsonCreatable: Boolean = true,
+        validationRules: List<DebugValidationRule> = emptyList()
     ): DebugParameter = DebugParameter(
         index = 0,
         name = name,
@@ -2818,7 +3346,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         unsupportedReason = unsupportedReason,
         description = description,
         fields = fields,
-        element = element
+        element = element,
+        jsonCreatable = jsonCreatable,
+        validationRules = validationRules
     )
 
     /**

@@ -4,10 +4,11 @@ import com.google.gson.JsonObject
 import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.debug.protocol.DebugRequest
 import com.luckyframework.idea.debug.protocol.DebugResponse
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.EOFException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
@@ -20,7 +21,10 @@ import java.util.concurrent.TimeoutException
 /**
  * 调试 RPC 客户端。
  *
- * 单连接、按 id 多路复用；读线程只做分发，调用方各自限时等待。
+ * 单连接、按 id 多路复用；帧格式与 launcher 一致：
+ * 4 字节魔数 + 4 字节 header 长度 + UTF-8 JSON 头
+ * + 8 字节 body 长度 + 原始 body。
+ * 读线程只做分发，调用方各自限时等待。
  * 超时只放弃等待，目标方法仍可能在子进程中继续执行。
  */
 class DebugRpcClient(
@@ -37,8 +41,8 @@ class DebugRpcClient(
     private val socket = Socket()
     private val pending = ConcurrentHashMap<String, CompletableFuture<DebugResponse>>()
     private val writeLock = Any()
-    private val reader: BufferedReader
-    private val writer: BufferedWriter
+    private val reader: DataInputStream
+    private val writer: DataOutputStream
 
     @Volatile
     private var closed = false
@@ -46,8 +50,8 @@ class DebugRpcClient(
     init {
         socket.connect(InetSocketAddress(host, port), DebugProtocol.CONNECT_TIMEOUT_MILLIS)
         socket.tcpNoDelay = true
-        reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
-        writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8))
+        reader = DataInputStream(BufferedInputStream(socket.getInputStream()))
+        writer = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
         Thread({ readLoop() }, "LuckyDebugRpcReader").apply {
             isDaemon = true
             start()
@@ -95,10 +99,12 @@ class DebugRpcClient(
     }
 
     private fun write(request: DebugRequest) {
-        val line = request.toJson().toString()
+        val header = request.toJson().toString().toByteArray(StandardCharsets.UTF_8)
         synchronized(writeLock) {
-            writer.write(line)
-            writer.write("\n")
+            writer.writeInt(FRAME_MAGIC)
+            writer.writeInt(header.size)
+            writer.write(header)
+            writer.writeLong(0L)
             writer.flush()
         }
     }
@@ -107,11 +113,12 @@ class DebugRpcClient(
         var cause: Throwable? = null
         try {
             while (!closed) {
-                val line = reader.readLine() ?: break
-                if (line.isBlank()) {
+                val frame = readFrame() ?: break
+                if (frame.header.isBlank()) {
                     continue
                 }
-                val response = runCatching { DebugResponse.parse(line) }.getOrNull() ?: continue
+                val response = runCatching { DebugResponse.parse(frame.header, frame.body) }
+                    .getOrNull() ?: continue
                 pending.remove(response.id)?.complete(response)
             }
         } catch (e: Throwable) {
@@ -126,6 +133,38 @@ class DebugRpcClient(
         }
     }
 
+    /** 读一帧；流正常结束时返回 null。 */
+    private fun readFrame(): Frame? {
+        val magic = try {
+            reader.readInt()
+        } catch (e: EOFException) {
+            return null
+        }
+        if (magic != FRAME_MAGIC) {
+            throw IllegalStateException("帧魔数不匹配，对端协议不兼容: $magic")
+        }
+        val headerLength = reader.readInt()
+        if (headerLength < 0) {
+            throw IllegalStateException("非法帧头长度: $headerLength")
+        }
+        val headerBytes = ByteArray(headerLength)
+        reader.readFully(headerBytes)
+        val bodyLength = reader.readLong()
+        if (bodyLength < 0 || bodyLength > Int.MAX_VALUE) {
+            throw IllegalStateException("非法帧体长度: $bodyLength")
+        }
+        val body = if (bodyLength == 0L) {
+            null
+        } else {
+            val bytes = ByteArray(bodyLength.toInt())
+            reader.readFully(bytes)
+            bytes
+        }
+        return Frame(String(headerBytes, StandardCharsets.UTF_8), body)
+    }
+
+    private class Frame(val header: String, val body: ByteArray?)
+
     private fun failPending(message: String) {
         val error = IllegalStateException(message)
         pending.values.forEach { it.completeExceptionally(error) }
@@ -133,6 +172,9 @@ class DebugRpcClient(
     }
 
     companion object {
+        /** 帧魔数：旧版 NDJSON 或流错位时立即识别。 */
+        private const val FRAME_MAGIC = 0x4C4B5931
+
         fun newId(): String = UUID.randomUUID().toString()
     }
 }

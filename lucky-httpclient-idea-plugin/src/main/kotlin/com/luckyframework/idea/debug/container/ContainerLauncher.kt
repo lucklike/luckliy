@@ -102,6 +102,13 @@ class ContainerLauncher {
 
         return try {
             val hello = awaitReady(client, process, logs, spec.readyTimeoutMillis)
+            val launcherProtocol = hello.payloadString("protocolVersion")?.toIntOrNull()
+            if (launcherProtocol != null && launcherProtocol != DebugProtocol.VERSION) {
+                throw ContainerStartException(
+                    "launcher 协议版本不匹配：插件 ${DebugProtocol.VERSION}，launcher $launcherProtocol",
+                    logs.tail()
+                )
+            }
             Started(
                 spec = spec,
                 process = process,

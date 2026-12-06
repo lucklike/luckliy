@@ -4,6 +4,7 @@ import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.colors.EditorColorsManager
@@ -124,7 +125,11 @@ internal class DebugCodeEditorHost private constructor(
             softWrap: Boolean
         ): DebugCodeEditorHost {
             val application = ApplicationManager.getApplication()
-            val fileEditor = application.runReadAction(Computable {
+            // 必须使用写意图读锁：编辑器创建会触发 VCS LineStatusTracker 的
+            // editorCreated 回调，该回调内部执行 WriteIntentReadAction；
+            // 2026.3 禁止在普通 ReadAction 中再进入写意图读锁，否则抛
+            // "WriteIntentReadAction can not be called from ReadAction"。
+            val fileEditor = WriteIntentReadAction.compute(Computable {
                 TextEditorProvider.getInstance().createEditor(project, codeFile.virtualFile)
             }) as? TextEditor
                 ?: error("Not a text editor: ${codeFile.virtualFile.path}")

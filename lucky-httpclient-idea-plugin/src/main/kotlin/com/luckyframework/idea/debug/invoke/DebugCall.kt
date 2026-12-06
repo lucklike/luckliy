@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.openapi.module.Module
 import com.intellij.psi.PsiMethod
+import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.debug.protocol.DebugRequest
@@ -74,6 +75,19 @@ object DebugTargetFactory {
     }
 }
 
+/** 二进制结果：帧体里的原始内容与大小。 */
+class DebugBinaryResult(
+    val content: ByteArray,
+    val size: Long
+)
+
+/** 本地文件结果：launcher 只回传路径与元信息，内容由 IDE 端同机读取。 */
+data class DebugFileResult(
+    val path: String,
+    val size: Long,
+    val exists: Boolean = true
+)
+
 /** 一次调试调用的结果；UI 只消费这一层，不直接接触协议帧。 */
 sealed interface DebugCallOutcome {
 
@@ -82,8 +96,12 @@ sealed interface DebugCallOutcome {
         val kind: String,
         val body: String,
         val elapsedMs: Long,
-        /** 正文超出 launcher 上限，只包含开头部分。 */
-        val truncated: Boolean = false
+        /** 结果是否由 Script 处理过。 */
+        val scripted: Boolean = false,
+        /** kind=binary 时的二进制内容。 */
+        val binary: DebugBinaryResult? = null,
+        /** kind=file 时的本地文件元信息。 */
+        val file: DebugFileResult? = null
     ) : DebugCallOutcome
 
     data class Failure(
@@ -109,7 +127,9 @@ class DebugCallExecutor(
         formValues: Map<String, String> = emptyMap(),
         jsonArguments: String? = null,
         labelArguments: List<DebugLabelInput>? = null,
-        timeoutMillis: Long = DebugProtocol.DEFAULT_TIMEOUT_MILLIS
+        timeoutMillis: Long = DebugProtocol.DEFAULT_TIMEOUT_MILLIS,
+        /** 结果处理脚本（Java 源码）；空白表示恒等，不发送脚本节点。 */
+        scriptSource: String? = null
     ): DebugCallOutcome {
         val arguments = try {
             when {
@@ -129,6 +149,12 @@ class DebugCallExecutor(
                 target.parameterTypes.forEach { add(it) }
             })
             add("arguments", arguments)
+            if (!scriptSource.isNullOrBlank()) {
+                add("resultScript", JsonObject().apply {
+                    addProperty("language", "java")
+                    addProperty("source", scriptSource)
+                })
+            }
         }
         val request = DebugRequest(DebugRpcClient.newId(), DebugProtocol.OP_INVOKE, payload)
 
@@ -163,17 +189,34 @@ class DebugCallExecutor(
      * 返回值格式化。
      *
      * launcher 已把结果编码为 resultKind + 文本；这里只做展示层处理：
-     * JSON 重新缩进、二进制给出长度、Response 展开状态与头部。
+     * JSON 重新缩进、二进制给出长度。
      */
     private fun successOf(response: DebugResponse): DebugCallOutcome.Success {
         val kind = response.payloadString("resultKind") ?: "unknown"
+        val binary = if (kind == "binary") {
+            val content = response.body ?: ByteArray(0)
+            DebugBinaryResult(
+                content = content,
+                size = response.payloadLong("size").takeIf { it > 0 } ?: content.size.toLong()
+            )
+        } else {
+            null
+        }
+        val file = if (kind == "file") {
+            DebugFileResult(
+                path = response.payloadString("filePath").orEmpty(),
+                size = response.payloadLong("size"),
+                exists = response.payloadBoolean("exists") != false
+            )
+        } else {
+            null
+        }
         val body = when (kind) {
             "json" -> pretty(response.payloadString("result"))
-            "text" -> response.payloadString("result").orEmpty()
+            "scalar", "text" -> response.payloadString("result").orEmpty()
             "null" -> "null"
             "void" -> "void（方法没有返回值）"
-            "bytes" -> bytesSummary(response)
-            "response" -> pretty(response.payload.getAsJsonObject("response")?.toString())
+            "binary", "file" -> ""
             else -> pretty(response.payload.toString())
         }
         return DebugCallOutcome.Success(
@@ -181,29 +224,20 @@ class DebugCallExecutor(
             kind = kind,
             body = body,
             elapsedMs = response.elapsedMs,
-            // 二进制在正文里自行标注；Response 的标记只表示体积大，正文并未截断
-            truncated = kind != "bytes" && kind != "response" &&
-                response.payloadBoolean("truncated") == true
+            scripted = response.payloadBoolean("scripted") == true,
+            binary = binary,
+            file = file
         )
-    }
-
-    private fun bytesSummary(response: DebugResponse): String {
-        val base64 = response.payloadString("base64").orEmpty()
-        val truncated = response.payloadBoolean("truncated") == true
-        return buildString {
-            append("Base64 长度：").append(base64.length)
-            if (truncated) {
-                append("（已截断）")
-            }
-            if (base64.isNotEmpty()) {
-                append("\n\n").append(base64)
-            }
-        }
     }
 
     private fun pretty(text: String?): String {
         if (text.isNullOrBlank()) {
             return ""
+        }
+        // 超过展示阈值的正文不做 JSON 美化：解析与重排的开销远大于收益，
+        // 结果面板也会降级为纯文本展示
+        if (text.length > DebugRenderLimits.MAX_RENDERED_CHARS) {
+            return text
         }
         return runCatching { PRETTY.toJson(JsonParser.parseString(text)) }.getOrDefault(text)
     }

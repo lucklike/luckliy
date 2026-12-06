@@ -30,6 +30,10 @@ object DebugArgumentCodec {
             if (parameter.kind == DebugParameterKind.CODE && text.isNullOrBlank()) {
                 throw CodecException("参数 ${parameter.name} 需要 Java 代码，请在 Label 模式中填写")
             }
+            // 表单最终也编码为 JSON，没有 Jackson 创建入口的类型同样无法构造
+            if (parameter.kind != DebugParameterKind.CODE && !parameter.jsonCreatable) {
+                throw jsonNotCreatable(parameter)
+            }
             if (text.isNullOrBlank()) {
                 if (parameter.required && parameter.kind != DebugParameterKind.STRING) {
                     throw CodecException("参数 ${parameter.name} 不能为空")
@@ -48,6 +52,7 @@ object DebugArgumentCodec {
         parameters.firstOrNull { it.kind == DebugParameterKind.CODE }?.let {
             throw CodecException("参数 ${it.name} 是 Java 代码参数，请在 Label 模式中填写")
         }
+        parameters.firstOrNull { !it.jsonCreatable }?.let { throw jsonNotCreatable(it) }
         val element = parseJson(text, null)
         if (element.isJsonArray) {
             return encodeByPosition(element.asJsonArray, parameters)
@@ -85,6 +90,10 @@ object DebugArgumentCodec {
             // 接口/抽象类只能用代码实例化，Simple/Json 无法表达
             if (parameter.kind == DebugParameterKind.CODE) {
                 throw CodecException("参数 ${parameter.name} 是接口或抽象类，请使用 Java 模式")
+            }
+            // Json 子模式同样依赖 Jackson 构造实例
+            if (!parameter.jsonCreatable) {
+                throw jsonNotCreatable(parameter)
             }
             if (text.isBlank()) {
                 if (parameter.required && parameter.kind != DebugParameterKind.STRING) {
@@ -617,6 +626,13 @@ object DebugArgumentCodec {
                 val prefix = parameter?.let { "参数 ${it.name} " } ?: ""
                 throw CodecException("${prefix}不是合法 JSON：${it.message}")
             }
+
+    /** 类型没有 Jackson 创建入口时的统一提示：引导用户改用 Java 模式。 */
+    private fun jsonNotCreatable(parameter: DebugParameter): CodecException =
+        CodecException(
+            "参数 ${parameter.name}（${parameter.typeName}）无法由 JSON 构造：" +
+                "缺少无参构造方法或 @JsonCreator，请在 Label 模式中使用 Java 代码"
+        )
 
     /**
      * 去掉 JSON 文本里的行注释与块注释。

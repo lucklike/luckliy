@@ -1,0 +1,10 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <!--
+        Lucky HttpClient 调试面板「Restart Run」菜单图标（Light 主题）。
+        外圈是顺时针循环箭头（右上留缺口并带箭头），表示重启容器；中心实心播放三角表示运行方法。
+        颜色沿用执行按钮纸飞机的绿色，明暗主题各一份，由 IconLoader 自动选择。
+    -->
+    <path d="M11.39 3.17A5.9 5.9 0 1 1 6.97 2.19" stroke="#59A869" stroke-width="1.4" stroke-linecap="round"/>
+    <path d="M9 1.83 6.75 1.17 7.2 3.32Z" fill="#59A869"/>
+    <path d="M6.95 5.7 10.45 8 6.95 10.3Z" fill="#59A869"/>
+</svg>

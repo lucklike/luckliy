@@ -69,11 +69,11 @@ final class DebugCodeArgumentCompiler {
         if (source == null || source.trim().isEmpty()) {
             throw error("Java 代码参数为空");
         }
-        String className = classNameOf(source);
+        String className = classNameOf(source, DebugProtocol.ERROR_ARGUMENT_CONVERT);
         String cacheKey = expectedType.getName() + '\u0000' + className + '\u0000' + source;
         Class<?> compiled = CACHE.get(cacheKey);
         if (compiled == null) {
-            compiled = compile(className, source);
+            compiled = compile(className, source, DebugProtocol.ERROR_ARGUMENT_CONVERT);
             Class<?> existing = CACHE.putIfAbsent(cacheKey, compiled);
             if (existing != null) {
                 compiled = existing;
@@ -82,8 +82,31 @@ final class DebugCodeArgumentCompiler {
         return instantiate(compiled, expectedType);
     }
 
+    /**
+     * 编译用户源码并返回加载后的类，不绑定目标参数类型。
+     *
+     * 结果处理脚本与参数代码共用同一套内存编译/类加载逻辑；
+     * [errorCode] 决定编译失败时返回给插件的错误码。
+     */
+    static Class<?> compileUserClass(String source, String errorCode) throws DebugException {
+        if (source == null || source.trim().isEmpty()) {
+            throw error(errorCode, "Java 代码为空");
+        }
+        String className = classNameOf(source, errorCode);
+        String cacheKey = "user-class\u0000" + className + '\u0000' + source;
+        Class<?> compiled = CACHE.get(cacheKey);
+        if (compiled == null) {
+            compiled = compile(className, source, errorCode);
+            Class<?> existing = CACHE.putIfAbsent(cacheKey, compiled);
+            if (existing != null) {
+                compiled = existing;
+            }
+        }
+        return compiled;
+    }
+
     /** 从源码解析二进制类名：包名 + 首个 public class（或普通 class）。 */
-    private static String classNameOf(String source) throws DebugException {
+    static String classNameOf(String source, String errorCode) throws DebugException {
         String simpleName = null;
         Matcher publicMatcher = PUBLIC_CLASS_PATTERN.matcher(source);
         if (publicMatcher.find()) {
@@ -96,7 +119,7 @@ final class DebugCodeArgumentCompiler {
             }
         }
         if (simpleName == null) {
-            throw error("Java 代码里找不到 class 声明");
+            throw error(errorCode, "Java 代码里找不到 class 声明");
         }
         Matcher packageMatcher = PACKAGE_PATTERN.matcher(source);
         if (packageMatcher.find()) {
@@ -108,10 +131,10 @@ final class DebugCodeArgumentCompiler {
         return simpleName;
     }
 
-    private static Class<?> compile(String className, String source) throws DebugException {
+    private static Class<?> compile(String className, String source, String errorCode) throws DebugException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
-            throw error("当前 JVM 没有 Java 编译器（需要 JDK 运行容器），无法编译 Java 代码参数");
+            throw error(errorCode, "当前 JVM 没有 Java 编译器（需要 JDK 运行容器），无法编译 Java 代码");
         }
         DiagnosticCollector<JavaFileObject> diagnostics =
                 new DiagnosticCollector<JavaFileObject>();
@@ -139,7 +162,7 @@ final class DebugCodeArgumentCompiler {
                     Collections.singletonList(sourceObject)
             ).call();
             if (ok == null || !ok.booleanValue()) {
-                throw error("Java 代码编译失败：\n" + diagnosticsOf(diagnostics));
+                throw error(errorCode, "Java 代码编译失败：\n" + diagnosticsOf(diagnostics));
             }
             ClassLoader parent = Thread.currentThread().getContextClassLoader();
             if (parent == null) {
@@ -151,7 +174,7 @@ final class DebugCodeArgumentCompiler {
             throw e;
         } catch (Throwable e) {
             throw new DebugException(
-                    DebugProtocol.ERROR_ARGUMENT_CONVERT,
+                    errorCode,
                     "Java 代码编译失败：" + DebugJson.messageOf(e),
                     DebugJson.stackOf(e)
             );
@@ -226,7 +249,11 @@ final class DebugCodeArgumentCompiler {
     }
 
     private static DebugException error(String message) {
-        return new DebugException(DebugProtocol.ERROR_ARGUMENT_CONVERT, message, null);
+        return error(DebugProtocol.ERROR_ARGUMENT_CONVERT, message);
+    }
+
+    private static DebugException error(String code, String message) {
+        return new DebugException(code, message, null);
     }
 
     /** 源码对象：文件名由类名决定，满足 public class 的文件名要求。 */

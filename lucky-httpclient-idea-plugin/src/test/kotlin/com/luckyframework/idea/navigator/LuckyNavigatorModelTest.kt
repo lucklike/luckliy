@@ -1,9 +1,11 @@
 package com.luckyframework.idea.navigator
 
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.NavigatablePsiElement
 import com.intellij.psi.PsiMethod
+import com.intellij.psi.PsiType
 import com.intellij.psi.search.GlobalSearchScope
 import com.luckyframework.idea.spel.highlight.SpelTextAttributes
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
@@ -748,5 +750,51 @@ public interface $clientName {
         assertTrue(isPackageSubtitle(component))
         assertFalse(isPackageSubtitle(component.copy(subtitle = "http://api.example.com")))
         assertTrue(LuckyHttpClientSettings().isShowPackageNames)
+    }
+
+    /** 增量构建：脏模块重建，未指定脏模块时直接复用上次节点。 */
+    fun testIncrementalBuildReusesUnchangedModules() {
+        val psiClass = addClass(
+            "IncrementalClient",
+            """
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+@HttpRequest("http://api.example.com")
+public interface IncrementalClient {
+    String first();
+}
+"""
+        )
+        val moduleName = ModuleUtilCore.findModuleForPsiElement(psiClass)?.name
+            ?: error("测试类没有归属模块")
+        val builder = LuckyNavigatorModelBuilder()
+        val initial = builder.build(project)
+        val initialComponent = initial.projects.flatMap { it.groups }
+            .flatMap { it.components }
+            .single { it.qualifiedName == "demo.IncrementalClient" }
+        assertEquals(1, initialComponent.items.size)
+
+        WriteCommandAction.runWriteCommandAction(project) {
+            psiClass.add(
+                JavaPsiFacade.getElementFactory(project)
+                    .createMethod("second", PsiType.VOID)
+            )
+        }
+
+        val refreshed = builder.build(project, initial, setOf(moduleName))
+        val refreshedComponent = refreshed.projects.flatMap { it.groups }
+            .flatMap { it.components }
+            .single { it.qualifiedName == "demo.IncrementalClient" }
+        assertEquals(2, refreshedComponent.items.size)
+        assertNotSame(
+            "声明变化后模型签名必须变化",
+            initial.contentSignature(),
+            refreshed.contentSignature()
+        )
+
+        // 没有脏模块时模型节点原样复用，避免再次构建包/组件树
+        val reused = builder.build(project, refreshed, emptySet())
+        assertSame(refreshed.projects.single(), reused.projects.single())
+        assertEquals(refreshed.contentSignature(), reused.contentSignature())
     }
 }

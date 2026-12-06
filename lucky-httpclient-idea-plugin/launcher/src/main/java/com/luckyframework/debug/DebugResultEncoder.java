@@ -1,81 +1,109 @@
 package com.luckyframework.debug;
 
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.InputStream;
 import java.lang.reflect.Method;
-import java.util.Base64;
-import java.util.List;
-import java.util.Map;
+import java.net.URI;
+import java.net.URL;
+import java.nio.file.Path;
+import java.time.temporal.TemporalAccessor;
+import java.time.temporal.TemporalAmount;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.UUID;
 
 /**
  * 返回值编码。
  *
- * Response 只取状态、头和正文；其他值优先 JSON，
- * 序列化失败时降级为文本；二进制统一走 Base64。
+ * launcher 不再对 Future/Optional/Outcome/Mono/Flux 等类型做业务解包，
+ * 方法返回对象原样交给 Script（脚本为空时等价于 return result）后，
+ * 这里只负责把最终结果变成可跨进程传输的载荷：
+ * <ul>
+ *     <li>scalar：常见标量直接转文本</li>
+ *     <li>binary：byte[]/InputStream/InputStreamSource 读取后放进帧体</li>
+ *     <li>file：File/Path 只传路径与元信息，内容由 IDE 端同机读取</li>
+ *     <li>json/text：其他对象优先 JSON，序列化失败降级为 toString</li>
+ * </ul>
+ *
+ * 二进制内容不再经过 Base64，直接作为帧体传输；大小上限交给用户通过
+ * Script 自行裁剪，launcher 不做任何截断。
  */
 final class DebugResultEncoder {
 
-    private static final int MAX_BYTES = 1024 * 1024;
-    /**
-     * 文本结果上限。
-     *
-     * HTML 页面动辄数百 KB，256KB 的旧上限会把正文截在 <head> 里，
-     * 导致 HTML 预览整页空白；这里放宽到能覆盖常见网页的大小。
-     */
-    private static final int MAX_TEXT = 8 * 1024 * 1024;
-    /** JSON 结果要重新缩进并做结构化展示，保持较小上限，避免面板卡顿。 */
-    private static final int MAX_JSON = 2 * 1024 * 1024;
+    /** 编码结果：payload 走 JSON 帧头，body 走原始字节帧体。 */
+    static final class EncodedResult {
+        final ObjectNode payload;
+        final byte[] body;
 
-    ObjectNode encode(Method method, Object result) {
+        EncodedResult(ObjectNode payload, byte[] body) {
+            this.payload = payload;
+            this.body = body;
+        }
+    }
+
+    EncodedResult encode(Method method, Object result, boolean scripted) {
         ObjectNode payload = DebugJson.object();
         Class<?> returnType = method.getReturnType();
         // 用泛型签名：异步接口能显示出 Future<String> 这样的真实返回类型。
         payload.put("returnType", method.getGenericReturnType().getTypeName());
+        if (scripted) {
+            payload.put("scripted", true);
+        }
 
-        if (returnType == void.class) {
+        // void 方法有脚本时，脚本可以返回任意结果，不能按 void 处理
+        if (!scripted && returnType == void.class) {
             payload.put("resultKind", "void");
-            return payload;
+            return new EncodedResult(payload, null);
         }
         if (result == null) {
             payload.put("resultKind", "null");
-            return payload;
+            return new EncodedResult(payload, null);
         }
-        if (isResponse(result)) {
-            payload.put("resultKind", "response");
-            payload.set("response", encodeResponse(result));
-            return payload;
-        }
-        if (result instanceof byte[]) {
-            payload.put("resultKind", "bytes");
-            payload.put("base64", Base64.getEncoder().encodeToString((byte[]) result));
-            return payload;
+        if (isInputStreamSource(result)) {
+            Object stream = call(result, "getInputStream");
+            if (stream instanceof InputStream) {
+                return encodeStream((InputStream) stream, payload);
+            }
         }
         if (result instanceof InputStream) {
             return encodeStream((InputStream) result, payload);
         }
-        if (result instanceof CharSequence) {
-            payload.put("resultKind", "text");
-            putText(payload, result.toString(), MAX_TEXT);
-            return payload;
+        if (result instanceof byte[]) {
+            return encodeBytes((byte[]) result, payload);
+        }
+        if (result instanceof File) {
+            return encodeFile((File) result, payload);
+        }
+        if (result instanceof Path) {
+            return encodeFile(((Path) result).toFile(), payload);
+        }
+        if (isScalar(result)) {
+            payload.put("resultKind", "scalar");
+            payload.put("result", String.valueOf(result));
+            return new EncodedResult(payload, null);
         }
         try {
             String json = DebugJson.MAPPER.writeValueAsString(result);
             payload.put("resultKind", "json");
-            putText(payload, json, MAX_JSON);
+            payload.put("result", json);
         } catch (Exception e) {
             payload.put("resultKind", "text");
-            putText(payload, String.valueOf(result), MAX_TEXT);
+            payload.put("result", String.valueOf(result));
         }
-        return payload;
+        return new EncodedResult(payload, null);
     }
 
-    private boolean isResponse(Object result) {
+    /**
+     * Spring 的 InputStreamSource：用反射判断，
+     * launcher 不在编译期绑定框架/Spring 类型。
+     */
+    private boolean isInputStreamSource(Object result) {
         try {
             Class<?> type = Class.forName(
-                    "com.luckyframework.httpclient.core.meta.Response",
+                    "org.springframework.core.io.InputStreamSource",
                     false,
                     result.getClass().getClassLoader());
             return type.isInstance(result);
@@ -84,78 +112,66 @@ final class DebugResultEncoder {
         }
     }
 
-    private ObjectNode encodeResponse(Object response) {
-        ObjectNode node = DebugJson.object();
-        Object status = call(response, "getStatus");
-        if (status instanceof Number) {
-            node.put("status", ((Number) status).intValue());
-        }
-
-        Object manager = call(response, "getHeaderManager");
-        if (manager != null) {
-            node.set("headers", headersOf(manager));
-        }
-
-        Object body = call(response, "getResult");
-        if (body instanceof byte[]) {
-            node.put("bodyBase64", Base64.getEncoder().encodeToString((byte[]) body));
-            if (((byte[]) body).length > MAX_BYTES) {
-                node.put("truncated", true);
-            }
-        }
-
-        Object length = call(response, "getContentLength");
-        if (length instanceof Number) {
-            node.put("contentLength", ((Number) length).longValue());
-        }
-        Object contentType = call(response, "getContentType");
-        if (contentType != null) {
-            node.put("contentType", String.valueOf(contentType));
-        }
-        return node;
+    /** 二进制结果：完整内容放进帧体，大小用于 IDE 展示。 */
+    private EncodedResult encodeBytes(byte[] bytes, ObjectNode payload) {
+        payload.put("resultKind", "binary");
+        payload.put("size", (long) bytes.length);
+        return new EncodedResult(payload, bytes);
     }
 
-    private ObjectNode headersOf(Object manager) {
-        ObjectNode headers = DebugJson.object();
-        Object map = call(manager, "getHeaderMap");
-        if (!(map instanceof Map)) {
-            return headers;
-        }
-        for (Map.Entry<?, ?> entry : ((Map<?, ?>) map).entrySet()) {
-            ArrayNode values = DebugJson.array();
-            Object list = entry.getValue();
-            if (list instanceof List) {
-                for (Object header : (List<?>) list) {
-                    Object value = call(header, "getValue");
-                    if (value != null) {
-                        values.add(String.valueOf(value));
-                    }
-                }
-            }
-            headers.set(String.valueOf(entry.getKey()), values);
-        }
-        return headers;
-    }
-
-    private ObjectNode encodeStream(InputStream stream, ObjectNode payload) {
+    /** 流式结果：读取到 EOF 后整体放进帧体，不再按大小截断。 */
+    private EncodedResult encodeStream(InputStream stream, ObjectNode payload) {
         try {
             ByteArrayOutputStream buffer = new ByteArrayOutputStream();
             byte[] chunk = new byte[8192];
-            int total = 0;
             int read;
-            while (total < MAX_BYTES && (read = stream.read(chunk)) > 0) {
-                int size = Math.min(read, MAX_BYTES - total);
-                buffer.write(chunk, 0, size);
-                total += size;
+            while ((read = stream.read(chunk)) > 0) {
+                buffer.write(chunk, 0, read);
             }
-            payload.put("resultKind", "bytes");
-            payload.put("base64", Base64.getEncoder().encodeToString(buffer.toByteArray()));
-            payload.put("truncated", total >= MAX_BYTES);
+            byte[] bytes = buffer.toByteArray();
+            payload.put("resultKind", "binary");
+            payload.put("size", (long) bytes.length);
+            return new EncodedResult(payload, bytes);
         } catch (Exception e) {
             payload.put("resultKind", "text");
             payload.put("result", "读取 InputStream 失败：" + DebugJson.messageOf(e));
+            return new EncodedResult(payload, null);
         }
-        return payload;
+    }
+
+    /**
+     * 本地文件结果：只回传绝对路径与元信息。
+     *
+     * launcher 与 IDE 在同一台机器上，插件端可以直接按路径读取内容，
+     * 因此不受 RPC 的二进制上限影响。
+     */
+    private EncodedResult encodeFile(File file, ObjectNode payload) {
+        payload.put("resultKind", "file");
+        payload.put("filePath", file.getAbsolutePath());
+        payload.put("size", file.length());
+        payload.put("exists", file.exists());
+        return new EncodedResult(payload, null);
+    }
+
+    /**
+     * 常见标量：直接 toString 展示，不进入 JSON 序列化。
+     *
+     * 覆盖基本类型包装类、String/CharSequence、BigDecimal/BigInteger、
+     * 枚举、日期时间、UUID/URI/URL；Number 已经包含 BigDecimal/BigInteger。
+     */
+    private boolean isScalar(Object value) {
+        return value instanceof CharSequence
+                || value instanceof Number
+                || value instanceof Boolean
+                || value instanceof Character
+                || value instanceof Enum
+                || value instanceof TemporalAccessor
+                || value instanceof TemporalAmount
+                || value instanceof Date
+                || value instanceof Calendar
+                || value instanceof UUID
+                || value instanceof URI
+                || value instanceof URL;
     }
 
     private Object call(Object target, String methodName) {
@@ -166,20 +182,5 @@ final class DebugResultEncoder {
         } catch (Throwable e) {
             return null;
         }
-    }
-
-    /**
-     * 写入文本结果，超限时截断并打上 truncated 标记。
-     *
-     * 插件端据此在元信息行提示内容不完整：被截断的 HTML 往往渲染成白板，
-     * 用户需要知道预览缺失是体积上限造成的。
-     */
-    private void putText(ObjectNode payload, String text, int maxLength) {
-        if (text.length() <= maxLength) {
-            payload.put("result", text);
-            return;
-        }
-        payload.put("result", text.substring(0, maxLength));
-        payload.put("truncated", true);
     }
 }

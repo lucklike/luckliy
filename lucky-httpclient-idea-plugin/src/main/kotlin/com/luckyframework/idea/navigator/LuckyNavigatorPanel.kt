@@ -18,6 +18,8 @@ import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.pom.Navigatable
@@ -47,13 +49,17 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.LuckyModificationTrackers
+import com.luckyframework.idea.LuckyStructureTracker
 import com.luckyframework.idea.debug.container.DebugContainerDiscovery
 import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.container.DiscoveredContainer
+import com.luckyframework.idea.debug.history.DebugCallHistoryPanel
+import com.luckyframework.idea.debug.history.DebugCallRecord
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugTargetFactory
 import com.luckyframework.idea.debug.ui.ContainerLogPanel
 import com.luckyframework.idea.debug.ui.DebugNavigatorPanel
+import com.luckyframework.idea.debug.ui.DebugSessionStore
 import com.luckyframework.idea.debug.ui.SelectedTabStyle
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
@@ -166,13 +172,36 @@ class LuckyNavigatorPanel(
 
     private val alarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, alarmDisposable)
 
+    /** 声明结构变化的防抖刷新；连续击键只保留最后一次。 */
+    private val navigatorRefreshAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD, alarmDisposable)
+
+    /** 结构事件在 PSI 写线程触发，合并为每个 EDT 轮次一次调度。 */
+    private val structureEventPending = AtomicBoolean(false)
+
+    /** 结构变化的脏文件来源：导航模型按脏模块增量重建。 */
+    private val structureTracker = LuckyStructureTracker.getInstance(project)
+
+    /** 注册与移除使用同一实例，避免函数引用对象不同导致监听器泄漏。 */
+    private val structureListener: () -> Unit = { onStructureChanged() }
+
+    /** 当前刷新进行中又有变化时，标记等本轮结束后再刷新一次。 */
+    private var pendingRefresh = false
+    private var pendingFullRefresh = false
+    private val pendingDirtyModules = LinkedHashSet<String>()
+
+    /** 上次实际渲染的模型内容签名；相同则跳过整棵 JTree 的重建。 */
+    private var lastRenderedSignature: String? = null
+
     @Volatile
     private var refreshing = false
+
+    /** 标题栏刷新按钮的图标：扫描期间绕中心旋转。 */
+    private val refreshIcon = RotatingRefreshIcon(AllIcons.Actions.Refresh)
 
     @Volatile
     private var disposed = false
 
-    /** 上次重建时看到的 Java 文件 PSI 版本号；轮询发现变化后重建。 */
+    /** 上次重建时看到的声明结构计数；方法体/注释编辑不会改变它。 */
     @Volatile
     private var lastStamp = -1L
 
@@ -235,6 +264,12 @@ class LuckyNavigatorPanel(
 
     /** 已打开的调试页；容器状态变化不再自动关闭，只由标签关闭按钮释放面板。 */
     private val debugTabs = ArrayList<DebugTab>()
+
+    /** 打开的调试标签与选中项的项目级存储，重启 IDE 后恢复。 */
+    private val debugSessionStore = DebugSessionStore.getInstance(project)
+
+    /** 恢复会话期间抑制标签变化触发的保存，避免中间状态覆盖存储。 */
+    private var restoringDebugSession = false
 
     /** 最近一次应用到调试页的统一左缩进；-1 表示尚未测量。 */
     private var appliedLeftInset = -1
@@ -360,10 +395,19 @@ class LuckyNavigatorPanel(
         add(debugCards, BorderLayout.CENTER)
     }
 
-    /** 顶层页签的内容卡片：只显示当前选中的导航页或调试页。 */
+    /**
+     * 调用记录页：展示所有调试页产生的调用历史。
+     *
+     * 双击记录回到对应方法的调试页；记录来源是项目级
+     * `DebugCallHistoryService`，面板自己订阅变化并刷新。
+     */
+    private val historyPanel = DebugCallHistoryPanel(project, ::openHistoryRecord)
+
+    /** 顶层页签的内容卡片：只显示当前选中的导航页、调试页或调用记录页。 */
     private val topPages = JPanel(CardLayout()).apply {
         add(navigatorPage, NAVIGATOR_CARD)
         add(debugPage, DEBUG_CARD)
+        add(historyPanel.component, HISTORY_CARD)
     }
 
     /** 当前显示的顶层页签；标题栏动作按页分派。 */
@@ -387,7 +431,16 @@ class LuckyNavigatorPanel(
         selectTopPage(TopPage.DEBUG)
     }
 
-    /** 顶层图标页签栏：两个按钮紧邻，间距与工具窗图标栏一致。 */
+    /** 调用记录页图标按钮：查看最近的方法调用历史。 */
+    private val historyButton = TopPageButton(
+        LuckyIcons.History,
+        HISTORY_TAB_TITLE,
+        "$HISTORY_TAB_TITLE — $HISTORY_TAB_TOOLTIP"
+    ) {
+        selectTopPage(TopPage.HISTORY)
+    }
+
+    /** 顶层图标页签栏：按钮紧邻，间距与工具窗图标栏一致。 */
     private val topPageBar = JPanel(
         FlowLayout(FlowLayout.LEFT, JBUI.scale(TOP_PAGE_BUTTON_GAP), 0)
     ).apply {
@@ -395,6 +448,7 @@ class LuckyNavigatorPanel(
         border = JBUI.Borders.empty(3, 2)
         add(navigatorButton)
         add(debugButton)
+        add(historyButton)
     }
 
     /** Tool Window 内容组件：顶部图标页签栏，下方为当前页内容。 */
@@ -412,7 +466,7 @@ class LuckyNavigatorPanel(
     private val expandedFolds = HashSet<String>()
 
     init {
-        // 顶层两个图标页签：默认选中导航页
+        // 顶层三个图标页签：默认选中导航页
         selectTopPage(TopPage.NAVIGATOR)
         tree.isRootVisible = false
         tree.showsRootHandles = true
@@ -446,6 +500,8 @@ class LuckyNavigatorPanel(
                     scheduleTabCloseIconRefresh()
                     // 调试页切换后同步容器条目的选中项
                     updateContainerSelection()
+                    // 选中的调试标签也要跨重启恢复
+                    persistDebugSession()
                 }
 
                 override fun tabsMoved() = scheduleTabCloseIconRefresh()
@@ -470,8 +526,10 @@ class LuckyNavigatorPanel(
             }
         )
         containerService.addListener({ scheduleContainerRepaint() }, alarmDisposable)
+        structureTracker.addStructureListener(structureListener)
         refreshTitleActions()
-        lastStamp = LuckyModificationTrackers.java(project).modificationCount
+        // 声明结构计数：方法体/注释/局部变量的编辑不再触发导航重建
+        lastStamp = LuckyModificationTrackers.structure(project).modificationCount
         lastConfigStamp = LuckyModificationTrackers.configFiles(project).modificationCount
         lastRootsStamp = LuckyModificationTrackers.roots(project)
         invalidateScans()
@@ -485,6 +543,8 @@ class LuckyNavigatorPanel(
                 invalidateScans()
                 refresh()
                 discoverContainers()
+                // 索引就绪后恢复上次打开的调试标签
+                restoreDebugSession()
             }
         }
         scheduleStampCheck()
@@ -496,26 +556,75 @@ class LuckyNavigatorPanel(
 
     /** 重建整棵树；并发调用只保留一次构建。 */
     fun refresh() {
-        if (disposed || refreshing) {
+        refreshInternal(null)
+    }
+
+    /**
+     * 全量或增量构建一次导航模型。
+     *
+     * [dirtyModules] 为 null 时全量重建；否则只重建这些模块（及其父模块），
+     * 其余模块复用上一次模型。并发刷新只保留 pending 标记，当前构建结束后
+     * 合并成一次后续刷新，避免扫描结果互相覆盖。
+     */
+    private fun refreshInternal(dirtyModules: Set<String>?) {
+        if (disposed) {
+            return
+        }
+        if (refreshing) {
+            pendingRefresh = true
+            if (dirtyModules == null) {
+                pendingFullRefresh = true
+                pendingDirtyModules.clear()
+            } else if (!pendingFullRefresh) {
+                pendingDirtyModules += dirtyModules
+            }
             return
         }
         refreshing = true
+        // 扫描期间让标题栏刷新图标转起来；完成或失败都会在 ED 线程停掉
+        refreshIcon.start()
         // 已有内容时保留旧树，避免每次自动刷新都闪烁提示。
         // 空树访问 getFirstChild()/getChildAt(0) 都会抛异常，必须先判断数量。
         val first = if (root.childCount > 0) root.getChildAt(0) as? DefaultMutableTreeNode else null
         if (first == null || first.userObject is NodeData.Message) {
             showMessage("Scanning Lucky components…")
         }
+        val previous = lastModel.takeIf { it.projects.isNotEmpty() }
+        // 记录本次构建看到的版本号；构建期间的新变化由结构监听器重新排队
+        lastStamp = LuckyModificationTrackers.structure(project).modificationCount
+        lastConfigStamp = LuckyModificationTrackers.configFiles(project).modificationCount
+        lastRootsStamp = LuckyModificationTrackers.roots(project)
         AppExecutorUtil.getAppExecutorService().execute {
             val model = runCatching {
-                ReadAction.compute<LuckyNavigatorModel, RuntimeException> { builder.build(project) }
+                ReadAction.compute<LuckyNavigatorModel, RuntimeException> {
+                    builder.build(project, previous, dirtyModules)
+                }
             }.getOrElse { LuckyNavigatorModel(emptyList()) }
             ApplicationManager.getApplication().invokeLater {
                 refreshing = false
+                refreshIcon.stop()
                 if (disposed || project.isDisposed) {
                     return@invokeLater
                 }
                 render(model)
+                flushPendingRefresh()
+            }
+        }
+    }
+
+    /** 当前构建期间积累的变化：结束后合并成一次后续刷新。 */
+    private fun flushPendingRefresh() {
+        if (!pendingRefresh) {
+            return
+        }
+        pendingRefresh = false
+        val full = pendingFullRefresh
+        val modules = if (full) null else HashSet(pendingDirtyModules)
+        pendingFullRefresh = false
+        pendingDirtyModules.clear()
+        ApplicationManager.getApplication().invokeLater {
+            if (!disposed) {
+                refreshInternal(modules)
             }
         }
     }
@@ -528,6 +637,7 @@ class LuckyNavigatorPanel(
 
     override fun dispose() {
         disposed = true
+        refreshIcon.stop()
         if (closeIconTrackingInstalled) {
             Toolkit.getDefaultToolkit().removeAWTEventListener(closeIconHoverTracker)
             closeIconTrackingInstalled = false
@@ -539,6 +649,9 @@ class LuckyNavigatorPanel(
         containerChips.clear()
         logPanel?.let { Disposer.dispose(it) }
         logPanel = null
+        Disposer.dispose(historyPanel)
+        structureTracker.removeStructureListener(structureListener)
+        navigatorRefreshAlarm.cancelAllRequests()
         alarm.cancelAllRequests()
         Disposer.dispose(alarmDisposable)
     }
@@ -549,6 +662,14 @@ class LuckyNavigatorPanel(
 
     private fun render(model: LuckyNavigatorModel) {
         lastModel = model
+        val query = searchField.text.trim()
+        val signature = model.contentSignature()
+        // 普通态内容未变时保留现有树与展开/滚动状态，跳过整棵 JTree 重建；
+        // 搜索态必须按新模型重新过滤。
+        if (query.isEmpty() && lastQuery.isEmpty() && signature == lastRenderedSignature) {
+            return
+        }
+        lastRenderedSignature = signature
         renderFiltered()
     }
 
@@ -1506,8 +1627,12 @@ class LuckyNavigatorPanel(
         }
     }
 
-    /** 打开调试面板所需的当前目标与同组件候选方法。 */
-    private data class DebugPanelRequest(val target: DebugTarget, val siblings: List<DebugTarget>)
+    /** 打开调试面板所需的当前目标、同组件候选方法与可回填的历史记录。 */
+    private data class DebugPanelRequest(
+        val target: DebugTarget,
+        val siblings: List<DebugTarget>,
+        val prefill: DebugCallRecord? = null
+    )
 
     /** 导航树右键菜单入口：在后台 read action 中解析目标，再回到 EDT 打开调试面板。 */
     private fun openDebug(item: LuckyItemNode.Api) {
@@ -1515,8 +1640,12 @@ class LuckyNavigatorPanel(
         openDebugMethod(method)
     }
 
-    /** 编辑器 gutter 图标入口：与侧边栏共用同一套目标解析与分页规则。 */
-    internal fun openDebugMethod(method: PsiMethod) {
+    /**
+     * 编辑器 gutter 图标入口：与侧边栏共用同一套目标解析与分页规则。
+     *
+     * [prefill] 来自调用历史：打开（或选中）调试页后把参数与脚本写回面板。
+     */
+    internal fun openDebugMethod(method: PsiMethod, prefill: DebugCallRecord? = null) {
         if (!method.isValid) {
             refresh()
             return
@@ -1533,11 +1662,38 @@ class LuckyNavigatorPanel(
                     .filter { it.isValid }
                     .mapNotNull { DebugTargetFactory.of(module, it) }
                     .distinct()
-                DebugPanelRequest(target, siblings)
+                DebugPanelRequest(target, siblings, prefill)
             }
         }.finishOnUiThread(ModalityState.nonModal()) { request ->
             if (request != null && !disposed && !project.isDisposed) {
-                showDebugPanel(request.target, request.siblings)
+                showDebugPanel(request.target, request.siblings, request.prefill)
+            }
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /**
+     * 调用记录入口：按类名/方法名找回 PSI 方法，再复用调试页打开流程。
+     *
+     * 记录只保存文本快照，PSI 必须按当前代码重新解析：类可能已被重命名，
+     * 或索引尚未就绪；解析失败时保持当前页面不变。
+     */
+    private fun openHistoryRecord(record: DebugCallRecord) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        ReadAction.nonBlocking<PsiMethod?> {
+            val psiClass = JavaPsiFacade.getInstance(project)
+                .findClass(record.className, GlobalSearchScope.allScope(project))
+                ?: return@nonBlocking null
+            val candidates = psiClass.findMethodsByName(record.methodName, false)
+            // 先按参数个数定位重载；参数类型文本在不同 PSI 下可能不一致，
+            // 数量匹配不到时退回第一个同名方法
+            candidates.firstOrNull { it.parameterList.parametersCount == record.parameterTypes.size }
+                ?: candidates.firstOrNull()
+        }.finishOnUiThread(ModalityState.nonModal()) { method ->
+            if (method != null && method.isValid && !disposed && !project.isDisposed) {
+                // 带历史记录打开：调试页会把参数、Script 一起回填
+                openDebugMethod(method, record)
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -1593,13 +1749,22 @@ class LuckyNavigatorPanel(
      * 每个目标一个独立标签页：同目标重复打开时选中现有页；不同目标各自保留
      * 参数、结果与 Logs。[siblings] 是同一组件下的接口方法，供页内选择器切换。
      */
-    private fun showDebugPanel(target: DebugTarget, siblings: List<DebugTarget> = emptyList()) {
+    private fun showDebugPanel(
+        target: DebugTarget,
+        siblings: List<DebugTarget> = emptyList(),
+        prefill: DebugCallRecord? = null,
+        /** 恢复会话时不切换顶层页、不抢焦点，避免启动时打断导航页。 */
+        activate: Boolean = true
+    ) {
         val existing = debugTabs.firstOrNull { it.panel.target == target }
         val existingInfo = existing?.info
         if (existing != null && existingInfo != null) {
-            debugPageTabs.select(existingInfo, true)
-            selectTopPage(TopPage.DEBUG)
-            existing.panel.component.requestFocusInWindow()
+            debugPageTabs.select(existingInfo, activate)
+            if (activate) selectTopPage(TopPage.DEBUG)
+            // 历史记录打开已有的调试页：参数与脚本直接覆盖到当前面板
+            prefill?.let { existing.panel.applyHistoryRecord(it) }
+            if (activate) existing.panel.component.requestFocusInWindow()
+            persistDebugSession()
             return
         }
         var tab: DebugTab? = null
@@ -1620,12 +1785,103 @@ class LuckyNavigatorPanel(
         created.info = info
         debugTabs.add(created)
         debugPageTabs.addTab(info)
-        debugPageTabs.select(info, true)
+        debugPageTabs.select(info, activate)
         updateDebugCards()
-        selectTopPage(TopPage.DEBUG)
+        if (activate) selectTopPage(TopPage.DEBUG)
         refreshTabActions()
         scheduleMoreTabsUpdate()
-        panel.component.requestFocusInWindow()
+        prefill?.let { panel.applyHistoryRecord(it) }
+        if (activate) panel.component.requestFocusInWindow()
+        persistDebugSession()
+    }
+
+    /**
+     * 把打开的调试标签与选中项写入项目存储。
+     *
+     * 每次标签打开/关闭/切换以及选中变化后调用；恢复期间跳过，避免把
+     * 逐个重建的中间状态写入存储。
+     */
+    private fun persistDebugSession() {
+        if (disposed || restoringDebugSession) {
+            return
+        }
+        val tabs = debugTabs.map { tab ->
+            val target = tab.panel.target
+            DebugSessionStore.PersistedDebugTab().apply {
+                moduleName = target.moduleName
+                className = target.className
+                methodName = target.methodName
+                parameterTypes = target.parameterTypes.toMutableList()
+            }
+        }
+        val selectedInfo = debugPageTabs.selectedInfo
+        val selected = debugTabs.firstOrNull { it.info === selectedInfo }
+        // 选中容器日志页时保留上一次选中的调试标签，恢复时仍能回到它
+        val selectedKey = selected?.let { sessionKey(it.panel.target) }
+            ?: debugSessionStore.selectedTabKey()
+        debugSessionStore.update(tabs, selectedKey)
+    }
+
+    /** 调试标签的持久化 key：模块 + 类名 + 方法签名，同方法不同模块互不覆盖。 */
+    private fun sessionKey(target: DebugTarget): String =
+        "${target.moduleName}#${target.className}#${target.signature}"
+
+    /**
+     * 恢复上次关闭时打开的调试标签与选中项。
+     *
+     * 必须在索引就绪后调用：先按顺序把保存的标签反查成当前 PSI 目标，
+     * 再在 EDT 上依次重建调试页（Args 与 Script 由各自的项目存储按方法
+     * 恢复）。恢复过程不切换顶层页，用户切到 Debug 时即可看到上次的标签。
+     */
+    private fun restoreDebugSession() {
+        if (disposed || project.isDisposed || debugTabs.isNotEmpty()) {
+            return
+        }
+        val saved = debugSessionStore.tabs()
+        if (saved.isEmpty()) {
+            return
+        }
+        restoringDebugSession = true
+        val model = lastModel
+        ReadAction.nonBlocking<List<DebugPanelRequest>> {
+            saved.mapNotNull { persisted -> resolveSessionRequest(persisted, model) }
+        }.finishOnUiThread(ModalityState.nonModal()) { requests ->
+            if (!disposed && !project.isDisposed) {
+                requests.forEach { request ->
+                    showDebugPanel(request.target, request.siblings, activate = false)
+                }
+                // 选中上次停在的标签；目标已失效时保留最后打开的一个
+                debugSessionStore.selectedTabKey()?.let { key ->
+                    debugTabs.firstOrNull { sessionKey(it.panel.target) == key }
+                        ?.info
+                        ?.let { info -> debugPageTabs.select(info, false) }
+                }
+            }
+            restoringDebugSession = false
+            persistDebugSession()
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 在 read action 中把持久化标签定位回当前 PSI；类、方法或模块已不存在时跳过。 */
+    private fun resolveSessionRequest(
+        persisted: DebugSessionStore.PersistedDebugTab,
+        model: LuckyNavigatorModel
+    ): DebugPanelRequest? {
+        val psiClass = JavaPsiFacade.getInstance(project)
+            .findClass(persisted.className, GlobalSearchScope.allScope(project))
+            ?: return null
+        val candidates = psiClass.findMethodsByName(persisted.methodName, false)
+        val method = candidates.firstOrNull {
+            it.parameterList.parametersCount == persisted.parameterTypes.size
+        } ?: candidates.firstOrNull() ?: return null
+        val module = ModuleManager.getInstance(project)
+            .findModuleByName(persisted.moduleName) ?: return null
+        val target = DebugTargetFactory.of(module, method) ?: return null
+        val siblings = siblingApiMethods(model, method)
+            .filter { it.isValid }
+            .mapNotNull { DebugTargetFactory.of(module, it) }
+            .distinct()
+        return DebugPanelRequest(target, siblings)
     }
 
     /** 页内切换目标：在原标签页位置重建面板，其它标签页不受影响。 */
@@ -1660,6 +1916,7 @@ class LuckyNavigatorPanel(
         refreshTabActions()
         Disposer.dispose(tab.panel)
         panel.component.requestFocusInWindow()
+        persistDebugSession()
     }
 
     /**
@@ -1708,6 +1965,7 @@ class LuckyNavigatorPanel(
         Disposer.dispose(tab.panel)
         updateDebugCards()
         scheduleMoreTabsUpdate()
+        persistDebugSession()
     }
 
     /** 关闭容器日志页。 */
@@ -1741,6 +1999,7 @@ class LuckyNavigatorPanel(
         (topPages.layout as CardLayout).show(topPages, page.card)
         navigatorButton.selected = page == TopPage.NAVIGATOR
         debugButton.selected = page == TopPage.DEBUG
+        historyButton.selected = page == TopPage.HISTORY
         when (page) {
             TopPage.NAVIGATOR -> searchField.requestFocusInWindow()
             TopPage.DEBUG -> {
@@ -1748,6 +2007,8 @@ class LuckyNavigatorPanel(
                 // 调试页刚显示时子标签栏才有真实宽度，布局后重新判断溢出
                 scheduleMoreTabsUpdate()
             }
+
+            TopPage.HISTORY -> historyPanel.onShown()
         }
         // 展开/折叠只属于导航页：切页后立即重建标题栏动作，不等 toolbar 周期刷新
         if (changed) {
@@ -1755,10 +2016,12 @@ class LuckyNavigatorPanel(
         }
     }
 
-    /** 标题栏动作：展开/折叠只在导航页挂载，其余动作两个页面都保留。 */
+    /** 标题栏动作：刷新与展开/折叠只对导航/调试数据有意义，记录页保留跳转与设置。 */
     private fun refreshTitleActions() {
         val actions = ArrayList<AnAction>(5)
-        actions += RefreshAction()
+        if (currentTopPage != TopPage.HISTORY) {
+            actions += RefreshAction()
+        }
         actions += JumpToSourceAction()
         if (currentTopPage == TopPage.NAVIGATOR) {
             actions += ExpandAllNavigatorAction()
@@ -1768,10 +2031,11 @@ class LuckyNavigatorPanel(
         toolWindow.setTitleActions(actions)
     }
 
-    /** 顶层两个固定页签的卡片名。 */
+    /** 顶层三个固定页签的卡片名。 */
     private enum class TopPage(val card: String) {
         NAVIGATOR(NAVIGATOR_CARD),
-        DEBUG(DEBUG_CARD)
+        DEBUG(DEBUG_CARD),
+        HISTORY(HISTORY_CARD)
     }
 
     /**
@@ -2098,7 +2362,7 @@ class LuckyNavigatorPanel(
      *
      * 悬停显示灰色块、选中显示与 Result/Logs 标签一致的选中块，图标始终
      * 保持原样；宽度随标题文字自适应。平台 JBTabs 没有可替换的标签绘制
-     * 入口，顶层两个固定页签用轻量自绘实现。
+     * 入口，顶层固定页签用轻量自绘实现。
      */
     private inner class TopPageButton(
         private val normalIcon: Icon,
@@ -2228,8 +2492,11 @@ class LuckyNavigatorPanel(
         (0 until debugPageTabs.tabCount).map { debugPageTabs.getTabAt(it).text }
 
     /** 顶层当前选中的页签标题；供测试确认默认页与调试自动切换。 */
-    internal fun selectedTopPageForTest(): String =
-        if (navigatorButton.selected) NAVIGATOR_TAB_TITLE else DEBUG_TAB_TITLE
+    internal fun selectedTopPageForTest(): String = when {
+        navigatorButton.selected -> NAVIGATOR_TAB_TITLE
+        debugButton.selected -> DEBUG_TAB_TITLE
+        else -> HISTORY_TAB_TITLE
+    }
 
     /**
      * 鼠标位置对应的 path 片段。
@@ -2339,17 +2606,21 @@ class LuckyNavigatorPanel(
         if (disposed || !toolWindow.isVisible) {
             return
         }
-        val stamp = LuckyModificationTrackers.java(project).modificationCount
+        val stamp = LuckyModificationTrackers.structure(project).modificationCount
         val configStamp = LuckyModificationTrackers.configFiles(project).modificationCount
         val rootsStamp = LuckyModificationTrackers.roots(project)
         if (stamp == lastStamp && configStamp == lastConfigStamp && rootsStamp == lastRootsStamp) {
             return
         }
         val rootsChanged = rootsStamp != lastRootsStamp
-        lastStamp = stamp
-        lastConfigStamp = configStamp
-        lastRootsStamp = rootsStamp
-        refresh()
+        val configChanged = configStamp != lastConfigStamp
+        // 结构变化正常由 structureTracker 监听器驱动；轮询只在没有排队刷新时兜底，
+        // 避免连续输入期间每 1.5 秒重置防抖并强制刷新一次。
+        if (rootsChanged || configChanged) {
+            scheduleAutomaticRefresh(forceFull = true)
+        } else if (navigatorRefreshAlarm.isEmpty) {
+            scheduleAutomaticRefresh()
+        }
         // 模块/依赖变化可能带来新的主类，重新探测可运行容器
         if (rootsChanged) {
             discoverContainers()
@@ -2357,11 +2628,80 @@ class LuckyNavigatorPanel(
     }
 
     /**
-     * 周期性检查 PSI 版本号。
+     * PSI 写线程的结构变化回调。
      *
-     * 2024.1 的 `PsiModificationTracker` 没有稳定的监听 API，这里在 EDT 上
-     * 只读两个 long 做比对，开销可忽略；面板不可见时不触发重建。
-     * 项目根版本号用于覆盖首次打开时依赖模型晚于索引就绪的场景。
+     * 合并为每个 EDT 轮次一次调度；真正的刷新由 [navigatorRefreshAlarm]
+     * 防抖，连续输入只在停手后执行一次增量刷新。
+     */
+    private fun onStructureChanged() {
+        if (disposed || !structureEventPending.compareAndSet(false, true)) {
+            return
+        }
+        ApplicationManager.getApplication().invokeLater {
+            structureEventPending.set(false)
+            if (!disposed) {
+                scheduleAutomaticRefresh()
+            }
+        }
+    }
+
+    /** 防抖调度一次自动刷新；[forceFull] 用于配置/根变化，需全量重扫。 */
+    private fun scheduleAutomaticRefresh(forceFull: Boolean = false) {
+        if (disposed || !toolWindow.isVisible) {
+            return
+        }
+        if (forceFull) {
+            pendingFullRefresh = true
+            pendingDirtyModules.clear()
+        }
+        navigatorRefreshAlarm.cancelAllRequests()
+        navigatorRefreshAlarm.addRequest(
+            { if (!disposed) performAutomaticRefresh() },
+            NAVIGATOR_REFRESH_DELAY_MS
+        )
+    }
+
+    /** 防抖到期后的自动刷新：取脏文件映射模块，无法映射时回退全量。 */
+    private fun performAutomaticRefresh() {
+        if (disposed || !toolWindow.isVisible) {
+            return
+        }
+        val full = pendingFullRefresh
+        pendingFullRefresh = false
+        val state = structureTracker.consumeDirtyState()
+        if (full || state.all) {
+            pendingDirtyModules.clear()
+            refreshInternal(null)
+            return
+        }
+        refreshInternal(resolveDirtyModules(state.files))
+    }
+
+    /**
+     * 脏文件 → 模块名。
+     *
+     * 任一文件无法映射模块时返回 null，回退全量重建；空集合表示本周期
+     * 没有声明结构变化，模型签名相同时会直接跳过渲染。
+     */
+    private fun resolveDirtyModules(files: Set<VirtualFile>): Set<String>? {
+        if (files.isEmpty()) {
+            return emptySet()
+        }
+        val index = ProjectFileIndex.getInstance(project)
+        val modules = HashSet<String>()
+        for (file in files) {
+            val module = index.getModuleForFile(file) ?: return null
+            modules += module.name
+        }
+        return modules
+    }
+
+    /**
+     * 周期性检查声明结构、配置文件与项目根版本号。
+     *
+     * 结构变化主要由 [LuckyStructureTracker] 的事件监听驱动；轮询只在没有
+     * 排队刷新时兜底（例如监听注册前的初始化阶段），并负责配置/依赖变化。
+     * 面板不可见时不触发重建。
      */
     private fun scheduleStampCheck() {
         alarm.addRequest(
@@ -2388,6 +2728,7 @@ class LuckyNavigatorPanel(
             event.presentation.isEnabled = !DumbService.isDumb(project) && when (currentTopPage) {
                 TopPage.NAVIGATOR -> data is NodeData.Component || data is NodeData.Item
                 TopPage.DEBUG -> selectedDebugTarget() != null
+                TopPage.HISTORY -> historyPanel.selectedRecord() != null
             }
         }
 
@@ -2395,6 +2736,7 @@ class LuckyNavigatorPanel(
             when (currentTopPage) {
                 TopPage.NAVIGATOR -> activate(selectedNodeData())
                 TopPage.DEBUG -> selectedDebugTarget()?.let { jumpToSource(it) }
+                TopPage.HISTORY -> historyPanel.selectedRecord()?.let { openHistoryRecord(it) }
             }
         }
     }
@@ -2410,9 +2752,14 @@ class LuckyNavigatorPanel(
     private inner class RefreshAction : AnAction(
         "Refresh",
         "Rescan Lucky components",
-        AllIcons.Actions.Refresh
+        refreshIcon
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun update(event: AnActionEvent) {
+            // toolbar 重建动作后仍拿同一个旋转图标实例，动画不会中断
+            event.presentation.icon = refreshIcon
+        }
 
         override fun actionPerformed(event: AnActionEvent) {
             invalidateScans()
@@ -2823,6 +3170,15 @@ class LuckyNavigatorPanel(
     private companion object {
         private const val STAMP_CHECK_DELAY_MS = 1500
 
+        /**
+         * 声明变化的防抖窗口。
+         *
+         * 明显长于 SpelRuntimeSymbols / StdHttpClientIndex 的 1 秒后台重建，
+         * 既保证导航构建时读到新快照，也让连续编辑声明/注解时只在停手后
+         * 刷新一次，避免打断输入。
+         */
+        private const val NAVIGATOR_REFRESH_DELAY_MS = 5000L
+
         /** 右键菜单中的调试入口：与调试面板执行按钮同一枚小飞机图标。 */
         private val DEBUG_ICON: Icon = LuckyIcons.Send
 
@@ -2878,10 +3234,13 @@ class LuckyNavigatorPanel(
         private const val NAVIGATOR_TAB_TOOLTIP = "Browse Lucky components and APIs"
         private const val DEBUG_TAB_TITLE = "Debug"
         private const val DEBUG_TAB_TOOLTIP = "All API debug pages and container logs"
+        private const val HISTORY_TAB_TITLE = "History"
+        private const val HISTORY_TAB_TOOLTIP = "Recently invoked methods with their arguments and results"
 
         /** 顶层内容卡片名。 */
         private const val NAVIGATOR_CARD = "navigator"
         private const val DEBUG_CARD = "debug"
+        private const val HISTORY_CARD = "history"
 
         /** 顶层图标页签：按钮高度、按钮间距、左右内边距与图标文字间距（逻辑像素）。 */
         private const val TOP_PAGE_BUTTON_SIZE = 24
@@ -3164,6 +3523,75 @@ private class StatusBadgeIcon(
 internal fun isPackageSubtitle(component: LuckyComponentNode): Boolean {
     val packageName = component.qualifiedName.substringBeforeLast('.', "")
     return packageName.isNotEmpty() && component.subtitle == packageName
+}
+
+/**
+ * 刷新按钮的旋转图标：扫描期间绕图标中心旋转，结束后恢复原始方向。
+ *
+ * 图标实例本身不变，旋转帧只重绘最后一次 `paintIcon` 拿到的按钮组件，
+ * 不依赖标题栏 toolbar 周期性的 presentation 刷新，动画连续且开销很小。
+ */
+private class RotatingRefreshIcon(private val base: Icon) : Icon {
+
+    private var angle = 0.0
+    private var host: Component? = null
+
+    private val timer = Timer(ROTATION_FRAME_MS) {
+        angle = (angle + ROTATION_STEP) % (2 * Math.PI)
+        host?.repaint()
+    }
+
+    override fun getIconWidth(): Int = base.iconWidth
+
+    override fun getIconHeight(): Int = base.iconHeight
+
+    /** 开始旋转；重复调用不会重启动画。 */
+    fun start() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater { start() }
+            return
+        }
+        angle = 0.0
+        if (!timer.isRunning) {
+            timer.start()
+        }
+        host?.repaint()
+    }
+
+    /** 停止旋转并回到初始角度。 */
+    fun stop() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            SwingUtilities.invokeLater { stop() }
+            return
+        }
+        timer.stop()
+        angle = 0.0
+        host?.repaint()
+    }
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        host = c
+        if (!timer.isRunning) {
+            base.paintIcon(c, g, x, y)
+            return
+        }
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.rotate(angle, x + iconWidth / 2.0, y + iconHeight / 2.0)
+            base.paintIcon(c, g2, x, y)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private companion object {
+        /** 约 60fps 的刷新间隔。 */
+        private const val ROTATION_FRAME_MS = 60
+
+        /** 每帧旋转 30°，约 720ms 转一圈。 */
+        private const val ROTATION_STEP = Math.PI / 6
+    }
 }
 
 /** 搜索词在节点文本中的命中区间，大小写不敏感，供树渲染分段高亮。 */

@@ -18,6 +18,7 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultJsonModel
@@ -519,8 +520,11 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
     }
 
     fun `test long expression keeps one visible line in the input`() {
-        val longExpression =
+        // 重复多段，确保远超输入框宽度：不同字体/DPI 下单段可能刚好放得下，
+        // 那样“超宽”前置条件不成立，测试就测不到横向滚动行为
+        val segment =
             "province + city + '（' + adcode + '）' + weather + ' ' + wind_power + '，' + temperature + '℃'"
+        val longExpression = (1..4).joinToString(" + ") { segment }
         val view = createView(FakeEvaluator())
         try {
             showJson(view)
@@ -536,7 +540,10 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
                 val editor = view.expressionEditorForTest() ?: error("输入框编辑器未创建")
                 val scrollPane = (editor as EditorEx).scrollPane
                 assertTrue(
-                    "长表达式应超出输入框宽度，测试场景必须触发横向滚动",
+                    "长表达式应超出输入框宽度，测试场景必须触发横向滚动：" +
+                        "content=${editor.contentComponent.preferredSize.width}, " +
+                        "viewport=${scrollPane.viewport.width}, " +
+                        "editor=${editor.component.size}, chars=${editor.document.textLength}",
                     editor.contentComponent.preferredSize.width > scrollPane.viewport.width
                 )
                 assertFalse(
@@ -555,28 +562,6 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test truncated body is marked on the kind label`() {
-        val view = createView(FakeEvaluator())
-        try {
-            ApplicationManager.getApplication().invokeAndWait {
-                view.showSuccess(
-                    "java.lang.String",
-                    "text",
-                    "<!DOCTYPE html><html><head><style></style></head></html>",
-                    5,
-                    truncated = true
-                )
-                assertTrue("HTML 结果应提供预览", view.htmlPreviewAvailableForTest())
-                assertTrue(view.kindTextForTest(), view.kindTextForTest().contains("已截断"))
-            }
-            ApplicationManager.getApplication().invokeAndWait {
-                view.showSuccess("java.lang.String", "text", "ok", 1)
-                assertEquals("未截断的结果不带标记", "Txt", view.kindTextForTest())
-            }
-        } finally {
-            disposeView(view)
-        }
-    }
 
     fun `test failed expression keeps input and reports error in dialog`() {
         val evaluator = FakeEvaluator(
@@ -1382,6 +1367,68 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         val presentation = LookupElementPresentation()
         renderElement(presentation)
         return presentation.typeText ?: ""
+    }
+
+    /** 超过展示阈值只换渲染载体：类型标签与表格/格式化/SpEL 入口保持不变。 */
+    fun `test oversized body renders plain text and keeps tools`() {
+        val view = createView(FakeEvaluator())
+        try {
+            val body = """{"v":"${"x".repeat(DebugRenderLimits.MAX_RENDERED_CHARS + 1)}"}"""
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("java.lang.String", "json", body, 1)
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue("超大正文应走纯文本渲染", view.rawDisplayForTest())
+                assertFalse("纯文本渲染不进入 JSON 编辑器", view.jsonModeForTest())
+                assertTrue("超大正文仍保留表格入口", view.tableAvailableForTest())
+                assertTrue("超大正文仍保留格式化入口", view.formatAvailableForTest())
+                assertTrue("超大正文仍保留 SpEL 入口", view.expressionToggleVisibleForTest())
+                assertFalse("表达式栏默认收起", view.expressionBarVisibleForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    /** 纯文本渲染下点击 Format Result：格式化并升级为完整编辑器渲染。 */
+    fun `test format upgrades oversized body to full rendering`() {
+        val view = createView(FakeEvaluator())
+        try {
+            val body = """{"v":"${"x".repeat(DebugRenderLimits.MAX_RENDERED_CHARS + 1)}"}"""
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("java.lang.String", "json", body, 1)
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                assertTrue("初始应为纯文本渲染", view.rawDisplayForTest())
+                assertTrue("格式化入口可用", view.formatAvailableForTest())
+                view.formatResultForTest()
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                assertFalse("格式化后应升级为完整渲染", view.rawDisplayForTest())
+                assertTrue("格式化后进入 JSON 编辑器", view.jsonModeForTest())
+                assertEquals("Json", view.kindTextForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    /** Properties 正文使用 Properties 类型与专用编辑器。 */
+    fun `test properties body renders with properties kind`() {
+        val view = createView(FakeEvaluator())
+        try {
+            val body = "db.url=jdbc:mysql://localhost/demo\ndb.user=root"
+            ApplicationManager.getApplication().invokeAndWait {
+                view.showSuccess("java.util.Properties", "text", body, 1)
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("Properties", view.kindTextForTest())
+                assertTrue("Properties 应使用专用编辑器", view.propertiesModeForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
     }
 
     private fun assertJsonEquals(expected: String, actual: String) {
