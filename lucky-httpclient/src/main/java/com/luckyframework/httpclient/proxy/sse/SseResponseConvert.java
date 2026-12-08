@@ -52,7 +52,7 @@ public class SseResponseConvert extends AbstractConditionalSelectionResponseConv
         } finally {
             listener.onClose();
         }
-        return null;
+        return listener.result(context.getContext(), response);
     }
 
     /**
