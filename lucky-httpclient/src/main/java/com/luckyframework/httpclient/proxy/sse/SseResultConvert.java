@@ -5,6 +5,8 @@ import com.luckyframework.httpclient.proxy.annotations.Async;
 import com.luckyframework.httpclient.proxy.annotations.AutoCloseResponse;
 import com.luckyframework.httpclient.proxy.annotations.ObjectGenerate;
 import com.luckyframework.httpclient.proxy.annotations.ResultConvertMeta;
+import com.luckyframework.httpclient.proxy.spel.meta.SpelAttribute;
+import com.luckyframework.httpclient.proxy.spel.meta.SpelKind;
 import com.luckyframework.threadpool.ThreadPoolFactory;
 import com.luckyframework.threadpool.ThreadPoolParam;
 import org.springframework.core.annotation.AliasFor;
@@ -34,6 +36,12 @@ import java.util.concurrent.Semaphore;
 @AutoCloseResponse(false)
 @ResultConvertMeta(convert = @ObjectGenerate(SseResponseConvert.class))
 public @interface SseResultConvert {
+
+    /**
+     * Sse 方法的计算结果
+     */
+    @SpelAttribute(kind = SpelKind.TEMPLATE)
+    String result() default "";
 
     /**
      * 异步开关，默认关闭

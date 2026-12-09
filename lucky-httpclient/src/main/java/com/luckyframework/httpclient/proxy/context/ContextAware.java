@@ -11,4 +11,11 @@ public interface ContextAware {
      * @param context {@link Context}对象
      */
     void setContext(Context context);
+
+    /**
+     * 移除{@link Context}
+     */
+    default void removeContext() {
+
+    }
 }

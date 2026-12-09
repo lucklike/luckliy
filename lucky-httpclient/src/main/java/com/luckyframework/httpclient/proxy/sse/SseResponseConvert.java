@@ -4,6 +4,7 @@ import com.luckyframework.common.StringUtils;
 import com.luckyframework.httpclient.core.meta.ContentType;
 import com.luckyframework.httpclient.core.meta.Response;
 import com.luckyframework.httpclient.proxy.context.ContextAware;
+import com.luckyframework.httpclient.proxy.context.MethodContext;
 import com.luckyframework.httpclient.proxy.convert.AbstractConditionalSelectionResponseConvert;
 import com.luckyframework.httpclient.proxy.convert.ConvertContext;
 import org.springframework.lang.NonNull;
@@ -51,9 +52,31 @@ public class SseResponseConvert extends AbstractConditionalSelectionResponseConv
             listener.onError(e);
         } finally {
             listener.onClose();
+            if (listener instanceof ContextAware) {
+                ((ContextAware) listener).removeContext();
+            }
         }
-        return listener.result(context.getContext(), response);
+        return calculateResult(context, listener, response);
     }
+
+
+    @SuppressWarnings("unchecked")
+    private <T> T calculateResult(ConvertContext context, EventListener listener, Response response) {
+        MethodContext mc = context.getContext();
+
+        Object result = listener.result(mc, response);
+        if (result != null) {
+            return (T) result;
+        }
+
+        SseResultConvert sseResultConvert = mc.getMergedAnnotationCheckParent(SseResultConvert.class);
+        if (sseResultConvert != null && StringUtils.hasText(sseResultConvert.result())) {
+            return mc.parseExpression(sseResultConvert.result());
+        }
+
+        return null;
+    }
+
 
     /**
      * 解析响应字符集，无法获取ContentType时回退到UTF-8

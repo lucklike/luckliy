@@ -20,10 +20,14 @@ import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.ui.DebugResultEditorFolding
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
+import com.luckyframework.idea.debug.ui.ParameterTab
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Dimension
+import java.awt.FlowLayout
+import java.awt.Font
 import java.awt.Point
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JEditorPane
@@ -34,7 +38,10 @@ import javax.swing.SwingConstants
 import javax.swing.text.EditorKit
 
 /**
- * 历史详情面板：顶部信息 + Arguments / Result / Script 三个只读代码页签。
+ * 历史详情面板：顶部信息 + Args / Result / Script 三个只读代码页签。
+ *
+ * Label 模式的 Args 页按参数分页展示（参数胶囊 + 当前参数的只读代码页），
+ * 与调试页的参数标签一致；Json/Form 模式仍是一整段快照。
  *
  * 代码页使用平台编辑器（只读 viewer）：语法高亮跟随文件类型，折叠区域由
  * [DebugResultEditorFolding] 按内容格式安装，可选中复制但不能编辑。
@@ -102,7 +109,7 @@ internal class DebugCallHistoryDetailPanel(
 
     private val tabs = JTabbedPane()
 
-    private val argumentsSection = CodeSection()
+    private val argumentsPage = ArgumentsPage()
     private val resultSection = CodeSection()
     private val scriptSection = CodeSection()
 
@@ -120,7 +127,7 @@ internal class DebugCallHistoryDetailPanel(
     }
 
     init {
-        tabs.addTab("Args", argumentsSection.component)
+        tabs.addTab("Args", argumentsPage.component)
         tabs.addTab("Result", resultSection.component)
         show(null)
     }
@@ -137,7 +144,7 @@ internal class DebugCallHistoryDetailPanel(
         header.caretPosition = 0
         headerScroll.viewport.viewPosition = Point(0, 0)
 
-        argumentsSection.show(argumentsCode(record), argumentsLanguage(record))
+        argumentsPage.show(record)
         resultSection.show(record.resultText, resultLanguage(record))
 
         val script = record.scriptSource?.takeIf { it.isNotBlank() }
@@ -163,32 +170,6 @@ internal class DebugCallHistoryDetailPanel(
         }
     }
 
-    /**
-     * Args 代码页内容：Label 模式的历史快照带 `参数名 (类型) [模式]` 说明行，
-     * 这里去掉说明行，只保留实际提交的代码/JSON 内容。
-     */
-    private fun argumentsCode(record: DebugCallRecord): String {
-        if (record.argumentMode != DebugCallArgumentMode.LABEL) {
-            return record.argumentsText
-        }
-        return record.argumentsText.lineSequence()
-            .filterNot { ARGUMENT_HEADER.matches(it.trim()) }
-            .joinToString("\n")
-            .trim()
-    }
-
-    private fun argumentsLanguage(record: DebugCallRecord): DebugTextFormat = when (record.argumentMode) {
-        DebugCallArgumentMode.JSON -> DebugTextFormat.JSON
-        DebugCallArgumentMode.LABEL ->
-            if (record.labelArguments.any { it.mode == DebugLabelMode.JAVA }) {
-                DebugTextFormat.JAVA
-            } else {
-                DebugTextFormatDetector.detect("", record.argumentsText)
-            }
-
-        DebugCallArgumentMode.FORM -> DebugTextFormatDetector.detect("", record.argumentsText)
-    }
-
     private fun resultLanguage(record: DebugCallRecord): DebugTextFormat =
         DebugTextFormatDetector.detect(record.resultKind.orEmpty(), record.resultText)
 
@@ -202,6 +183,221 @@ internal class DebugCallHistoryDetailPanel(
         DebugTextFormat.SQL -> FileTypeManager.getInstance().getFileTypeByExtension("sql")
         DebugTextFormat.TEXT -> PlainTextFileType.INSTANCE
     }
+
+    /**
+     * Args 页。
+     *
+     * Label 模式的历史记录为每个参数保存了独立输入，这里按调试页的参数标签
+     * 形式展示：顶部是参数胶囊（模式图标 + 参数名），下方只显示当前参数的
+     * 只读代码页，避免多段 JSON/Java 代码平铺后无法分辨归属。Json/Form 模式
+     * 仍使用整段编辑器——JSON 字段名与表单行本身已经带有参数标识。
+     */
+    private inner class ArgumentsPage {
+
+        private val parameterBar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+            isOpaque = false
+        }
+
+        /** 参数多时单行横向滚动，不换行撑高 Args 页。 */
+        private val parameterBarScroll = JBScrollPane(parameterBar).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty()
+            viewport.isOpaque = false
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+        }
+
+        /** 当前参数的类型提示：简单类型名常驻，完整类型放在 tooltip。 */
+        private val typeHint = JBLabel().apply {
+            foreground = UIUtil.getLabelDisabledForeground()
+            font = UIUtil.getLabelFont().deriveFont(
+                (UIUtil.getLabelFont().size2D - 1f).coerceAtLeast(11f)
+            )
+            border = JBUI.Borders.empty(0, JBUI.scale(8), 0, JBUI.scale(10))
+            isVisible = false
+        }
+
+        private val header = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(4, 6, 2, 0)
+            add(parameterBarScroll, BorderLayout.CENTER)
+            add(typeHint, BorderLayout.EAST)
+            isVisible = false
+        }
+
+        private val cards = JPanel(CardLayout())
+
+        /** 非 Label 模式的整段编辑器。 */
+        private val singleSection = CodeSection()
+
+        /** 参数 index → 只读代码页；切换标签时保留滚动与折叠状态。 */
+        private val parameterSections = LinkedHashMap<Int, CodeSection>()
+
+        /** 参数 index → 已写入内容的记录 id；同一条记录切回标签时不再重设文本。 */
+        private val preparedRecords = HashMap<Int, Long>()
+
+        private val parameterTabs = LinkedHashMap<Int, ParameterTab>()
+
+        private var arguments: List<DebugHistoryArgument> = emptyList()
+
+        private var shownRecordId: Long? = null
+
+        private var selectedIndex: Int? = null
+
+        val component: JComponent = JPanel(BorderLayout()).apply {
+            add(header, BorderLayout.NORTH)
+            add(cards, BorderLayout.CENTER)
+        }
+
+        init {
+            cards.add(singleSection.component, SINGLE_CARD)
+        }
+
+        fun show(record: DebugCallRecord) {
+            // 同一条记录重复展示（服务刷新、主题切换）时保留编辑器状态；
+            // 头部 HTML 由外层面板另行重绘
+            if (record.id == shownRecordId) {
+                return
+            }
+            shownRecordId = record.id
+            arguments = DebugCallHistoryArguments.labelArgumentsOf(record)
+            if (arguments.isEmpty()) {
+                showWholeArguments(record)
+            } else {
+                showParameterArguments()
+            }
+            component.revalidate()
+            component.repaint()
+        }
+
+        /** 当前显示在 Args 页上的编辑器；用于测试与文件类型查询。 */
+        fun currentField(): EditorTextField? = when {
+            arguments.isEmpty() -> singleSection.fieldForTest()
+            else -> selectedIndex?.let { parameterSections[it]?.fieldForTest() }
+        }
+
+        fun tabTitles(): List<String> = parameterTabs.values.map { it.text }
+
+        fun selectByName(name: String) {
+            parameterTabs.entries
+                .firstOrNull { (_, tab) -> tab.text == name }
+                ?.let { (index, _) -> selectParameter(index) }
+        }
+
+        fun parameterBarVisible(): Boolean = header.isVisible
+
+        fun typeHintText(): String? = typeHint.text.takeIf { typeHint.isVisible }
+
+        private fun showWholeArguments(record: DebugCallRecord) {
+            header.isVisible = false
+            parameterBar.removeAll()
+            parameterTabs.clear()
+            selectedIndex = null
+            singleSection.show(record.argumentsText, wholeArgumentsLanguage(record))
+            showCard(SINGLE_CARD)
+        }
+
+        private fun showParameterArguments() {
+            header.isVisible = true
+            parameterBar.removeAll()
+            parameterTabs.clear()
+            arguments.forEach { argument ->
+                val tab = ParameterTab(
+                    label = argument.name,
+                    font = editorFont(),
+                    onSelect = { selectParameter(argument.index) }
+                ).apply {
+                    // 模式图标只作展示：历史是只读快照，不提供模式切换
+                    modeIcon = modeIconOf(argument.mode)
+                    toolTipText = argumentTooltip(argument)
+                }
+                parameterTabs[argument.index] = tab
+                parameterBar.add(tab)
+            }
+            // 新记录里仍存在相同下标的参数时保留选中项，否则回到第一个参数
+            val index = selectedIndex?.takeIf { parameterTabs.containsKey(it) }
+                ?: arguments.first().index
+            selectParameter(index)
+            parameterBar.revalidate()
+            parameterBar.repaint()
+        }
+
+        private fun selectParameter(index: Int) {
+            val argument = arguments.firstOrNull { it.index == index } ?: return
+            selectedIndex = index
+            parameterTabs.forEach { (i, tab) -> tab.isSelected = i == index }
+            parameterBar.repaint()
+            val section = parameterSections.getOrPut(index) {
+                CodeSection().also { cards.add(it.component, parameterCardName(index)) }
+            }
+            // 只有当前记录第一次选中该参数时才写入文本，切回标签不重置滚动/折叠
+            if (preparedRecords[index] != shownRecordId) {
+                section.show(argument.text, languageOf(argument.mode))
+                preparedRecords[index] = shownRecordId ?: 0L
+            }
+            typeHint.text = simpleTypeName(argument.typeName)
+            typeHint.toolTipText = argument.typeName.orEmpty()
+            typeHint.isVisible = !argument.typeName.isNullOrBlank()
+            header.revalidate()
+            header.repaint()
+            showCard(parameterCardName(index))
+        }
+
+        private fun showCard(name: String) {
+            (cards.layout as CardLayout).show(cards, name)
+            cards.revalidate()
+            cards.repaint()
+        }
+
+        private fun wholeArgumentsLanguage(record: DebugCallRecord): DebugTextFormat =
+            when (record.argumentMode) {
+                DebugCallArgumentMode.JSON -> DebugTextFormat.JSON
+                // Label 但没有参数快照（极旧记录）时退回内容识别
+                else -> DebugTextFormatDetector.detect("", record.argumentsText)
+            }
+
+        /** 单个参数的编辑器语言由当时的传参方式决定。 */
+        private fun languageOf(mode: DebugLabelMode): DebugTextFormat = when (mode) {
+            DebugLabelMode.SIMPLE -> DebugTextFormat.TEXT
+            DebugLabelMode.JSON -> DebugTextFormat.JSON
+            DebugLabelMode.JAVA -> DebugTextFormat.JAVA
+        }
+
+        private fun modeIconOf(mode: DebugLabelMode): Icon = when (mode) {
+            DebugLabelMode.SIMPLE -> AllIcons.FileTypes.Text
+            DebugLabelMode.JSON -> JsonFileType.INSTANCE.icon ?: AllIcons.FileTypes.Text
+            DebugLabelMode.JAVA -> JavaFileType.INSTANCE.icon ?: AllIcons.FileTypes.Java
+        }
+
+        private fun argumentTooltip(argument: DebugHistoryArgument): String = buildString {
+            append(argument.name)
+            argument.typeName?.takeIf { it.isNotBlank() }?.let { append(" : ").append(it) }
+            append(" — ").append(modeLabel(argument.mode)).append(" mode")
+            append("\nRead-only snapshot of this call")
+        }
+
+        private fun modeLabel(mode: DebugLabelMode): String = when (mode) {
+            DebugLabelMode.SIMPLE -> "Simple"
+            DebugLabelMode.JSON -> "Json"
+            DebugLabelMode.JAVA -> "Java"
+        }
+
+        /** 类型提示只显示简单名，完整类型名在 tooltip 里。 */
+        private fun simpleTypeName(typeName: String?): String {
+            if (typeName.isNullOrBlank()) {
+                return ""
+            }
+            return typeName.substringAfterLast('.').substringAfterLast('$')
+        }
+
+        private fun parameterCardName(index: Int): String = "$PARAMETER_CARD_PREFIX$index"
+    }
+
+    /** 参数标签与编辑器使用与调试页一致的编辑器字体。 */
+    private fun editorFont(): Font = runCatching {
+        val scheme = EditorColorsManager.getInstance().globalScheme
+        Font(scheme.editorFontName, Font.PLAIN, scheme.editorFontSize)
+    }.getOrDefault(UIUtil.getLabelFont())
 
     /** 单个代码页：文件类型随内容格式变化时重建只读编辑器。 */
     private inner class CodeSection {
@@ -283,8 +479,20 @@ internal class DebugCallHistoryDetailPanel(
     internal fun viewerForTest(tabTitle: String): Boolean? =
         fieldForTest(tabTitle)?.isViewer
 
+    /** Label 模式参数胶囊的标题（参数名）；非 Label 模式为空。 */
+    internal fun argumentTabTitlesForTest(): List<String> = argumentsPage.tabTitles()
+
+    /** 切换到指定参数名对应的标签页。 */
+    internal fun selectArgumentTabForTest(name: String) = argumentsPage.selectByName(name)
+
+    /** Args 页是否显示了参数标签栏。 */
+    internal fun argumentTabBarVisibleForTest(): Boolean = argumentsPage.parameterBarVisible()
+
+    /** 当前参数的类型提示（简单类型名）；无类型时返回 null。 */
+    internal fun argumentTypeHintForTest(): String? = argumentsPage.typeHintText()
+
     private fun fieldForTest(tabTitle: String): EditorTextField? = when (tabTitle) {
-        "Args" -> argumentsSection.fieldForTest()
+        "Args" -> argumentsPage.currentField()
         "Result" -> resultSection.fieldForTest()
         "Script" -> scriptSection.fieldForTest()
         else -> null
@@ -293,8 +501,8 @@ internal class DebugCallHistoryDetailPanel(
     private companion object {
         private const val EMPTY_CARD = "empty"
         private const val DETAIL_CARD = "detail"
-
-        /** Label 模式的参数说明行：`page (java.lang.String) [JAVA]`。 */
-        private val ARGUMENT_HEADER = Regex(""".+ \(.+\) \[(?:SIMPLE|JSON|JAVA)]""")
+        /** 非 Label 模式整段编辑器在 Args 卡片中的名字。 */
+        private const val SINGLE_CARD = "arguments"
+        private const val PARAMETER_CARD_PREFIX = "argument:"
     }
 }

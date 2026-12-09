@@ -45,6 +45,8 @@ class DebugCallHistoryService(private val project: Project) :
         var className: String = ""
         var methodName: String = ""
         var parameterTypes: MutableList<String> = ArrayList()
+        /** 参数名，顺序与 [parameterTypes] 一致；旧版本历史没有该字段。 */
+        var parameterNames: MutableList<String> = ArrayList()
         var httpMethod: String? = null
         var requestPath: String? = null
         /** 组件级地址前缀；旧版本历史没有该字段，读取后为 null。 */
@@ -221,6 +223,7 @@ class DebugCallHistoryService(private val project: Project) :
         className = this@toPersisted.className
         methodName = this@toPersisted.methodName
         parameterTypes = this@toPersisted.parameterTypes.toMutableList()
+        parameterNames = this@toPersisted.parameterNames.toMutableList()
         httpMethod = this@toPersisted.httpMethod
         requestPath = this@toPersisted.requestPath
         baseUrl = this@toPersisted.baseUrl
@@ -255,6 +258,7 @@ class DebugCallHistoryService(private val project: Project) :
         className = className,
         methodName = methodName,
         parameterTypes = parameterTypes.toList(),
+        parameterNames = parameterNames.toList(),
         httpMethod = httpMethod,
         requestPath = requestPath,
         baseUrl = baseUrl,

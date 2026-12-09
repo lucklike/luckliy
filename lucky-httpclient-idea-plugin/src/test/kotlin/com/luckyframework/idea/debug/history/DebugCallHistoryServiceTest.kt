@@ -162,7 +162,7 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
                     DebugLabelInput(0, DebugLabelMode.SIMPLE, "42"),
                     DebugLabelInput(1, DebugLabelMode.JAVA, "return new Demo();")
                 )
-            )
+            ).copy(parameterNames = listOf("id", "handler"))
         )
 
         val restored = DebugCallHistoryService(project)
@@ -176,6 +176,8 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
             records[0].labelArguments.map { it.mode }
         )
         assertEquals("return new Demo();", records[0].labelArguments[1].text)
+        // 参数名随记录持久化，历史详情才能按参数分页展示 Args
+        assertEquals(listOf("id", "handler"), records[0].parameterNames)
     }
 
     fun testUpdateTagPersistsAndNotifies() {

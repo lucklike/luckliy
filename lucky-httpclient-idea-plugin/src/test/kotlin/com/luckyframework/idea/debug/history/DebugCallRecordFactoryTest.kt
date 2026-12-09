@@ -84,6 +84,8 @@ class DebugCallRecordFactoryTest {
         )
         assertTrue(record.resultText.contains("void"))
         assertEquals(DebugCallArgumentMode.LABEL, record.argumentMode)
+        // 参数名随快照保存，历史详情按参数分页展示时直接使用
+        assertEquals(listOf("id", "request"), record.parameterNames)
         assertEquals(
             listOf(DebugLabelMode.SIMPLE, DebugLabelMode.JSON),
             record.labelArguments.map { it.mode }

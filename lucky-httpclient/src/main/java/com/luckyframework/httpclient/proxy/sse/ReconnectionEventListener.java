@@ -12,11 +12,11 @@ public abstract class ReconnectionEventListener implements EventListener, Contex
     /**
      * 方法上下文
      */
-    private MethodContext context;
+    private final ThreadLocal<MethodContext> context = new ThreadLocal<>();
 
     @Override
     public void setContext(Context context) {
-        this.context = (MethodContext) context;
+        this.context.set((MethodContext) context);
     }
 
     /**
@@ -25,14 +25,14 @@ public abstract class ReconnectionEventListener implements EventListener, Contex
      * @return 方法上下文
      */
     public MethodContext getContext() {
-        return context;
+        return context.get();
     }
 
     /**
      * 执行重新连接
      */
     public void reconnection() {
-        context.invokeCurrentMethod();
+        getContext().invokeCurrentMethod();
     }
 
     /**
@@ -50,7 +50,7 @@ public abstract class ReconnectionEventListener implements EventListener, Contex
      * 异步重连
      */
     public void asyncReconnection() {
-        context.getAsyncTaskExecutor().execute(this::reconnection);
+        getContext().getAsyncTaskExecutor().execute(this::reconnection);
     }
 
     /**
@@ -59,6 +59,6 @@ public abstract class ReconnectionEventListener implements EventListener, Contex
      * @param runBefore 运行之前需要执行的逻辑
      */
     public void asyncReconnection(Runnable runBefore) {
-        context.getAsyncTaskExecutor().execute(() -> reconnection(runBefore));
+        getContext().getAsyncTaskExecutor().execute(() -> reconnection(runBefore));
     }
 }

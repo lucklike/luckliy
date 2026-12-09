@@ -34,6 +34,10 @@ import java.util.concurrent.Executors;
 @Combination({SseResultConvert.class, Timeout.class})
 public @interface Sse {
 
+
+    @AliasFor(annotation = SseResultConvert.class, attribute = "result")
+    String result() default "";
+
     /**
      * 异步开关，默认关闭
      */

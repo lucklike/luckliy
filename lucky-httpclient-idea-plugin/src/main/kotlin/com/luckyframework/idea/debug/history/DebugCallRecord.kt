@@ -36,7 +36,8 @@ data class DebugCallTag(
  * 原始输入：前者供列表/详情渲染，后者（[argumentMode]、[formValues]、
  * [jsonArguments]、[labelArguments]、[scriptSource]）用于重新打开方法时
  * 把参数和脚本带回调试页。所有文本都按上限截断。
- * [parameterTypes] 用于从历史记录反查 PSI 方法时区分重载。
+ * [parameterTypes] 用于从历史记录反查 PSI 方法时区分重载，
+ * [parameterNames] 用于详情页按参数分页展示 Args。
  */
 data class DebugCallRecord(
     val id: Long,
@@ -45,6 +46,8 @@ data class DebugCallRecord(
     val className: String,
     val methodName: String,
     val parameterTypes: List<String>,
+    /** 参数名，顺序与 [parameterTypes] 一致；历史详情据此按参数分页展示 Args。 */
+    val parameterNames: List<String> = emptyList(),
     val httpMethod: String?,
     val requestPath: String?,
     /** 组件级地址前缀（类注解 url / YAML baseUrl）；用于还原完整请求地址。 */
@@ -232,6 +235,7 @@ object DebugCallRecordFactory {
             className = target.className,
             methodName = target.methodName,
             parameterTypes = target.parameterTypes,
+            parameterNames = target.parameters.map { it.name },
             httpMethod = target.httpMethod,
             requestPath = target.requestPath,
             // 保存 baseUrl，历史详情可以还原完整地址（旧记录没有该字段）

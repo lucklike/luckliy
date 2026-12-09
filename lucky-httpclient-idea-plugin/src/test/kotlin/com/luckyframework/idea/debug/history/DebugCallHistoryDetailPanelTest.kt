@@ -65,34 +65,87 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun testLabelArgumentsHideParameterHeaderLines() {
+    fun testLabelArgumentsShowOneTabPerParameter() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
             panel.show(labelRecord())
 
-            val text = panel.editorTextForTest("Args")
-            assertTrue(text != null)
-            // 参数说明行（名称/类型/模式）不再出现在 Args 代码页
-            assertFalse(text!!.contains("[JAVA]"))
-            assertFalse(text.contains("page (io.github.lucklike"))
-            // 实际提交的代码保留
-            assertTrue(text.contains("public class LuckyDebugArg0"))
+            // 每个方法参数一枚胶囊，参数名而不是平铺的代码块
+            assertEquals(listOf("request", "handler"), panel.argumentTabTitlesForTest())
+            assertTrue(panel.argumentTabBarVisibleForTest())
+            // 默认展示第一个参数：JSON 值 + 简单类型名提示
+            assertEquals("JSON", panel.fileTypeNameForTest("Args"))
+            assertTrue(panel.editorTextForTest("Args")!!.contains("\"id\""))
+            assertEquals("MockRequest", panel.argumentTypeHintForTest())
+
+            // 切到第二个参数：只显示它自己的 Java 代码，不再混入上一个参数
+            panel.selectArgumentTabForTest("handler")
+            assertEquals("JAVA", panel.fileTypeNameForTest("Args"))
+            assertEquals("public class LuckyDebugArg1 { ... }", panel.editorTextForTest("Args"))
+            assertEquals("ResultHandler", panel.argumentTypeHintForTest())
+        }
+    }
+
+    fun testLabelArgumentsOfDifferentModesUseTheirOwnEditors() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(labelRecord())
+            val first = panel.editorTextForTest("Args")
+
+            panel.selectArgumentTabForTest("handler")
+            val second = panel.editorTextForTest("Args")
+
+            // 两个参数各用独立的只读编辑器，内容不会拼在同一页
+            assertFalse(first == second)
+            assertFalse(second!!.contains("\"id\""))
+            assertEquals(true, panel.viewerForTest("Args"))
+        }
+    }
+
+    fun testLegacyLabelRecordRecoversParameterNamesFromArgumentsSnapshot() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            // 旧版本历史没有 parameterNames/parameterTypes，只能从快照说明行还原
+            panel.show(
+                labelRecord().copy(
+                    parameterNames = emptyList(),
+                    parameterTypes = emptyList()
+                )
+            )
+
+            assertEquals(listOf("request", "handler"), panel.argumentTabTitlesForTest())
+            assertEquals("MockRequest", panel.argumentTypeHintForTest())
+        }
+    }
+
+    fun testJsonArgumentsUseSingleEditorWithoutParameterTabs() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(record())
+
+            assertFalse(panel.argumentTabBarVisibleForTest())
+            assertTrue(panel.argumentTabTitlesForTest().isEmpty())
+            assertEquals("JSON", panel.fileTypeNameForTest("Args"))
         }
     }
 
     private fun labelRecord(): DebugCallRecord = record().copy(
         argumentMode = DebugCallArgumentMode.LABEL,
+        parameterTypes = listOf(
+            "io.github.demo.MockRequest",
+            "com.luckyframework.httpclient.proxy.handle.ResultHandler"
+        ),
+        parameterNames = listOf("request", "handler"),
         labelArguments = listOf(
-            DebugLabelInput(0, DebugLabelMode.JAVA, "public class LuckyDebugArg0 { ... }")
+            DebugLabelInput(0, DebugLabelMode.JSON, """{"id": "1"}"""),
+            DebugLabelInput(1, DebugLabelMode.JAVA, "public class LuckyDebugArg1 { ... }")
         ),
         argumentsText = """
-            page (io.github.lucklike.httpclient.dbclient.sql.page.Page) [JAVA]
-            // Return a Page instance from create().
-            public class LuckyDebugArg0 {
-                public static Page create() throws Throwable {
-                    return Page.of(1, 40);
-                }
-            }
+            request (io.github.demo.MockRequest) [JSON]
+            {"id": "1"}
+
+            handler (com.luckyframework.httpclient.proxy.handle.ResultHandler) [JAVA]
+            public class LuckyDebugArg1 { ... }
         """.trimIndent()
     )
 
