@@ -7,12 +7,16 @@ import com.google.gson.JsonObject
  *
  * 接口与抽象类无法用 JSON 实例化，Label 模式给用户一份可编译的类骨架：
  * 用户只需在 `create()` 里返回目标类型实例，launcher 编译并调用该方法。
- * 骨架不带任何框架专用模板，EventListener 等类型由用户自己实现。
+ * 骨架类标注 @Component：launcher 用 Spring 容器创建实例，`@Autowired`/`@Value`
+ * 字段可直接注入容器中的对象。EventListener 等类型仍由用户自己实现。
  */
 object DebugCodeArguments {
 
     /** 生成类的固定前缀：与参数 index 组合，保证同一方法内唯一。 */
     internal const val CLASS_PREFIX = "LuckyDebugArg"
+
+    /** 骨架类的 Spring 注解：launcher 按它决定用容器创建实例并注入依赖。 */
+    internal const val COMPONENT_IMPORT = "org.springframework.stereotype.Component"
 
     private val PACKAGE_PATTERN = Regex("""(?m)^\s*package\s+([\w.]+)\s*;""")
 
@@ -32,21 +36,20 @@ object DebugCodeArguments {
      * 返回类型按 [DebugParameter.genericTypeName] 展开泛型实参，否则用户实现的
      * `ResultHandler<Response>` 之类方法签名会退化成裸类型。类型名用简单名 + import；
      * 默认包的类型无法被 import，class 骨架与目标类型处于同一包，保持简单名即可。
+     * 骨架固定标注 @Component，`create()` 为实例方法，注入字段可直接使用。
      */
     fun skeleton(parameter: DebugParameter): String {
         val className = classNameOf(parameter.index)
         val returnType = renderType(parameter.genericTypeName)
         val simpleName = parameter.simpleTypeName
         return buildString {
-            append("// Return a ").append(parameter.typeName).append(" instance from create().\n")
-            append("// This code is compiled and run inside the debug launcher.\n")
-            val imports = returnType.imports.sorted()
-            if (imports.isNotEmpty()) {
-                imports.forEach { append("import ").append(it).append(";\n") }
-                append('\n')
-            }
+            append("// Return the parameter value from create(); the launcher runs this class as a Spring bean.\n")
+            val imports = (returnType.imports + COMPONENT_IMPORT).sorted()
+            imports.forEach { append("import ").append(it).append(";\n") }
+            append('\n')
+            append("@Component\n")
             append("public class ").append(className).append(" {\n")
-            append("    public static ").append(returnType.text).append(" create() throws Throwable {\n")
+            append("    public ").append(returnType.text).append(" create() throws Throwable {\n")
             val defaultValue = defaultValueOf(parameter.typeName)
             // 引用类型只能由用户构造实例；基本类型给合法字面量，骨架直接可编译
             if (defaultValue == "null") {

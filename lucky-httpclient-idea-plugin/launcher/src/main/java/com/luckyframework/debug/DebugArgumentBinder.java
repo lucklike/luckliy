@@ -37,7 +37,12 @@ import java.util.Set;
  */
 final class DebugArgumentBinder {
 
+    private final DebugContainer container;
     private final ObjectMapper mapper = DebugJson.MAPPER;
+
+    DebugArgumentBinder(DebugContainer container) {
+        this.container = container;
+    }
 
     Object[] bind(JsonNode arguments, Type[] types) throws DebugException {
         if (arguments == null || !arguments.isArray()) {
@@ -79,7 +84,8 @@ final class DebugArgumentBinder {
         Class<?> raw = rawClass(type);
         if ("java".equals(kind)) {
             // Label 模式手写的 Java 代码：编译并调用 create() 得到接口/抽象类实例
-            return DebugCodeArgumentCompiler.create(DebugJson.text(node, "source", ""), raw);
+            return DebugCodeArgumentCompiler.create(
+                    DebugJson.text(node, "source", ""), raw, container.applicationContext());
         }
         if ("string".equals(kind)) {
             return DebugJson.text(node, "value", "");

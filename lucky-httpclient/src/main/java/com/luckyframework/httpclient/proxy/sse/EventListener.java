@@ -52,16 +52,4 @@ public interface EventListener {
     default void onClose() {
 
     }
-
-    /**
-     * 方法返回值
-     *
-     * @param mc       方法上下文
-     * @param response 响应对象
-     * @param <T>      方法返回值类型
-     * @return 方法返回值
-     */
-    default <T> T result(MethodContext mc, Response response) {
-        return null;
-    }
 }

@@ -6,6 +6,8 @@ package com.luckyframework.idea.debug.invoke
  * 脚本在 launcher 进程内编译执行，能直接拿到方法返回的原生对象：
  * 骨架参数使用方法声明的真实泛型返回类型（如 `Future<String>`），
  * 用户不需要强转即可调用 get()、orElse()、collectList() 等。
+ * 骨架类标注 @Component，`handle` 为实例方法：launcher 用 Spring 容器
+ * 创建脚本实例，`@Autowired`/`@Value` 字段可直接注入容器中的对象。
  * 入口方法名固定为 `handle`，返回 `Object`；脚本返回值就是 Result 展示的结果。
  */
 object DebugResultScript {
@@ -24,17 +26,13 @@ object DebugResultScript {
             ?: "java.lang.Object"
         val rendered = DebugCodeArguments.renderType(resultType)
         return buildString {
-            append("// This code is compiled and run inside the debug launcher after the method returns.\n")
-            append("// `result` is the raw method return value; return the value Result should display.\n")
-            append("// void methods receive null. Files written here are local to the launcher process.\n")
-            append("// Blocking work needs its own timeout: the invoke RPC times out after 60 seconds.\n")
-            val imports = rendered.imports.sorted()
-            if (imports.isNotEmpty()) {
-                imports.forEach { append("import ").append(it).append(";\n") }
-                append('\n')
-            }
+            append("// Return the value Result should display; result is the raw method return value (null for void).\n")
+            val imports = (rendered.imports + DebugCodeArguments.COMPONENT_IMPORT).sorted()
+            imports.forEach { append("import ").append(it).append(";\n") }
+            append('\n')
+            append("@Component\n")
             append("public class ").append(CLASS_NAME).append(" {\n")
-            append("    public static Object handle(").append(rendered.text)
+            append("    public Object handle(").append(rendered.text)
                 .append(" result) throws Throwable {\n")
             append("        return result;\n")
             append("    }\n")

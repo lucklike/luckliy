@@ -10,6 +10,7 @@ import com.intellij.json.editor.folding.JsonFoldingBuilder
 import com.intellij.json.psi.JsonFile
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionToolbar
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -59,6 +60,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.scale.JBUIScale
 import com.intellij.util.Alarm
 import com.intellij.util.IconUtil
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -73,6 +75,8 @@ import com.luckyframework.idea.debug.invoke.DebugArgumentCodec
 import com.luckyframework.idea.debug.invoke.DebugCallExecutor
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugCodeArguments
+import com.luckyframework.idea.debug.invoke.DebugCodeSkeletonBody
+import com.luckyframework.idea.debug.invoke.DebugCodeSkeletonValidator
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonPsiCopySupport
 import com.luckyframework.idea.debug.invoke.DebugJsonSyntax
@@ -870,7 +874,7 @@ class DebugNavigatorPanel(
             )
             .apply { setTargetComponent(editor) }
 
-        fun update() = toolbar.updateActionsAsync()
+        fun update() = toolbar.updateActionsIfMounted()
 
         /** 按开关重建字段行尾注释；编辑器尚未创建时跳过。 */
         fun refreshComments(target: Editor? = editor.getEditor(false)) {
@@ -1052,7 +1056,7 @@ class DebugNavigatorPanel(
         /** 编辑器卡片：切换模式时只切换显示。 */
         private val cards = JPanel(CardLayout())
 
-        /** JSON 模式的工具栏槽位；Simple/Java 模式隐藏。 */
+        /** 右侧图标槽位：JSON 显示完整工具栏，Java 只显示重置按钮，Simple 隐藏。 */
         private val toolbarSlot = JPanel(BorderLayout()).apply {
             isOpaque = false
             isVisible = false
@@ -1073,13 +1077,87 @@ class DebugNavigatorPanel(
         /** 当前 Simple 编辑器的错误描边；切换模式/错误消失时清理。 */
         private var editorHighlight: ErrorHighlight? = null
 
-        /** 页主体：当前模式的编辑器 + JSON 模式时的右侧工具栏；模式入口在参数标签上。 */
+        /** 页主体：当前模式的编辑器 + 右侧图标槽位；模式入口在参数标签上。 */
         val component: JPanel = JPanel(BorderLayout()).apply {
             isOpaque = false
             add(cards, BorderLayout.CENTER)
             add(toolbarSlot, BorderLayout.EAST)
             add(errorLabel, BorderLayout.SOUTH)
         }
+
+        /** Java 代码的骨架提示：错误直接标在代码区域（波浪线 + 行尾红字）。 */
+        private var javaSkeletonHints: SkeletonErrorHints? = null
+
+        /** Java 模式的重置动作：丢弃修改，强制恢复按参数生成的原始模板。 */
+        private val javaResetAction = object : AnAction(
+            "Reset Code",
+            "Restore the Java template generated for this parameter",
+            AllIcons.Actions.Rollback
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) = restoreJavaTemplate()
+
+            override fun update(e: AnActionEvent) {
+                val editor = editors[DebugLabelMode.JAVA]
+                if (editor == null) {
+                    e.presentation.isEnabled = false
+                    return
+                }
+                // 与原始模板一致时没有可重置的内容
+                e.presentation.isEnabled = editor.text != DebugCodeArguments.skeleton(parameter)
+            }
+        }
+
+        /** Java 模式的历史按钮：列出该参数 Java 代码的历史版本并与当前代码对比。 */
+        private val javaHistoryAction = object : AnAction(
+            "Code History",
+            "Compare the current Java code with earlier versions",
+            AllIcons.Vcs.History
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) {
+                showCodeHistory(
+                    anchor = e.inputEvent?.component ?: component,
+                    title = "Java Code History — ${parameter.name}",
+                    key = javaHistoryKey(parameter.index),
+                    // Diff 右侧直接包装当前编辑器文档：对比窗口里改的就是这段代码
+                    currentDocument = { editors[DebugLabelMode.JAVA]?.document }
+                )
+            }
+        }
+
+        /** Java 模式的帮助按钮：完整说明骨架约定与示例代码。 */
+        private val javaHelpAction = object : AnAction(
+            "Code Help",
+            "Show how to write and extend the Java argument code",
+            AllIcons.Actions.Help
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) {
+                DebugCodeHelp.show(
+                    project,
+                    e.inputEvent?.component ?: component,
+                    "Java Argument Code Help",
+                    DebugCodeHelp.argumentBody(parameter)
+                )
+            }
+        }
+
+        /** Java 模式的重置/历史/帮助按钮：竖排在编辑器右侧，与 JSON/Logs 的图标栏一致。 */
+        private val javaToolbar = ActionManager.getInstance()
+            .createActionToolbar(
+                "LuckyHttpClient.DebugArgumentJava${parameter.index}",
+                DefaultActionGroup().apply {
+                    add(javaResetAction)
+                    add(javaHistoryAction)
+                    add(javaHelpAction)
+                },
+                false
+            )
+            .apply { setTargetComponent(component) }
 
         /** 当前模式显示的编辑器。 */
         val currentEditor: LabelEditor get() = editors.getValue(mode)
@@ -1090,8 +1168,8 @@ class DebugNavigatorPanel(
         init {
             ensureEditor(mode, initialLabelTextOf(parameter, mode))
             (cards.layout as CardLayout).show(cards, mode.name)
-            // 默认模式就是 JSON 时，工具栏随页面一起出现
-            toolbarSlot.isVisible = mode == DebugLabelMode.JSON
+            // 默认模式可能是 JSON/Java，右侧图标随模式一起出现
+            updateToolbarSlot()
         }
 
         /** 切换传参方式：保留各模式已编辑的内容，首次进入时按来源模式转换。 */
@@ -1102,9 +1180,13 @@ class DebugNavigatorPanel(
             val previous = mode
             val previousText = editors[previous]?.text.orEmpty()
             mode = newMode
+            if (previous == DebugLabelMode.JAVA && newMode != DebugLabelMode.JAVA) {
+                // 切出 Java 后代码区不可见，骨架波浪线随编辑器一起移除
+                javaSkeletonHints?.clear()
+            }
             ensureEditor(newMode, migratedText(previous, previousText, newMode))
             (cards.layout as CardLayout).show(cards, newMode.name)
-            toolbarSlot.isVisible = newMode == DebugLabelMode.JSON
+            updateToolbarSlot()
             // 模式入口在参数标签上：图标与提示跟随当前模式
             labelTabs[parameter.index]?.apply {
                 modeIcon = labelModeIconOf(newMode)
@@ -1167,7 +1249,72 @@ class DebugNavigatorPanel(
             actions.refreshComments(editors[DebugLabelMode.JSON]?.currentEditor(true))
         }
 
-        fun updateToolbar() = jsonEditorActions?.update()
+        fun updateToolbar() {
+            jsonEditorActions?.update()
+            javaToolbar.updateActionsIfMounted()
+        }
+
+        /** 右侧图标随模式切换：JSON 工具栏 → Java 重置按钮 → Simple 隐藏。 */
+        private fun updateToolbarSlot() {
+            toolbarSlot.removeAll()
+            val content = when (mode) {
+                DebugLabelMode.JSON -> jsonEditorActions?.toolbar?.component
+                DebugLabelMode.JAVA -> javaToolbar.component
+                DebugLabelMode.SIMPLE -> null
+            }
+            if (content != null) {
+                toolbarSlot.add(content, BorderLayout.CENTER)
+            }
+            toolbarSlot.isVisible = content != null
+            toolbarSlot.revalidate()
+            toolbarSlot.repaint()
+        }
+
+        /** 右侧重置按钮：丢弃所有修改，强制把 Java 代码恢复为原始模板。 */
+        private fun restoreJavaTemplate() {
+            val editor = editors[DebugLabelMode.JAVA] ?: return
+            val template = DebugCodeArguments.skeleton(parameter)
+            if (editor.text == template) {
+                return
+            }
+            // 重置前的编辑先落库；模板版本作为独立快照保留，不参与后续编辑的合并
+            val key = javaHistoryKey(parameter.index)
+            flushCodeHistory()
+            codeHistoryStore.record(key, template, pinned = true)
+            pendingCodeHistory.remove(key)
+            WriteCommandAction.runWriteCommandAction(project) {
+                editor.document.setText(template)
+            }
+            editor.currentEditor(false)?.caretModel?.moveToOffset(0)
+            updateToolbar()
+            refreshValidation()
+        }
+
+        /**
+         * 行尾提示的 Restore 链接：只修骨架结构。
+         *
+         * 类声明、@Component 与入口方法签名恢复为模板；方法体、import 区与
+         * 用户添加的其它成员都保留，重置前的内容仍在撤销栈里。
+         */
+        private fun repairJavaSkeleton() {
+            val editor = editors[DebugLabelMode.JAVA] ?: return
+            val template = DebugCodeArguments.skeleton(parameter)
+            val restored = DebugCodeSkeletonBody.merge(template, editor.text)
+            if (editor.text == restored) {
+                return
+            }
+            // 重置前的编辑先落库；骨架版本作为独立快照保留，不参与后续编辑的合并
+            val key = javaHistoryKey(parameter.index)
+            flushCodeHistory()
+            codeHistoryStore.record(key, restored, pinned = true)
+            pendingCodeHistory.remove(key)
+            WriteCommandAction.runWriteCommandAction(project) {
+                editor.document.setText(restored)
+            }
+            editor.currentEditor(false)?.caretModel?.moveToOffset(0)
+            updateToolbar()
+            refreshValidation()
+        }
 
         fun setSoftWraps(value: Boolean) {
             editors.values.forEach { it.setSoftWraps(value) }
@@ -1176,8 +1323,8 @@ class DebugNavigatorPanel(
         /**
          * 当前模式的实时校验。
          *
-         * Simple 用输入框红边 + 下方红字；JSON 用编辑器行尾的红色 inlay；
-         * Java 代码无法在插件进程执行，执行期交给编译/反射报错。
+         * Simple 用输入框红边 + 下方红字；JSON 与 Java 都在编辑器内
+         * 画错误（波浪线 + 行尾红字）。
          */
         fun refreshValidation() {
             when (mode) {
@@ -1196,8 +1343,12 @@ class DebugNavigatorPanel(
                 }
 
                 DebugLabelMode.JAVA -> {
+                    // 骨架错误直接标在代码区域；执行前会再次拦截，避免编译错误进后台
                     showPageError(null)
                     refreshJsonHints(emptyList())
+                    refreshSkeletonHints()
+                    // 骨架文本变化会改变重置按钮的可用状态
+                    javaToolbar.updateActionsIfMounted()
                 }
             }
         }
@@ -1219,7 +1370,9 @@ class DebugNavigatorPanel(
                     }
                 }
 
-                DebugLabelMode.JAVA -> emptyList()
+                DebugLabelMode.JAVA ->
+                    DebugCodeSkeletonValidator.validateArgument(parameter.index, currentText)
+                        .map { "${parameter.name}：$it" }
             }
         }
 
@@ -1240,6 +1393,28 @@ class DebugNavigatorPanel(
                 DebugParameterValidator.validateJsonValueText(currentText, parameter)
             }
 
+        /**
+         * Java 骨架错误直接标在代码区域：出错 token 红色波浪线，行尾红字。
+         *
+         * 编辑器未创建（回退纯文本）时跳过；错误位置来自文本级校验，
+         * 偏移与原文一一对应。
+         */
+        private fun refreshSkeletonHints() {
+            val editor = editors[DebugLabelMode.JAVA]?.currentEditor(false)
+            if (editor == null || editor.isDisposed) {
+                javaSkeletonHints?.clear()
+                javaSkeletonHints = null
+                return
+            }
+            val hints = javaSkeletonHints?.takeIf { it.editor === editor }
+                ?: SkeletonErrorHints(editor) { repairJavaSkeleton() }.also { javaSkeletonHints = it }
+            val text = editors[DebugLabelMode.JAVA]?.text.orEmpty()
+            hints.refresh(
+                if (text.isBlank()) emptyList()
+                else DebugCodeSkeletonValidator.argumentIssues(parameter.index, text)
+            )
+        }
+
         /** JSON 页的 inlay 由页面对应的虚拟文件定位；编辑器未创建时直接跳过。 */
         private fun refreshJsonHints(issues: List<DebugParameterValidator.Issue>) {
             val editor = editors[DebugLabelMode.JSON]?.currentEditor(false) ?: return
@@ -1251,6 +1426,10 @@ class DebugNavigatorPanel(
             validationHintsFor(editor) { labelPsiFiles[parameter.index] }.refresh(relative)
         }
 
+        /**
+         * 页底错误红字：仅 Simple 模式使用（输入框红框 + 下方红字）；
+         * JSON 与 Java 的提示都画在编辑器内。
+         */
         private fun showPageError(message: String?) {
             if (message == null || mode != DebugLabelMode.SIMPLE) {
                 editorHighlight?.set(false)
@@ -1262,9 +1441,11 @@ class DebugNavigatorPanel(
                 }
                 return
             }
-            if (editorHighlight == null) {
-                editorHighlight = ErrorHighlight(currentEditor.component)
-                editorHighlight?.set(true)
+            if (mode == DebugLabelMode.SIMPLE) {
+                if (editorHighlight == null) {
+                    editorHighlight = ErrorHighlight(currentEditor.component)
+                    editorHighlight?.set(true)
+                }
             }
             if (errorLabel.text != message) {
                 errorLabel.text = message
@@ -1275,6 +1456,18 @@ class DebugNavigatorPanel(
             component.revalidate()
             component.repaint()
         }
+
+        /** 测试：Java 编辑器内渲染的骨架错误消息。 */
+        fun javaSkeletonMessagesForTest(): List<String> = javaSkeletonHints?.messages().orEmpty()
+
+        /** 测试：Java 编辑器内画出的骨架错误波浪线数量。 */
+        fun javaSkeletonHighlightCountForTest(): Int = javaSkeletonHints?.highlighterCount() ?: 0
+
+        /** 测试：点击 Java 行尾提示里的 Restore 链接。 */
+        fun clickJavaRestoreForTest(): Boolean = javaSkeletonHints?.clickRestoreForTest() == true
+
+        /** 测试：Java 编辑器的文档；历史对比右侧直接包装它。 */
+        fun javaDocumentForTest(): Document? = editors[DebugLabelMode.JAVA]?.document
 
         /** 测试：模拟在下拉里选择模式。 */
         fun selectModeForTest(newMode: DebugLabelMode) = selectMode(newMode)
@@ -1292,7 +1485,24 @@ class DebugNavigatorPanel(
             (component.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.NORTH) != null
 
         /** 测试：JSON 模式工具栏是否可见。 */
-        fun jsonToolbarVisibleForTest(): Boolean = toolbarSlot.isVisible && jsonEditorActions != null
+        fun jsonToolbarVisibleForTest(): Boolean =
+            mode == DebugLabelMode.JSON && toolbarSlot.isVisible && jsonEditorActions != null
+
+        /** 测试：Java 模式的重置按钮是否竖排在编辑器右侧。 */
+        fun javaToolbarOnRightForTest(): Boolean =
+            mode == DebugLabelMode.JAVA &&
+                (component.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === toolbarSlot &&
+                toolbarSlot.componentCount > 0
+
+        /** 测试：Java 模式重置按钮是否可见。 */
+        fun javaToolbarVisibleForTest(): Boolean =
+            mode == DebugLabelMode.JAVA && toolbarSlot.isVisible
+
+        /** 测试：点击 Java 模式右侧的重置按钮。 */
+        fun restoreJavaTemplateForTest() = restoreJavaTemplate()
+
+        /** 测试：Java 工具栏上的帮助动作。 */
+        fun javaHelpActionForTest(): AnAction = javaHelpAction
 
         /** 创建或复用指定模式的编辑器；首次创建时写入 [initialText]。 */
         private fun ensureEditor(target: DebugLabelMode, initialText: String): LabelEditor {
@@ -1304,13 +1514,26 @@ class DebugNavigatorPanel(
             }
             editors[target] = editor
             cards.add(editor.component, target.name)
-            // 三种编辑器共用实时校验：Simple 红框、JSON 行尾提示；Java 不校验
+            if (target == DebugLabelMode.JAVA) {
+                // 初始骨架作为历史基线；之后的编辑合并进新版本，基线始终保留
+                codeHistoryStore.record(javaHistoryKey(parameter.index), initialText, pinned = true)
+                // 右键 Local History 菜单据此识别编辑器并反查历史
+                DebugCodeHistoryLinks.getInstance(project).link(
+                    editor.document,
+                    javaHistoryKey(parameter.index),
+                    "Java Code History — ${parameter.name}"
+                )
+            }
+            // 三种编辑器共用实时校验：Simple 红框、JSON/Java 行尾提示
             editor.document.addDocumentListener(object : DocumentListener {
                 override fun documentChanged(event: DocumentEvent) {
                     // Label 输入实时写入项目存储，重启 IDE 后按方法恢复
                     persistArguments()
-                    if (target == DebugLabelMode.JSON) {
-                        // JSON 提示要基于已提交的 PSI 定位，等本次文档事件结束再刷新
+                    if (target == DebugLabelMode.JAVA) {
+                        scheduleCodeHistory(javaHistoryKey(parameter.index), editor.document.text)
+                    }
+                    if (target == DebugLabelMode.JSON || target == DebugLabelMode.JAVA) {
+                        // 提示要等本次文档事件结束再重建 inlay/高亮
                         ApplicationManager.getApplication().invokeLater {
                             if (editors[target] === editor) {
                                 refreshValidation()
@@ -1365,7 +1588,6 @@ class DebugNavigatorPanel(
                 toolbarId = "LuckyHttpClient.DebugArgumentJson${parameter.index}"
             )
             jsonEditorActions = actions
-            toolbarSlot.add(actions.toolbar.component, BorderLayout.CENTER)
             // 文档变化会挪动字段偏移，开启注释时按最新文本重建 inlay
             field.document.addDocumentListener(object : DocumentListener {
                 override fun documentChanged(event: DocumentEvent) {
@@ -1409,7 +1631,7 @@ class DebugNavigatorPanel(
             // 真实文件编辑器随面板销毁；TextEditorImpl.dispose 会释放底层 Editor
             Disposer.register(alarmDisposable, host)
             host.component.toolTipText = parameter.typeName +
-                " — compiled by the debug launcher; keep the class name and the static create() method"
+                " — compiled by the debug launcher; keep the class name, @Component and create() method"
             return CodeLabelEditor(host, fileType)
         }
 
@@ -1446,14 +1668,152 @@ class DebugNavigatorPanel(
 
     private val argumentsStore: DebugArgumentsStore = DebugArgumentsStore.getInstance(project)
 
+    /** 代码编辑历史：Args 的 Java 代码与 Result Script 各自记录版本快照。 */
+    private val codeHistoryStore: DebugCodeHistoryStore = DebugCodeHistoryStore.getInstance(project)
+
+    /** 待写入历史的文本；同一编辑器连续输入只记录停止输入后的最后一个版本。 */
+    private val pendingCodeHistory = LinkedHashMap<String, String>()
+
+    /** 最近一次历史写入的排程时间；只有最后排程的回调真正落库。 */
+    private var historyFlushScheduledAt = 0L
+
+    /** Args Java 代码的历史 key：每个参数独立。 */
+    private fun javaHistoryKey(index: Int): String = "$argumentsKey#java:$index"
+
+    /** Result Script 的历史 key：每个方法独立。 */
+    private fun scriptHistoryKey(): String = "$scriptKey#script"
+
+    /** 记录一次编辑快照；停止输入后统一落库，避免每个字符都产生一个版本。 */
+    private fun scheduleCodeHistory(key: String, text: String) {
+        if (disposed || text.isBlank()) {
+            return
+        }
+        pendingCodeHistory[key] = text
+        val scheduledAt = System.currentTimeMillis()
+        historyFlushScheduledAt = scheduledAt
+        // 新的输入会重设时间戳，之前排程的回调检查后直接退出
+        alarm.addRequest({
+            if (!disposed && historyFlushScheduledAt == scheduledAt) {
+                flushCodeHistory()
+            }
+        }, HISTORY_FLUSH_DELAY_MILLIS)
+    }
+
+    /** 把待写入的历史立即落库；打开历史列表与面板销毁前调用。 */
+    private fun flushCodeHistory() {
+        historyFlushScheduledAt = 0L
+        if (pendingCodeHistory.isEmpty()) {
+            return
+        }
+        val batch = LinkedHashMap(pendingCodeHistory)
+        pendingCodeHistory.clear()
+        batch.forEach { (key, text) ->
+            // 与 IDEA Local History 一致：同一编辑会话只保留最终文本，不逐次追加版本
+            codeHistoryStore.record(
+                key,
+                text,
+                mergeWindowMillis = DebugCodeHistoryStore.MERGE_WINDOW_MILLIS
+            )
+        }
+    }
+
+    /**
+     * 弹出历史版本列表；选中后在平台 Diff 窗口里对比历史版本与当前代码。
+     *
+     * 最新版本排在最前；与当前代码相同的版本也保留，用户可以直接看到
+     * “当前版本”与某个历史版本的差异。列表与差异窗口的实现与右键
+     * Local History 菜单共用 [DebugCodeHistoryUi]。
+     */
+    private fun showCodeHistory(
+        anchor: Component,
+        title: String,
+        key: String,
+        currentDocument: () -> Document?
+    ) {
+        // 先把防抖中的最新编辑落库，列表才能覆盖刚写完的版本
+        flushCodeHistory()
+        DebugCodeHistoryUi.showHistory(project, anchor, title, key, currentDocument())
+    }
+
     /** 恢复参数期间抑制文档监听触发的保存，避免中间状态覆盖存储。 */
     private var restoringArguments = false
 
+    /** Script 编辑器内的骨架提示：错误直接标在代码区域（波浪线 + 行尾红字）。 */
+    private var scriptSkeletonHints: SkeletonErrorHints? = null
+
     /** Script 页：首次选中时创建编辑器，未打开时直接读取持久化内容或默认骨架。 */
-    private val scriptPage = JPanel(BorderLayout()).apply { isOpaque = false }
+    private val scriptPage = JPanel(BorderLayout()).apply {
+        isOpaque = false
+    }
 
     /** 当前面板的脚本编辑器；按需创建，未创建时读取持久化脚本或骨架。 */
     private var scriptEditorState: ScriptEditorState? = null
+
+    /** Script 重置动作：丢弃修改，强制恢复方法对应的原始模板。 */
+    private val scriptResetAction = object : AnAction(
+        "Reset Script",
+        "Restore the initial script template of this method",
+        AllIcons.Actions.Rollback
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun actionPerformed(e: AnActionEvent) = restoreScriptTemplate()
+
+        override fun update(e: AnActionEvent) {
+            // 与原始模板一致时没有可重置的内容
+            e.presentation.isEnabled = scriptText() != DebugResultScript.skeleton(target)
+        }
+    }
+
+    /** Script 历史动作：列出该脚本的历史版本并与当前脚本对比。 */
+    private val scriptHistoryAction = object : AnAction(
+        "Code History",
+        "Compare the current script with earlier versions",
+        AllIcons.Vcs.History
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun actionPerformed(e: AnActionEvent) {
+            showCodeHistory(
+                anchor = e.inputEvent?.component ?: scriptPage,
+                title = "Script History — ${target.methodName}",
+                key = scriptHistoryKey(),
+                // Diff 右侧直接包装当前脚本文档：对比窗口里改的就是这段脚本
+                currentDocument = { scriptEditorState?.document }
+            )
+        }
+    }
+
+    /** Script 帮助动作：完整说明脚本协议与示例代码。 */
+    private val scriptHelpAction = object : AnAction(
+        "Code Help",
+        "Show how to write and extend the result script",
+        AllIcons.Actions.Help
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun actionPerformed(e: AnActionEvent) {
+            DebugCodeHelp.show(
+                project,
+                e.inputEvent?.component ?: scriptPage,
+                "Result Script Help",
+                DebugCodeHelp.scriptBody(target)
+            )
+        }
+    }
+
+    /** Script 页右侧的重置/历史/帮助按钮：竖排在编辑器右上角，与 Args 的 Java 模式一致。 */
+    private val scriptToolbar = ActionManager.getInstance()
+        .createActionToolbar(
+            "LuckyHttpClient.DebugResultScript",
+            DefaultActionGroup().apply {
+                add(scriptResetAction)
+                add(scriptHistoryAction)
+                add(scriptHelpAction)
+            },
+            false
+        )
+        .apply { setTargetComponent(scriptPage) }
 
     /**
      * 首次选中 Script 标签时创建编辑器。
@@ -1468,18 +1828,49 @@ class DebugNavigatorPanel(
         val state = createScriptEditor()
         scriptEditorState = state
         scriptPage.add(state.component, BorderLayout.CENTER)
+        scriptPage.add(scriptToolbar.component, BorderLayout.EAST)
         scriptPage.revalidate()
         scriptPage.repaint()
+        // 恢复自持久化内容的脚本可能已经破坏骨架，打开即提示
+        refreshScriptValidation()
     }
 
     /**
-     * 创建 Script 编辑器：与 Args 的 Java 模式相同，走 DebugCodeFile + 真实文件编辑器。
-     *
-     * 创建失败时退回纯文本编辑器，脚本仍可编辑与提交，只是没有补全/语法检查。
-     * 文档变化直接写入项目级存储，切换调试页或重启 IDE 后恢复。
+     * 创建 Script 编辑器，并挂上统一的文档监听：
+     * 修改即写入项目级存储（切换调试页或重启 IDE 后恢复），同时实时校验骨架。
      */
     private fun createScriptEditor(): ScriptEditorState {
         val initial = scriptStore.scriptOf(scriptKey) ?: DebugResultScript.skeleton(target)
+        val state = buildScriptEditor(initial)
+        // 初始脚本作为历史基线；之后的编辑合并进新版本，基线始终保留
+        codeHistoryStore.record(scriptHistoryKey(), initial, pinned = true)
+        // 右键 Local History 菜单据此识别编辑器并反查历史
+        DebugCodeHistoryLinks.getInstance(project).link(
+            state.document,
+            scriptHistoryKey(),
+            "Script History — ${target.methodName}"
+        )
+        state.document.addDocumentListener(object : DocumentListener {
+            override fun documentChanged(event: DocumentEvent) {
+                scriptStore.putScript(scriptKey, state.document.text)
+                scheduleCodeHistory(scriptHistoryKey(), state.document.text)
+                // 骨架提示要等本次文档事件结束再重建 inlay/高亮
+                ApplicationManager.getApplication().invokeLater {
+                    if (scriptEditorState === state) {
+                        refreshScriptValidation(state.document.text)
+                    }
+                }
+            }
+        })
+        return state
+    }
+
+    /**
+     * 按可用性创建脚本编辑器：DebugCodeFile + 真实文件编辑器 → 文档文本框 → 纯文本。
+     *
+     * 创建失败时退回纯文本编辑器，脚本仍可编辑与提交，只是没有补全/语法检查。
+     */
+    private fun buildScriptEditor(initial: String): ScriptEditorState {
         val (codeFile, document) = ApplicationManager.getApplication().runReadAction(
             Computable<Pair<DebugCodeFile?, Document?>> {
                 val file = DebugCodeFile.create(
@@ -1496,7 +1887,13 @@ class DebugNavigatorPanel(
                 setOneLineMode(false)
                 minimumSize = Dimension(0, 0)
             }
-            return ScriptEditorState(field, { field.text }, { field.text = it })
+            return ScriptEditorState(
+                field,
+                { field.text },
+                { field.text = it },
+                field.document,
+                editor = { field.getEditor(false) }
+            )
         }
         val writeDocument: (String) -> Unit = { text ->
             WriteCommandAction.runWriteCommandAction(project) { document.setText(text) }
@@ -1507,15 +1904,19 @@ class DebugNavigatorPanel(
                 setOneLineMode(false)
                 minimumSize = Dimension(0, 0)
             }
-            return ScriptEditorState(field, { field.text }, writeDocument, codeFile)
+            return ScriptEditorState(
+                field,
+                { field.text },
+                writeDocument,
+                document,
+                codeFile,
+                editor = { field.getEditor(false) }
+            )
         }
         Disposer.register(alarmDisposable, host)
-        document.addDocumentListener(object : DocumentListener {
-            override fun documentChanged(event: DocumentEvent) {
-                scriptStore.putScript(scriptKey, document.text)
-            }
-        })
-        return ScriptEditorState(host.component, { document.text }, writeDocument, codeFile)
+        return ScriptEditorState(host.component, { document.text }, writeDocument, document, codeFile) {
+            host.editor
+        }
     }
 
     /**
@@ -1543,15 +1944,85 @@ class DebugNavigatorPanel(
     }
 
     /**
-     * Script 编辑器的组件、读写入口；[codeFile] 在面板销毁时释放。
+     * Script 页的实时骨架校验：错误画在代码区域，并刷新重置按钮的可用状态。
      *
-     * [writeText] 供历史回填使用：编辑器的文本修改必须经过写命令。
+     * 与默认骨架一致（或为空）的文本视为没有脚本，不提示；骨架被改坏时
+     * 编辑期先标红，执行入口会再次拦截，避免把编译错误带进后台。
+     */
+    private fun refreshScriptValidation(text: String? = null) {
+        if (disposed) {
+            return
+        }
+        val source = text ?: scriptEditorState?.readText()
+            ?: scriptStore.scriptOf(scriptKey)
+            ?: return
+        val unchanged = source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()
+        val issues = if (unchanged) {
+            emptyList()
+        } else {
+            DebugCodeSkeletonValidator.scriptIssues(source)
+        }
+        refreshScriptHints(issues)
+        scriptToolbar.updateActionsIfMounted()
+    }
+
+    /** 骨架错误直接标在编辑器内；编辑器未创建时只清理旧提示。 */
+    private fun refreshScriptHints(issues: List<DebugCodeSkeletonValidator.Issue>) {
+        val editor = scriptEditorState?.editor()
+        if (editor == null || editor.isDisposed) {
+            scriptSkeletonHints?.clear()
+            scriptSkeletonHints = null
+            return
+        }
+        val hints = scriptSkeletonHints?.takeIf { it.editor === editor }
+            ?: SkeletonErrorHints(editor) { repairScriptSkeleton() }.also { scriptSkeletonHints = it }
+        hints.refresh(issues)
+    }
+
+    /** 右侧重置按钮：丢弃所有修改，强制把脚本恢复为方法对应的原始模板。 */
+    private fun restoreScriptTemplate() {
+        val state = scriptEditorState ?: return
+        val template = DebugResultScript.skeleton(target)
+        if (state.readText() == template) {
+            return
+        }
+        // 重置前的编辑先落库；模板版本作为独立快照保留，不参与后续编辑的合并
+        flushCodeHistory()
+        codeHistoryStore.record(scriptHistoryKey(), template, pinned = true)
+        pendingCodeHistory.remove(scriptHistoryKey())
+        state.writeText(template)
+        refreshScriptValidation(template)
+    }
+
+    /** 行尾提示的 Restore 链接：只修脚本骨架结构，方法体、import 区与其它成员保留。 */
+    private fun repairScriptSkeleton() {
+        val state = scriptEditorState ?: return
+        val template = DebugResultScript.skeleton(target)
+        val restored = DebugCodeSkeletonBody.merge(template, state.readText())
+        if (state.readText() == restored) {
+            return
+        }
+        // 重置前的编辑先落库；骨架版本作为独立快照保留，不参与后续编辑的合并
+        flushCodeHistory()
+        codeHistoryStore.record(scriptHistoryKey(), restored, pinned = true)
+        pendingCodeHistory.remove(scriptHistoryKey())
+        state.writeText(restored)
+        refreshScriptValidation(restored)
+    }
+
+    /**
+     * Script 编辑器的组件、文档与读写入口；[codeFile] 在面板销毁时释放。
+     *
+     * [writeText] 供历史回填与重置使用：编辑器的文本修改必须经过写命令；
+     * [editor] 供骨架提示定位真实编辑器，纯文本回退时可能为空。
      */
     private class ScriptEditorState(
         val component: JComponent,
         val readText: () -> String,
         val writeText: (String) -> Unit,
-        val codeFile: DebugCodeFile? = null
+        val document: Document,
+        val codeFile: DebugCodeFile? = null,
+        val editor: () -> Editor? = { null }
     )
 
     /** Logs 渲染直接复用平台控制台，字体、颜色与缩进和 Run 控制台一致。 */
@@ -2346,12 +2817,106 @@ class DebugNavigatorPanel(
     internal fun labelJsonToolbarVisibleForTest(index: Int): Boolean =
         labelPages[index]?.jsonToolbarVisibleForTest() ?: false
 
+    /** 某个参数页的 Java 重置按钮是否竖排在编辑器右侧（仅 Java 模式）。 */
+    internal fun labelJavaToolbarOnRightForTest(index: Int): Boolean =
+        labelPages[index]?.javaToolbarOnRightForTest() ?: false
+
+    /** 点击某个参数页的 Java 重置按钮。 */
+    internal fun resetLabelJavaCodeForTest(index: Int) {
+        labelPages[index]?.restoreJavaTemplateForTest()
+    }
+
+    /** 某个参数 Java 编辑器内渲染的骨架错误消息。 */
+    internal fun labelJavaSkeletonMessagesForTest(index: Int): List<String> =
+        labelPages[index]?.javaSkeletonMessagesForTest().orEmpty()
+
+    /** 某个参数 Java 编辑器内画出的骨架错误波浪线数量。 */
+    internal fun labelJavaSkeletonHighlightCountForTest(index: Int): Int =
+        labelPages[index]?.javaSkeletonHighlightCountForTest() ?: 0
+
+    /** 点击某个参数 Java 行尾提示里的 Restore 链接。 */
+    internal fun clickLabelJavaRestoreForTest(index: Int): Boolean =
+        labelPages[index]?.clickJavaRestoreForTest() == true
+
+    /** 某个参数 Java 编辑器的文档；历史对比右侧直接包装它。 */
+    internal fun labelJavaDocumentForTest(index: Int): Document? =
+        labelPages[index]?.javaDocumentForTest()
+
+    /** 立即把防抖待写入的代码历史落库；测试不等待防抖定时器。 */
+    internal fun flushCodeHistoryForTest() = flushCodeHistory()
+
+    /** 某个参数 Java 代码的历史版本（旧的在前）。 */
+    internal fun javaCodeHistoryForTest(index: Int): List<String> =
+        codeHistoryStore.entriesOf(javaHistoryKey(index)).map { it.text }
+
+    /** 当前方法 Script 的历史版本（旧的在前）。 */
+    internal fun scriptCodeHistoryForTest(): List<String> =
+        codeHistoryStore.entriesOf(scriptHistoryKey()).map { it.text }
+
+    /** 某个参数 Java 代码的历史 key；用于验证不同参数的记录互不干扰。 */
+    internal fun javaHistoryKeyForTest(index: Int): String = javaHistoryKey(index)
+
+    /** 当前方法 Script 的历史 key。 */
+    internal fun scriptHistoryKeyForTest(): String = scriptHistoryKey()
+
+    /** 清空某个 key 的代码历史；项目级存储会在测试用例之间保留。 */
+    internal fun clearCodeHistoryForTest(key: String) {
+        codeHistoryStore.clear(key)
+    }
+
     /** 某个参数指定模式编辑器里的文本；该模式编辑器尚未创建时为 null。 */
     internal fun labelEditorTextForTest(index: Int, mode: DebugLabelMode): String? =
         labelPages[index]?.editorTextForTest(mode)
 
     /** Label 模式提交给编码器的表单值。 */
     internal fun labelValuesForTest(): Map<String, String> = collectLabelValues()
+
+    /** 测试：打开 Script 页并创建编辑器。 */
+    internal fun openScriptTabForTest() {
+        tabs.selectedIndex = tabs.indexOfComponent(scriptPage)
+        ensureScriptEditor()
+    }
+
+    /** 测试：Script 编辑器内当前渲染的第一条骨架错误；没有错误时为 null。 */
+    internal fun scriptErrorForTest(): String? = scriptSkeletonHints?.messages()?.firstOrNull()
+
+    /** 测试：Script 编辑器内渲染的全部骨架错误消息。 */
+    internal fun scriptSkeletonMessagesForTest(): List<String> =
+        scriptSkeletonHints?.messages().orEmpty()
+
+    /** 测试：Script 编辑器内画出的骨架错误波浪线数量。 */
+    internal fun scriptSkeletonHighlightCountForTest(): Int =
+        scriptSkeletonHints?.highlighterCount() ?: 0
+
+    /** 测试：点击 Script 行尾提示里的 Restore 链接。 */
+    internal fun clickScriptRestoreForTest(): Boolean =
+        scriptSkeletonHints?.clickRestoreForTest() == true
+
+    /** 测试：Script 编辑器文本；编辑器未创建时读取存储或默认骨架。 */
+    internal fun scriptTextForTest(): String = scriptText()
+
+    /** 测试：Script 编辑器的文档；右键 Local History 绑定也挂在它上面。 */
+    internal fun scriptDocumentForTest(): Document? = scriptEditorState?.document
+
+    /** 测试：设置 Script 编辑器文本（需先打开 Script 页）。 */
+    internal fun setScriptTextForTest(text: String) {
+        scriptEditorState?.writeText(text)
+    }
+
+    /** 测试：Script 重置按钮是否竖排在编辑器右上角。 */
+    internal fun scriptToolbarOnRightForTest(): Boolean =
+        (scriptPage.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === scriptToolbar.component &&
+            scriptToolbar.component.isVisible
+
+    /** 测试：点击 Script 重置按钮（右侧强制恢复模板）。 */
+    internal fun resetScriptForTest() = restoreScriptTemplate()
+
+    /** 测试：Script 工具栏上的帮助动作。 */
+    internal fun scriptHelpActionForTest(): AnAction = scriptHelpAction
+
+    /** 测试：某个参数 Java 工具栏上的帮助动作。 */
+    internal fun labelJavaHelpActionForTest(index: Int): AnAction? =
+        labelPages[index]?.javaHelpActionForTest()
 
     private fun buildLayout() {
         // 头部两行：上方标题行（类名 + 收起按钮），下方方法展示胶囊（执行/更多）
@@ -3280,6 +3845,15 @@ class DebugNavigatorPanel(
         }
         // 文档只能在 EDT 读取：执行前取一次脚本快照，带到后台请求里
         val scriptSource = scriptSourceForExecute()
+        if (scriptSource.isNotBlank()) {
+            // 骨架被破坏时脚本无法通过编译：执行前直接拦下，并刷新 Script 页红字
+            val scriptErrors = DebugCodeSkeletonValidator.validateScript(scriptSource)
+            if (scriptErrors.isNotEmpty()) {
+                refreshScriptValidation(scriptSource)
+                showMessage("Script 骨架校验未通过\n\n${scriptErrors.joinToString("\n")}")
+                return
+            }
+        }
 
         if (containerState() != DebugContainerService.State.READY) {
             // 容器未就绪：点击执行即先启动容器，启动成功后自动执行当前方法
@@ -3570,6 +4144,7 @@ class DebugNavigatorPanel(
         val state = scriptEditorState
         if (state != null) {
             state.writeText(script)
+            refreshScriptValidation(script)
         } else {
             scriptStore.putScript(scriptKey, script)
         }
@@ -4359,6 +4934,8 @@ class DebugNavigatorPanel(
     override fun dispose() {
         // 关闭标签/退出 IDE 前再保存一次，确保最后一次编辑进入项目存储
         persistArguments()
+        // 防抖中的最后一次编辑也要进历史
+        flushCodeHistory()
         disposed = true
         busySpinner.stop()
         alarm.cancelAllRequests()
@@ -4368,6 +4945,7 @@ class DebugNavigatorPanel(
         // 编辑器已随 alarmDisposable 销毁，虚拟参数文件最后置为失效
         scriptEditorState?.codeFile?.release()
         scriptEditorState = null
+        scriptSkeletonHints = null
         labelCodeFiles.values.forEach { it.release() }
         labelCodeFiles.clear()
         labelPsiFiles.clear()
@@ -4658,6 +5236,9 @@ class DebugNavigatorPanel(
 
         /** 请求结束后等待 stdout 落盘的时延，避免最后几行日志被截在窗口之外。 */
         private const val LOG_WINDOW_CLOSE_DELAY_MILLIS = 500L
+
+        /** 代码历史防抖：停止输入这么久后记录一个版本。 */
+        private const val HISTORY_FLUSH_DELAY_MILLIS = 800L
     }
 }
 
@@ -4713,6 +5294,18 @@ private class ArgsTab(text: String, font: Font) : JComponent() {
 }
 
 /**
+ * 刷新工具栏动作；尚未挂到容器上的工具栏直接跳过。
+ *
+ * IDEA 2026.3 起，新建的工具栏会在 `addNotify` 时自动展开动作，此时手动更新
+ * 会被平台忽略并记录 WARN；等它被加入容器后由平台完成首次更新。
+ */
+private fun ActionToolbar.updateActionsIfMounted() {
+    if (component.parent != null) {
+        updateActionsAsync()
+    }
+}
+
+/**
  * Label 模式图标：两枚错位叠放的圆角卡片，表示每个参数被抽成独立的标签页。
  *
  * 矢量绘制不依赖位图，HiDPI 下同样清晰；颜色跟随主题。
@@ -4733,26 +5326,26 @@ private object LabelModeIcon : Icon {
             g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
             // 后层卡片：露出右上角，表示还有其它参数页
             g2.color = BACK
-            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
             g2.draw(
                 RoundRectangle2D.Float(
-                    x + JBUI.scale(6f), y + JBUI.scale(2f),
-                    JBUI.scale(8f), JBUI.scale(9f),
-                    JBUI.scale(2.5f), JBUI.scale(2.5f)
+                    x + JBUIScale.scale(6f), y + JBUIScale.scale(2f),
+                    JBUIScale.scale(8f), JBUIScale.scale(9f),
+                    JBUIScale.scale(2.5f), JBUIScale.scale(2.5f)
                 )
             )
             // 前层卡片：当前参数页，实心填充
             g2.color = FRONT
             g2.fill(
                 RoundRectangle2D.Float(
-                    x + JBUI.scale(2f), y + JBUI.scale(5f),
-                    JBUI.scale(8f), JBUI.scale(9f),
-                    JBUI.scale(2.5f), JBUI.scale(2.5f)
+                    x + JBUIScale.scale(2f), y + JBUIScale.scale(5f),
+                    JBUIScale.scale(8f), JBUIScale.scale(9f),
+                    JBUIScale.scale(2.5f), JBUIScale.scale(2.5f)
                 )
             )
             // 卡片顶部的内容线：让实心块读起来像一页配置
             g2.color = INNER
-            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
             g2.drawLine(
                 x + JBUI.scale(4), y + JBUI.scale(8),
                 x + JBUI.scale(8), y + JBUI.scale(8)
@@ -4785,29 +5378,29 @@ private object FormModeIcon : Icon {
             g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
             // 表单外框：12x12 圆角矩形，四周留 2px 与其它模式图标对齐
             g2.color = FRAME
-            g2.stroke = BasicStroke(JBUI.scale(1.3f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1.3f))
             g2.draw(
                 RoundRectangle2D.Float(
-                    x + JBUI.scale(2f), y + JBUI.scale(2f),
-                    JBUI.scale(12f), JBUI.scale(12f),
-                    JBUI.scale(2.6f), JBUI.scale(2.6f)
+                    x + JBUIScale.scale(2f), y + JBUIScale.scale(2f),
+                    JBUIScale.scale(12f), JBUIScale.scale(12f),
+                    JBUIScale.scale(2.6f), JBUIScale.scale(2.6f)
                 )
             )
             // 表头：整宽横线，把表单与普通字段列表区分开
-            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
             g2.drawLine(
                 x + JBUI.scale(4), y + JBUI.scale(5),
                 x + JBUI.scale(12), y + JBUI.scale(5)
             )
             // 字段区：标签列与输入列之间一条竖分隔线
             g2.color = FIELD
-            g2.stroke = BasicStroke(JBUI.scale(1f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1f))
             g2.drawLine(
                 x + JBUI.scale(7), y + JBUI.scale(7),
                 x + JBUI.scale(7), y + JBUI.scale(13)
             )
             // 两行字段：每行左侧字段名短线、右侧输入值短线
-            g2.stroke = BasicStroke(JBUI.scale(1.2f))
+            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
             for (row in intArrayOf(8, 11)) {
                 g2.drawLine(
                     x + JBUI.scale(4), y + JBUI.scale(row),

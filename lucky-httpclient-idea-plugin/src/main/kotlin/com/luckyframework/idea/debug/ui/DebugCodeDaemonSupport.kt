@@ -16,6 +16,7 @@ import com.intellij.psi.ResolveScopeProvider
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.testFramework.LightVirtualFile
 import com.luckyframework.idea.debug.invoke.DebugCodeArguments
+import com.luckyframework.idea.debug.invoke.DebugResultScript
 import java.beans.PropertyChangeListener
 import javax.swing.JComponent
 
@@ -28,7 +29,7 @@ import javax.swing.JComponent
  * 自带 Java 高亮器与文件 PSI，但平台在里面缓存的默认包装没有 background
  * highlighter；这里把真实 TextEditor 换成保留全部行为、只补上
  * [TextEditorBackgroundHighlighter] 的包装。适用于 [DebugCodeFile] 创建的
- * 参数源码文件（含虚拟 JSON 参数文件在内的其它文件不在此列）。
+ * Java 调试源码文件（参数代码与结果脚本；含虚拟 JSON 参数文件在内的其它文件不在此列）。
  */
 internal class DaemonBackedTextEditor(
     private val project: Project,
@@ -95,17 +96,18 @@ internal object DebugCodeDaemonSupport {
         DaemonCodeAnalyzer.getInstance(project).restart()
     }
 
-    /** 是否为 [DebugCodeFile] 创建的参数源码文件。 */
+    /** 是否为 [DebugCodeFile] 创建的 Java 调试源码文件（参数代码或结果脚本）。 */
     fun isCodeArgumentFile(file: VirtualFile): Boolean =
         file is LightVirtualFile &&
             file.extension == "java" &&
-            file.name.startsWith(DebugCodeArguments.CLASS_PREFIX)
+            (file.name.startsWith(DebugCodeArguments.CLASS_PREFIX) ||
+                file.name == "${DebugResultScript.CLASS_NAME}.java")
 }
 
 /**
- * 参数源码文件是事件系统开启的虚拟文件，不在任何模块内；平台的默认 resolve
- * scope 只包含文件自身，`java.lang` 与项目类都会被判成无法解析，补全与错误检查
- * 随之失效。这里给参数文件返回项目全量 scope，让它按普通项目代码解析。
+ * 调试源码文件（参数代码与结果脚本）是事件系统开启的虚拟文件，不在任何模块内；
+ * 平台的默认 resolve scope 只包含文件自身，`java.lang` 与项目类都会被判成无法解析，
+ * 补全与错误检查随之失效。这里给这类文件返回项目全量 scope，让它按普通项目代码解析。
  */
 class DebugCodeResolveScopeProvider : ResolveScopeProvider() {
 

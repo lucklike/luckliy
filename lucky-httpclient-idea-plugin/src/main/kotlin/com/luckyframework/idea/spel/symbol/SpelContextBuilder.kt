@@ -97,10 +97,11 @@ class SpelContextBuilder(
             val startNs = System.nanoTime()
             val context = DEFAULT_BUILDER.buildUncached(literal)
             val costMs = (System.nanoTime() - startNs) / 1_000_000
-            // 只在明显偏慢时告警：正常重建是毫秒级，超过阈值说明高亮线
-            // 程上发生了本应在后台完成的工作
+            // 只在明显偏慢时记录：正常重建是毫秒级，超过阈值说明高亮线
+            // 程上发生了本应在后台完成的工作；默认级别保持安静，需要时在
+            // Debug Log Settings 中打开本类别查看
             if (costMs >= SLOW_CONTEXT_MS) {
-                logger.warn(
+                logger.debug(
                     "[LuckyPerf] context build: cost=${costMs}ms known=${context.known} " +
                         "literal=${literal.text.take(40)}"
                 )
@@ -129,7 +130,7 @@ class SpelContextBuilder(
         }
         // 注解解析与符号层叠加分开计时：慢在哪一段决定下一步查哪里
         if (elapsedMs(startNs, resolveDoneNs) >= SLOW_PARTS_MS) {
-            logger.info(
+            logger.debug(
                 "[LuckyPerf] resolve: cost=${elapsedMs(startNs, resolveDoneNs)}ms " +
                     "kind=${attribute.kind} literal=${literal.text.take(40)}"
             )
@@ -188,7 +189,7 @@ class SpelContextBuilder(
         val endNs = System.nanoTime()
         // 单次重建超过阈值时输出各段耗时，正常路径只多几次 nanotime
         if (elapsedMs(startNs, endNs) >= SLOW_PARTS_MS) {
-            logger.info(
+            logger.debug(
                 "[LuckyPerf] buildAt: params=${elapsedMs(startNs, parametersDoneNs)}ms " +
                     "layers=${elapsedMs(parametersDoneNs, layersDoneNs)}ms " +
                     "body=${elapsedMs(layersDoneNs, bodyDoneNs)}ms " +

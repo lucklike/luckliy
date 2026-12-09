@@ -243,4 +243,21 @@
         <documentation.targetProvider
                 implementation="com.luckyframework.idea.async.AsyncExecutorDocumentationTargetProvider"/>
     </extensions>
+
+    <!-- 调试代码编辑器（Args 的 Java 代码 / Result Script）右键的 Local History：
+         菜单结构与 IDEA 原生 Local History 一致，数据来自插件的代码历史存储；
+         只有调试面板创建的编辑器（已登记到 DebugCodeHistoryLinks）才显示 -->
+    <actions>
+        <group id="LuckyDebug.LocalHistory" text="Local History" popup="true">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <action id="LuckyDebug.LocalHistory.Show"
+                    class="com.luckyframework.idea.debug.ui.DebugCodeShowHistoryAction"
+                    text="Show History..."
+                    description="Show all recorded versions of this debug code and compare them with the current code"/>
+            <action id="LuckyDebug.LocalHistory.Recent"
+                    class="com.luckyframework.idea.debug.ui.DebugCodeRecentChangesAction"
+                    text="Recent Changes"
+                    description="Compare this debug code with the latest different recorded version"/>
+        </group>
+    </actions>
 </idea-plugin>

@@ -3,6 +3,7 @@ package com.luckyframework.httpclient.proxy.spel.hook;
 import com.luckyframework.httpclient.proxy.context.ClassContext;
 import com.luckyframework.httpclient.proxy.context.MethodContext;
 import com.luckyframework.httpclient.proxy.context.MethodMetaContext;
+import com.luckyframework.httpclient.proxy.sse.EventListener;
 
 /**
  * 生命周期
@@ -48,6 +49,11 @@ public enum Lifecycle {
      * 请求对象封装完成，即将发起请求
      */
     REQUEST,
+
+    /**
+     * SSE请求{@link EventListener}创建完成时
+     */
+    SSE_LISTENER,
 
     /**
      * 运行WrapperMethod前

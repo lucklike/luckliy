@@ -19,6 +19,11 @@ public abstract class ReconnectionEventListener implements EventListener, Contex
         this.context.set((MethodContext) context);
     }
 
+    @Override
+    public void removeContext() {
+        this.context.remove();
+    }
+
     /**
      * 获取方法上下文
      *

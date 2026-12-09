@@ -8,8 +8,8 @@ import org.junit.Test
 /**
  * Label 模式 Java 骨架的生成规则。
  *
- * 返回类型必须保留泛型实参并按简单名 + import 输出；launcher 只认擦除类型，
- * 所以擦除名（[DebugParameter.typeName]）只出现在注释与缓存里。
+ * 返回类型必须保留泛型实参并按简单名 + import 输出；骨架类标注 @Component，
+ * launcher 用 Spring 容器创建实例并注入依赖，create() 因此是实例方法。
  */
 class DebugCodeArgumentsTest {
 
@@ -26,13 +26,14 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return a com.luckyframework.httpclient.proxy.handle.ResultHandler instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import com.luckyframework.httpclient.core.meta.Response;
             import com.luckyframework.httpclient.proxy.handle.ResultHandler;
+            import org.springframework.stereotype.Component;
 
+            @Component
             public class LuckyDebugArg0 {
-                public static ResultHandler<Response> create() throws Throwable {
+                public ResultHandler<Response> create() throws Throwable {
                     // TODO: return a ResultHandler instance
                     return null;
                 }
@@ -53,12 +54,13 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return a com.example.EventListener instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import com.example.EventListener;
+            import org.springframework.stereotype.Component;
 
+            @Component
             public class LuckyDebugArg1 {
-                public static EventListener create() throws Throwable {
+                public EventListener create() throws Throwable {
                     // TODO: return a EventListener instance
                     return null;
                 }
@@ -83,10 +85,11 @@ class DebugCodeArgumentsTest {
         // java.lang 的顶层类不需要 import，嵌套泛型与通配符结构原样保留
         assertTrue(
             source,
-            source.contains("public static Handler<Result<String, ? extends Number>> create()")
+            source.contains("public Handler<Result<String, ? extends Number>> create()")
         )
         assertTrue(source, source.contains("import p.Handler;"))
         assertTrue(source, source.contains("import p.Result;"))
+        assertTrue(source, source.contains("import org.springframework.stereotype.Component;"))
         assertFalse(source, source.contains("import java.lang.String;"))
         assertFalse(source, source.contains("import java.lang.Number;"))
     }
@@ -104,8 +107,10 @@ class DebugCodeArgumentsTest {
         val source = DebugCodeArguments.skeleton(parameter)
 
         // 默认包的类型无法 import，与骨架类同包，直接用简单名
-        assertFalse(source, source.contains("import "))
-        assertTrue(source, source.contains("public static Handler<Response> create()"))
+        assertFalse(source, source.contains("import Handler;"))
+        assertFalse(source, source.contains("import Response;"))
+        assertTrue(source, source.contains("import org.springframework.stereotype.Component;"))
+        assertTrue(source, source.contains("public Handler<Response> create()"))
     }
 
     @Test
@@ -120,14 +125,15 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return a p.Handler instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
+            import org.springframework.stereotype.Component;
             import p.Handler;
             import p.Response;
             import p.Result;
 
+            @Component
             public class LuckyDebugArg4 {
-                public static Handler<Result<Response>> create() throws Throwable {
+                public Handler<Result<Response>> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
                 }
@@ -146,13 +152,14 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return a p.Handler instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
+            import org.springframework.stereotype.Component;
             import p.Handler;
             import p.Response;
 
+            @Component
             public class LuckyDebugArg5 {
-                public static Handler<? super Response> create() throws Throwable {
+                public Handler<? super Response> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
                 }
@@ -171,12 +178,13 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return a p.Handler instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
+            import org.springframework.stereotype.Component;
             import p.Handler;
 
+            @Component
             public class LuckyDebugArg6 {
-                public static Handler<String[]> create() throws Throwable {
+                public Handler<String[]> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
                 }
@@ -199,14 +207,15 @@ class DebugCodeArgumentsTest {
         // 数组维度尾在泛型实参之后，必须先剥掉 [] 再解析 <>，否则会切坏 '>'
         assertEquals(
             """
-            // Return a p.Handler instance from create().
-            // This code is compiled and run inside the debug launcher.
+            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import java.util.List;
+            import org.springframework.stereotype.Component;
             import p.Handler;
             import p.Response;
 
+            @Component
             public class LuckyDebugArg7 {
-                public static Handler<List<Response>[]> create() throws Throwable {
+                public Handler<List<Response>[]> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
                 }
@@ -230,7 +239,8 @@ class DebugCodeArgumentsTest {
         val source = DebugCodeArguments.skeleton(parameter)
 
         assertTrue(source, source.contains("import p.Api.Outer.InnerHandler;"))
-        assertTrue(source, source.contains("public static InnerHandler create() throws Throwable"))
+        assertTrue(source, source.contains("public InnerHandler create() throws Throwable"))
+        assertTrue(source, source.contains("@Component"))
         assertFalse(source, source.contains("import p.Api\$Outer\$InnerHandler;"))
     }
 }

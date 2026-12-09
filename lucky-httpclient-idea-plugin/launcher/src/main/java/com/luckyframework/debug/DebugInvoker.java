@@ -29,11 +29,12 @@ final class DebugInvoker {
     }
 
     private final DebugContainer container;
-    private final DebugArgumentBinder binder = new DebugArgumentBinder();
+    private final DebugArgumentBinder binder;
     private final DebugResultEncoder encoder = new DebugResultEncoder();
 
     DebugInvoker(DebugContainer container) {
         this.container = container;
+        this.binder = new DebugArgumentBinder(container);
     }
 
     DebugResultEncoder.EncodedResult invoke(JsonNode request) throws DebugException {
@@ -60,7 +61,8 @@ final class DebugInvoker {
         try {
             Object result = method.invoke(proxy, arguments);
             if (scripted) {
-                result = DebugResultScript.execute(scriptSource, result);
+                result = DebugResultScript.execute(
+                        scriptSource, result, container.applicationContext());
             }
             return encoder.encode(method, result, scripted);
         } catch (InvocationTargetException e) {

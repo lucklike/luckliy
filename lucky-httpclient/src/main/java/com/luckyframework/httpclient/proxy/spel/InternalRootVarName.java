@@ -17,6 +17,7 @@ import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponent;
 import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponentType;
 import com.luckyframework.httpclient.proxy.spel.meta.SpelSymbol;
 import com.luckyframework.httpclient.proxy.spel.meta.SpelSymbolKind;
+import com.luckyframework.httpclient.proxy.sse.EventListener;
 import org.springframework.core.ResolvableType;
 
 import java.io.InputStream;
@@ -239,5 +240,9 @@ public class InternalRootVarName {
     /** 当前请求关联的Bean对象（{@code $bean$}）。 */
     @SpelSymbol(typeExpression = "java.lang.Object", from = Lifecycle.REQUEST_INIT)
     public static final String $_BEAN_$ = "$bean$";
+
+    /** 当前请求关联的{@link EventListener}对象（{@code $sseListener$}）。 */
+    @SpelSymbol(type = EventListener.class, from = Lifecycle.SSE_LISTENER)
+    public static final String $_SSE_LISTENER_$ = "$sseListener$";
 
 }

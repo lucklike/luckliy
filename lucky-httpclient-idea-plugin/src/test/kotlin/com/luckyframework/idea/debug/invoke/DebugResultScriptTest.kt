@@ -14,7 +14,9 @@ class DebugResultScriptTest {
         val source = DebugResultScript.skeleton(target("java.util.concurrent.Future<java.lang.String>"))
 
         assertTrue(source.contains("import java.util.concurrent.Future;"))
-        assertTrue(source.contains("public static Object handle(Future<String> result)"))
+        assertTrue(source.contains("import org.springframework.stereotype.Component;"))
+        assertTrue(source.contains("@Component"))
+        assertTrue(source.contains("public Object handle(Future<String> result)"))
         assertTrue(source.contains("return result;"))
         assertTrue(source.contains("class ${DebugResultScript.CLASS_NAME}"))
     }
@@ -23,7 +25,8 @@ class DebugResultScriptTest {
     fun `void method receives an Object parameter`() {
         val source = DebugResultScript.skeleton(target(null))
 
-        assertTrue(source.contains("public static Object handle(Object result)"))
+        assertTrue(source.contains("public Object handle(Object result)"))
+        assertTrue(source.contains("@Component"))
         assertFalse(source.contains("import java.lang.Object;"))
     }
 

@@ -301,30 +301,10 @@ class LuckyNavigatorPanel(
         add(treeScroll, BorderLayout.CENTER)
     }
 
-    /** 调试子标签栏右侧的「隐藏标签」按钮：无边框，只在标签放不下时出现。 */
-    private val debugMoreTabsButton: JButton = JButton(MoreTabsIcon).apply {
-        isBorderPainted = false
-        isContentAreaFilled = false
-        isFocusPainted = false
-        isOpaque = false
-        margin = java.awt.Insets(0, 0, 0, 0)
-        preferredSize = JBUI.size(MORE_TABS_BUTTON_SIZE, MORE_TABS_BUTTON_SIZE)
-        toolTipText = "Show hidden tabs"
-        addActionListener { showHiddenTabsPopup() }
-    }
-
-    /** 调试子标签栏「隐藏标签」按钮宿主：可见性由标签是否溢出决定。 */
-    private val debugMoreTabsHost = JPanel(BorderLayout()).apply {
-        isOpaque = false
-        add(debugMoreTabsButton, BorderLayout.CENTER)
-        isVisible = false
-    }
-
-    /** 调试子标签栏与它的「隐藏标签」按钮并排。 */
+    /** 调试子标签栏容器。 */
     private val debugPageTabsHost = JPanel(BorderLayout()).apply {
         isOpaque = false
         add(debugPageTabs.component, BorderLayout.CENTER)
-        add(debugMoreTabsHost, BorderLayout.EAST)
     }
 
     /** 没有打开任何调试页时的占位提示。 */
@@ -512,7 +492,6 @@ class LuckyNavigatorPanel(
         debugPageTabs.component.addComponentListener(
             object : ComponentAdapter() {
                 override fun componentResized(event: ComponentEvent) {
-                    updateMoreTabsButton(debugPageTabs, debugPageTabsHost, debugMoreTabsButton, debugMoreTabsHost)
                     applyDebugLeftInset()
                 }
             }
@@ -1789,7 +1768,7 @@ class LuckyNavigatorPanel(
         updateDebugCards()
         if (activate) selectTopPage(TopPage.DEBUG)
         refreshTabActions()
-        scheduleMoreTabsUpdate()
+        scheduleTabLayoutUpdate()
         prefill?.let { panel.applyHistoryRecord(it) }
         if (activate) panel.component.requestFocusInWindow()
         persistDebugSession()
@@ -1912,7 +1891,7 @@ class LuckyNavigatorPanel(
         debugPageTabs.addTab(info, index.coerceAtMost(debugPageTabs.tabCount))
         debugPageTabs.select(info, true)
         selectTopPage(TopPage.DEBUG)
-        scheduleMoreTabsUpdate()
+        scheduleTabLayoutUpdate()
         refreshTabActions()
         Disposer.dispose(tab.panel)
         panel.component.requestFocusInWindow()
@@ -1951,7 +1930,7 @@ class LuckyNavigatorPanel(
         updateDebugCards()
         selectTopPage(TopPage.DEBUG)
         refreshTabActions()
-        scheduleMoreTabsUpdate()
+        scheduleTabLayoutUpdate()
         panel.component.requestFocusInWindow()
     }
 
@@ -1964,7 +1943,7 @@ class LuckyNavigatorPanel(
         debugPageTabs.removeTab(info)
         Disposer.dispose(tab.panel)
         updateDebugCards()
-        scheduleMoreTabsUpdate()
+        scheduleTabLayoutUpdate()
         persistDebugSession()
     }
 
@@ -1979,7 +1958,7 @@ class LuckyNavigatorPanel(
         }
         Disposer.dispose(current)
         updateDebugCards()
-        scheduleMoreTabsUpdate()
+        scheduleTabLayoutUpdate()
     }
 
     /** 有调试页时切到子标签栏卡片，全部关闭后显示占位提示。 */
@@ -2004,8 +1983,8 @@ class LuckyNavigatorPanel(
             TopPage.NAVIGATOR -> searchField.requestFocusInWindow()
             TopPage.DEBUG -> {
                 debugPageTabs.selectedInfo?.component?.requestFocusInWindow()
-                // 调试页刚显示时子标签栏才有真实宽度，布局后重新判断溢出
-                scheduleMoreTabsUpdate()
+                // 调试页刚显示时子标签栏才有真实宽度，布局后重新应用左缩进
+                scheduleTabLayoutUpdate()
             }
 
             TopPage.HISTORY -> historyPanel.onShown()
@@ -2038,39 +2017,10 @@ class LuckyNavigatorPanel(
         HISTORY(HISTORY_CARD)
     }
 
-    /**
-     * 标签总宽超过可用宽度时显示「隐藏标签」按钮。
-     *
-     * 判断时先扣除按钮自身宽度，避免按钮出现后把最后一个标签挤掉、
-     * 下一轮又判定不溢出而产生闪烁。
-     */
-    private fun updateMoreTabsButton(
-        tabs: JBTabs,
-        host: JPanel,
-        button: JButton,
-        buttonHost: JPanel
-    ) {
-        if (tabs.tabCount == 0 || host.width <= 0) {
-            buttonHost.isVisible = false
-            return
-        }
-        var needed = 0
-        for (index in 0 until tabs.tabCount) {
-            needed += tabs.getTabLabel(tabs.getTabAt(index)).preferredSize.width
-        }
-        val overflow = needed > host.width - button.preferredSize.width
-        if (buttonHost.isVisible != overflow) {
-            buttonHost.isVisible = overflow
-            host.revalidate()
-            host.repaint()
-        }
-    }
-
-    /** 布局完成后再判断溢出：标签增删时宽度还未分配。 */
-    private fun scheduleMoreTabsUpdate() {
+    /** 布局完成后再同步左缩进与标签动作：标签增删时宽度还未分配。 */
+    private fun scheduleTabLayoutUpdate() {
         SwingUtilities.invokeLater {
             if (!disposed) {
-                updateMoreTabsButton(debugPageTabs, debugPageTabsHost, debugMoreTabsButton, debugMoreTabsHost)
                 // 标签布局完成后才知道 Method 标签页的真实左边缘
                 applyDebugLeftInset()
                 refreshTabActions()
@@ -2193,18 +2143,6 @@ class LuckyNavigatorPanel(
         val local = Point(pointer)
         SwingUtilities.convertPointFromScreen(local, label)
         return local.x >= 0 && local.y >= 0 && local.x < label.width && local.y < label.height
-    }
-
-    /** 弹出调试子标签栏中被隐藏的标签供选择。 */
-    private fun showHiddenTabsPopup() {
-        val popup = JPopupMenu()
-        for (index in 0 until debugPageTabs.tabCount) {
-            val info = debugPageTabs.getTabAt(index)
-            val item = JMenuItem(info.text, info.icon)
-            item.addActionListener { debugPageTabs.select(info, true) }
-            popup.add(item)
-        }
-        popup.show(debugMoreTabsButton, 0, debugMoreTabsButton.height)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -3258,9 +3196,6 @@ class LuckyNavigatorPanel(
         /** 调试标签页动作（关闭）的 place；只影响标签内动作按钮。 */
         private const val TAB_ACTIONS_PLACE = "LuckyNavigatorTabs"
 
-        /** 「隐藏标签」按钮的边长（逻辑像素）。 */
-        private const val MORE_TABS_BUTTON_SIZE = 20
-
         /** 调试标签尚未完成布局时的统一左缩进回退值（逻辑像素）。 */
         private const val DEBUG_LEFT_INSET_FALLBACK = 6
 
@@ -3421,28 +3356,6 @@ private object EmptyTabActionIcon : Icon {
     override fun getIconHeight(): Int = 16
 
     override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) = Unit
-}
-
-/** 「隐藏标签」按钮图标：自绘下箭头，不依赖 SVG 图标绘制链路。 */
-private object MoreTabsIcon : Icon {
-
-    override fun getIconWidth(): Int = 16
-
-    override fun getIconHeight(): Int = 16
-
-    override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) {
-        val g2 = g.create() as Graphics2D
-        try {
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
-            g2.color = JBColor(Color(0x6C707E), Color(0xA8ADB8))
-            g2.stroke = BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-            g2.drawLine(x + 4, y + 6, x + 8, y + 10)
-            g2.drawLine(x + 12, y + 6, x + 8, y + 10)
-        } finally {
-            g2.dispose()
-        }
-    }
 }
 
 /** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */

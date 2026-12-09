@@ -190,7 +190,7 @@ class DebugArgumentCodecTest {
             import com.example.EventListener;
 
             public class LuckyDebugArg1 {
-                public static EventListener create() throws Throwable {
+                public EventListener create() throws Throwable {
                     return event -> System.out.println(event);
                 }
             }
@@ -254,7 +254,7 @@ class DebugArgumentCodecTest {
             jsonCreatable = false
         )
         val source = "public class LuckyDebugArg0 {" +
-            " public static com.example.Page create() { return null; } }"
+            " public com.example.Page create() { return null; } }"
 
         val encoded = DebugArgumentCodec.encodeLabel(
             listOf(DebugLabelInput(0, DebugLabelMode.JAVA, source)),
@@ -269,7 +269,7 @@ class DebugArgumentCodecTest {
     @Test
     fun `label text round trips java code as is`() {
         val listener = parameter("listener", "com.example.EventListener", DebugParameterKind.CODE)
-        val source = "public class L {\n    public static X create() { return null; }\n}"
+        val source = "public class L {\n    public X create() { return null; }\n}"
 
         // Java 代码不是 JSON，缩进与换行必须原样保留
         assertEquals(source, DebugArgumentCodec.formValueOfLabelText(listener, source))

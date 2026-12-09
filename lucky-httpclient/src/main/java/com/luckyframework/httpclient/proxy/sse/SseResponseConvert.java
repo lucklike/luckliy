@@ -15,7 +15,9 @@ import java.io.InputStreamReader;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 
+import static com.luckyframework.httpclient.proxy.spel.InternalRootVarName.$_SSE_LISTENER_$;
 import static com.luckyframework.httpclient.proxy.spel.InternalVarName.__$LISTENER_VAR$__;
+import static com.luckyframework.httpclient.proxy.spel.hook.Lifecycle.SSE_LISTENER;
 
 /**
  * SSE响应转换器
@@ -37,6 +39,10 @@ public class SseResponseConvert extends AbstractConditionalSelectionResponseConv
         if (listener instanceof ContextAware) {
             ((ContextAware) listener).setContext(context.getContext());
         }
+
+        // 添加Root变量和执行钩子SSE_LISTENER
+        setSseListenerVar(context, listener);
+
         try (InputStream in = response.getInputStream(); BufferedReader reader = new BufferedReader(new InputStreamReader(in, resolveCharset(response)))) {
             listener.onOpen(response);
             String line;
@@ -56,19 +62,30 @@ public class SseResponseConvert extends AbstractConditionalSelectionResponseConv
                 ((ContextAware) listener).removeContext();
             }
         }
-        return calculateResult(context, listener, response);
+        return calculateResult(context);
+    }
+
+    /**
+     * 添加Root变量和执行钩子SSE_LISTENER
+     *
+     * @param context  上下文对象
+     * @param listener 监听器
+     */
+    private void setSseListenerVar(ConvertContext context, EventListener listener) {
+        context.getContextVar().addRootVariable($_SSE_LISTENER_$, listener);
+        context.useHook(SSE_LISTENER);
     }
 
 
-    @SuppressWarnings("unchecked")
-    private <T> T calculateResult(ConvertContext context, EventListener listener, Response response) {
+    /**
+     * 计算最的返回值
+     *
+     * @param context 上下文对象
+     * @param <T>     返回值类型
+     * @return 返回值对象
+     */
+    private <T> T calculateResult(ConvertContext context) {
         MethodContext mc = context.getContext();
-
-        Object result = listener.result(mc, response);
-        if (result != null) {
-            return (T) result;
-        }
-
         SseResultConvert sseResultConvert = mc.getMergedAnnotationCheckParent(SseResultConvert.class);
         if (sseResultConvert != null && StringUtils.hasText(sseResultConvert.result())) {
             return mc.parseExpression(sseResultConvert.result());

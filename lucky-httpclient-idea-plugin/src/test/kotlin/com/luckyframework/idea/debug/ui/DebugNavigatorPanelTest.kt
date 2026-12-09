@@ -3,8 +3,10 @@ package com.luckyframework.idea.debug.ui
 import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.diff.DiffContentFactory
 import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.json.JsonFileType
+import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsManager
@@ -31,12 +33,14 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugBinaryResult
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
+import com.luckyframework.idea.debug.invoke.DebugCodeArguments
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentationTargetProvider
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterCollector
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
+import com.luckyframework.idea.debug.invoke.DebugResultScript
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugValidationKind
 import com.luckyframework.idea.debug.invoke.DebugValidationRule
@@ -2115,7 +2119,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertEquals(DebugLabelMode.SIMPLE, panel.labelArgumentModeForTest(1))
             assertEquals(JavaFileType.INSTANCE.name, panel.labelEditorFileTypeForTest(0))
             val source = panel.labelEditorTextForTest(0).orEmpty()
-            assertTrue(source, source.contains("public static Page create()"))
+            assertTrue(source, source.contains("public Page create()"))
         } finally {
             Disposer.dispose(panel)
         }
@@ -2161,7 +2165,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val source = panel.labelEditorTextForTest(1).orEmpty()
             // 虚拟文件名与骨架类名一致，编辑器能按 Java 源码高亮
             assertTrue(source, source.contains("public class LuckyDebugArg1"))
-            assertTrue(source, source.contains("public static EventListener create()"))
+            assertTrue(source, source.contains("public EventListener create()"))
             // 对象参数照旧从 JSON 模板继承字段
             val request = panel.labelEditorTextForTest(0).orEmpty()
             assertTrue(request, request.contains("\"city\""))
@@ -2170,11 +2174,42 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test script virtual file shares the project resolve scope`() {
+        val codeFile = ApplicationManager.getApplication().runReadAction(
+            Computable {
+                DebugCodeFile.create(
+                    project,
+                    DebugResultScript.CLASS_NAME + ".java",
+                    "import org.springframework.stereotype.Component;\n" +
+                        "@Component\n" +
+                        "public class ${DebugResultScript.CLASS_NAME} {\n" +
+                        "    public Object handle(String result) throws Throwable { return result; }\n" +
+                        "}"
+                )
+            }
+        )
+        assertNotNull("script source file should be created", codeFile)
+        try {
+            ApplicationManager.getApplication().runReadAction {
+                // Script 文件与参数代码同走 DebugCodeFile，必须命中扩展点拿项目全量 scope，
+                // 否则骨架里的 import（返回类型、ApplicationContext 等）无法解析
+                val scope = ResolveScopeManager.getInstance(project)
+                    .getResolveScope(codeFile!!.psiFile)
+                assertTrue(
+                    "script file must use a project-wide resolve scope",
+                    scope.isSearchInLibraries
+                )
+            }
+        } finally {
+            codeFile?.release()
+        }
+    }
+
     fun `test code label editor survives mode switches`() {
         val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
         try {
             val source = "public class LuckyDebugArg0 {\n" +
-                "    public static demo.EventListener create() { return null; }\n" +
+                "    public demo.EventListener create() { return null; }\n" +
                 "}"
             panel.setLabelEditorTextForTest(0, source)
 
@@ -2727,10 +2762,400 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
             // Java 与值模式之间切换不丢已写代码
             val skeleton = panel.labelEditorTextForTest(2).orEmpty()
-            assertTrue(skeleton, skeleton.contains("public static EventListener create()"))
+            assertTrue(skeleton, skeleton.contains("public EventListener create()"))
             panel.selectLabelArgumentModeForTest(2, DebugLabelMode.SIMPLE)
             panel.selectLabelArgumentModeForTest(2, DebugLabelMode.JAVA)
             assertEquals(skeleton, panel.labelEditorTextForTest(2))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Java 与 Script 工具栏都提供帮助按钮，图标与文案一致。 */
+    fun `test java and script toolbars offer a code help action`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+
+            // Java 工具栏：重置、历史之后是帮助
+            val javaHelp = panel.labelJavaHelpActionForTest(0)
+            assertNotNull("Java toolbar should offer code help", javaHelp)
+            assertEquals("Code Help", javaHelp?.templatePresentation?.text)
+            assertNotNull("Java help should render as an icon", javaHelp?.templatePresentation?.icon)
+
+            // Script 工具栏同样带帮助按钮
+            val scriptHelp = panel.scriptHelpActionForTest()
+            assertEquals("Code Help", scriptHelp.templatePresentation.text)
+            assertNotNull("Script help should render as an icon", scriptHelp.templatePresentation.icon)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 骨架被改坏时错误直接标在代码区域，右侧重置按钮强制恢复原始模板。 */
+    fun `test label java skeleton is protected and can be reset`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            assertTrue(skeleton, skeleton.contains("@Component"))
+            assertTrue("Java reset should sit right of the editor", panel.labelJavaToolbarOnRightForTest(0))
+            assertNull(panel.labelErrorForTest(0))
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+
+            // 改坏类名，同时改方法体、import 并加辅助方法
+            val broken = skeleton
+                .replace("public class LuckyDebugArg0", "public class Renamed")
+                .replace("import demo.EventListener;\n", "")
+                .replaceFirst("import ", "import java.util.List;\nimport ")
+                .replace(
+                    "        // TODO: return a EventListener instance\n        return null;",
+                    "        System.out.println(\"kept\");\n        return null;"
+                )
+                .replace(
+                    "    }\n}",
+                    "    }\n\n    private EventListener helper() {\n        return null;\n    }\n}"
+                )
+            panel.setLabelEditorTextForTest(0, broken)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals(
+                "Keep the class declaration: public class LuckyDebugArg0",
+                panel.labelJavaSkeletonMessagesForTest(0).firstOrNull()
+            )
+            // 错误范围落在类声明上，编辑器里有实际波浪线
+            assertTrue(panel.labelJavaSkeletonHighlightCountForTest(0) > 0)
+            // 错误不再落到页底红字
+            assertNull(panel.labelErrorForTest(0))
+
+            // 右侧重置按钮：丢弃全部修改，强制恢复原始模板
+            panel.resetLabelJavaCodeForTest(0)
+            assertEquals(skeleton, panel.labelEditorTextForTest(0, DebugLabelMode.JAVA))
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+            assertEquals(0, panel.labelJavaSkeletonHighlightCountForTest(0))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Script 页骨架实时校验与重置；与模板一致时视为没有脚本。 */
+    fun `test script skeleton is protected and can be reset`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            val skeleton = panel.scriptTextForTest()
+            assertTrue(skeleton, skeleton.contains("@Component"))
+            assertTrue("Script reset should sit right of the editor", panel.scriptToolbarOnRightForTest())
+            assertNull(panel.scriptErrorForTest())
+
+            // 删掉 @Component 并改方法体、加辅助方法：右侧重置按钮应丢弃全部修改
+            val broken = skeleton
+                .replace("@Component\n", "")
+                .replace(
+                    "        return result;",
+                    "        System.out.println(\"kept\");\n        return result;"
+                )
+                .replace(
+                    "    }\n}",
+                    "    }\n\n    private Object helper(Object value) {\n        return value;\n    }\n}"
+                )
+            panel.setScriptTextForTest(broken)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals(
+                "Missing @Component on class LuckyDebugResultScript — the launcher creates the instance through Spring",
+                panel.scriptErrorForTest()
+            )
+            // 错误提示直接画在 Script 代码区
+            assertTrue(panel.scriptSkeletonHighlightCountForTest() > 0)
+
+            // 重置：强制恢复骨架并清掉提示
+            panel.resetScriptForTest()
+            assertEquals(skeleton, panel.scriptTextForTest())
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertNull(panel.scriptErrorForTest())
+            assertEquals(0, panel.scriptSkeletonHighlightCountForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 行尾提示里的 Restore 链接直接恢复被改坏的骨架。 */
+    fun `test label java skeleton hint offers a restore link`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+
+            // 改坏类名：行尾提示同时给出可点击的 Restore 链接
+            panel.setLabelEditorTextForTest(
+                0,
+                skeleton.replace("public class LuckyDebugArg0", "public class Renamed")
+            )
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.labelJavaSkeletonHighlightCountForTest(0) > 0)
+
+            assertTrue("hint should expose a restore link", panel.clickLabelJavaRestoreForTest(0))
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals(skeleton, panel.labelEditorTextForTest(0, DebugLabelMode.JAVA))
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Script 行尾提示里的 Restore 链接恢复初始骨架。 */
+    fun `test script skeleton hint offers a restore link`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            val skeleton = panel.scriptTextForTest()
+            panel.setScriptTextForTest(skeleton.replace("@Component\n", ""))
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.scriptSkeletonHighlightCountForTest() > 0)
+
+            assertTrue(panel.clickScriptRestoreForTest())
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertEquals(skeleton, panel.scriptTextForTest())
+            assertNull(panel.scriptErrorForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 历史对比右侧直接包装当前编辑器文档，Diff 里的编辑即写回。 */
+    fun `test history diff current side shares the editor document`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val document = panel.labelJavaDocumentForTest(0)
+                ?: error("Java editor should have a document")
+            val content = DiffContentFactory.getInstance().create(project, document)
+            assertSame(document, content.document)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 行尾 Restore 链接只修骨架结构：类声明恢复，方法体保留。 */
+    fun `test label java restore link keeps the method body`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            val broken = skeleton
+                .replace("public class LuckyDebugArg0", "public class Renamed")
+                // 用户自行增删 import：重置时 import 区原样保留
+                .replace("import demo.EventListener;\n", "")
+                .replaceFirst("import ", "import java.util.List;\nimport ")
+                .replace(
+                    "        // TODO: return a EventListener instance\n        return null;",
+                    "        System.out.println(\"kept\");\n        return null;"
+                )
+                // 用户在骨架类里自己加的辅助方法：重置时不能删
+                .replace(
+                    "    }\n}",
+                    "    }\n\n    private EventListener helper() {\n        return null;\n    }\n}"
+                )
+            panel.setLabelEditorTextForTest(0, broken)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.labelJavaSkeletonHighlightCountForTest(0) > 0)
+
+            assertTrue("restore link should be clickable", panel.clickLabelJavaRestoreForTest(0))
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val restored = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            // 类声明与方法签名恢复，用户写的方法体不变
+            assertTrue(restored, restored.contains("public class LuckyDebugArg0"))
+            assertTrue(restored, restored.contains("System.out.println(\"kept\");"))
+            assertFalse(restored, restored.contains("Renamed"))
+            // import 区也不能动：新增的保留、删除的不回填
+            assertTrue(restored, restored.contains("import java.util.List;"))
+            assertFalse(restored, restored.contains("import demo.EventListener;"))
+            // 用户添加的辅助方法也要保留
+            assertTrue(restored, restored.contains("private EventListener helper()"))
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 入口方法名被改后点击行尾 Restore：恢复 create，类体里其它方法不能丢。 */
+    fun `test label java restore link keeps members when the entry is renamed`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            val broken = skeleton
+                .replace("public EventListener create()", "public EventListener build()")
+                // 用户在骨架类里自己加的辅助方法：重置时不能删
+                .replace(
+                    "    }\n}",
+                    "    }\n\n    private EventListener helper() {\n        return null;\n    }\n}"
+                )
+            panel.setLabelEditorTextForTest(0, broken)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.labelJavaSkeletonHighlightCountForTest(0) > 0)
+
+            assertTrue("restore link should be clickable", panel.clickLabelJavaRestoreForTest(0))
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val restored = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            assertTrue(restored, restored.contains("public EventListener create()"))
+            // 改名的旧方法与辅助方法都保留
+            assertTrue(restored, restored.contains("public EventListener build()"))
+            assertTrue(restored, restored.contains("private EventListener helper()"))
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Script 行尾 Restore 只修结构：handle 签名恢复，方法体与 import 区保留。 */
+    fun `test script restore link keeps the handle body`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            // 存储可能带着上一个用例的脚本：先回到当前方法的默认骨架
+            panel.setScriptTextForTest(DebugResultScript.skeleton(panel.target))
+            val skeleton = panel.scriptTextForTest()
+            val broken = skeleton
+                .replace("public class LuckyDebugResultScript", "public class Renamed")
+                // 用户自行新增的 import：重置时原样保留
+                .replaceFirst("import ", "import java.util.List;\nimport ")
+                .replace(
+                    "        return result;",
+                    "        System.out.println(\"kept\");\n        return result;"
+                )
+                // 用户添加的辅助方法同样保留
+                .replace(
+                    "    }\n}",
+                    "    }\n\n    private Object helper(Object value) {\n        return value;\n    }\n}"
+                )
+            panel.setScriptTextForTest(broken)
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.scriptSkeletonHighlightCountForTest() > 0)
+
+            assertTrue(panel.clickScriptRestoreForTest())
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val restored = panel.scriptTextForTest()
+            assertTrue(restored, restored.contains("public class LuckyDebugResultScript"))
+            assertTrue(restored, restored.contains("public Object handle("))
+            assertTrue(restored, restored.contains("System.out.println(\"kept\");"))
+            assertFalse(restored, restored.contains("Renamed"))
+            assertTrue(restored, restored.contains("import java.util.List;"))
+            assertTrue(restored, restored.contains("private Object helper(Object value)"))
+            assertNull(panel.scriptErrorForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 调试代码编辑器在项目里登记了右键 Local History 的绑定。 */
+    fun `test debug code editors expose local history links`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val links = DebugCodeHistoryLinks.getInstance(project)
+            val javaDocument = panel.labelJavaDocumentForTest(0)
+                ?: error("Java editor should have a document")
+            val javaLink = links.linkOf(javaDocument)
+                ?: error("Java editor should be linked to code history")
+            assertEquals(panel.javaHistoryKeyForTest(0), javaLink.key)
+            assertEquals("Java Code History — listener", javaLink.title)
+
+            panel.openScriptTabForTest()
+            val scriptDocument = panel.scriptDocumentForTest()
+                ?: error("Script editor should have a document")
+            val scriptLink = links.linkOf(scriptDocument)
+                ?: error("Script editor should be linked to code history")
+            assertEquals(panel.scriptHistoryKeyForTest(), scriptLink.key)
+            assertTrue(scriptLink.title, scriptLink.title.startsWith("Script History — "))
+            // 右键菜单组与两个动作已由 plugin.xml 注册
+            val actionManager = ActionManager.getInstance()
+            assertNotNull(actionManager.getAction("LuckyDebug.LocalHistory"))
+            assertNotNull(actionManager.getAction("LuckyDebug.LocalHistory.Show"))
+            assertNotNull(actionManager.getAction("LuckyDebug.LocalHistory.Recent"))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 连续编辑合并进同一个版本：五分钟窗口内只保留最终文本。 */
+    fun `test code history merges rapid edits into one version`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val key = panel.javaHistoryKeyForTest(0)
+            panel.clearCodeHistoryForTest(key)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            val first = skeleton.replace("return null;", "return null; // first")
+            val second = skeleton.replace("return null;", "return null; // second")
+
+            panel.setLabelEditorTextForTest(0, first)
+            panel.flushCodeHistoryForTest()
+            panel.setLabelEditorTextForTest(0, second)
+            panel.flushCodeHistoryForTest()
+            assertEquals(listOf(second), panel.javaCodeHistoryForTest(0))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Args 的 Java 代码与 Script 各自记录编辑历史，供右侧历史按钮查看。 */
+    fun `test code history records java and script edits`() {
+        val panel = panel(
+            parameter("listener", "demo.EventListener", DebugParameterKind.CODE),
+            parameter("other", "demo.EventListener", DebugParameterKind.CODE)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val skeleton = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            // 历史是项目级存储，先清掉其它用例留下的同名方法记录
+            panel.clearCodeHistoryForTest(panel.javaHistoryKeyForTest(0))
+            panel.clearCodeHistoryForTest(panel.javaHistoryKeyForTest(1))
+            panel.clearCodeHistoryForTest(panel.scriptHistoryKeyForTest())
+            assertFalse(panel.javaHistoryKeyForTest(0) == panel.javaHistoryKeyForTest(1))
+            // 没编辑过的参数不产生记录
+            assertTrue(panel.javaCodeHistoryForTest(0).isEmpty())
+            assertTrue(panel.javaCodeHistoryForTest(1).isEmpty())
+
+            // 修改后落库：停止输入时记录新版本，不产生编译错误
+            panel.setLabelEditorTextForTest(
+                0,
+                skeleton.replace("public EventListener create()", "public EventListener create() // edited")
+            )
+            panel.flushCodeHistoryForTest()
+            val edited = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            assertEquals(listOf(edited), panel.javaCodeHistoryForTest(0))
+            assertTrue(panel.labelJavaSkeletonMessagesForTest(0).isEmpty())
+            // 另一个参数不受影响
+            assertTrue(panel.javaCodeHistoryForTest(1).isEmpty())
+
+            // 与最新版本相同的文本不重复记录
+            panel.setLabelEditorTextForTest(0, edited)
+            panel.flushCodeHistoryForTest()
+            assertEquals(1, panel.javaCodeHistoryForTest(0).size)
+
+            // Script 独立记录，以创建时的骨架为基线
+            panel.openScriptTabForTest()
+            val script = panel.scriptTextForTest()
+            assertEquals(listOf(script), panel.scriptCodeHistoryForTest())
+            // 存储可能带着上一次用例的修改：保证本次编辑一定改变了文本
+            val modified = if (script.contains("return result;")) {
+                script.replace("return result;", "return \"changed\";")
+            } else {
+                script + "\n// edited\n"
+            }
+            panel.setScriptTextForTest(modified)
+            panel.flushCodeHistoryForTest()
+            assertEquals(listOf(script, modified), panel.scriptCodeHistoryForTest())
         } finally {
             Disposer.dispose(panel)
         }

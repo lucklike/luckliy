@@ -97,6 +97,11 @@ final class DebugContainer {
         }
     }
 
+    /** 当前运行的 ApplicationContext；容器未启动时为 null。 */
+    Object applicationContext() {
+        return context;
+    }
+
     void stop() {
         Object ctx = context;
         context = null;

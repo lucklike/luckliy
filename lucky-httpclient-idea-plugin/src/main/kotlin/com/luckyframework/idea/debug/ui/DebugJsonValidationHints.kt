@@ -6,21 +6,12 @@ import com.intellij.json.psi.JsonObject
 import com.intellij.json.psi.JsonValue
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Editor
-import com.intellij.openapi.editor.EditorCustomElementRenderer
 import com.intellij.openapi.editor.Inlay
-import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiFile
-import com.intellij.ui.JBColor
-import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugParameterValidator
-import java.awt.Color
-import java.awt.Font
-import java.awt.Graphics
-import java.awt.Rectangle
-import java.awt.RenderingHints
 
 /**
  * JSON 校验错误提示：在出错字段所在行尾绘制红色的错误描述。
@@ -73,8 +64,9 @@ internal class JsonValidationHints(
         }
         lastMessages = byLine.values.flatten().distinct()
         for ((offset, messages) in byLine) {
-            val rendered = VALIDATION_INLAY_PREFIX + messages.distinct().joinToString("；")
-            val inlay = editor.inlayModel.addAfterLineEndElement(offset, true, HintRenderer(rendered))
+            val rendered = ValidationHintInlay.PREFIX + messages.distinct().joinToString("；")
+            val inlay = editor.inlayModel
+                .addAfterLineEndElement(offset, true, ValidationHintInlay.renderer(rendered))
             if (inlay != null) {
                 inlays.add(inlay)
             }
@@ -118,48 +110,5 @@ internal class JsonValidationHints(
             resolved = next
         }
         return value.textRange.endOffset
-    }
-
-    /** 红色提示文本；行尾渲染，不参与文档内容。 */
-    private class HintRenderer(private val text: String) : EditorCustomElementRenderer {
-
-        override fun calcWidthInPixels(inlay: Inlay<*>): Int {
-            val metrics = inlay.editor.contentComponent.getFontMetrics(FONT)
-            return metrics.stringWidth(text)
-        }
-
-        override fun paint(
-            inlay: Inlay<*>,
-            g: Graphics,
-            targetRegion: Rectangle,
-            textAttributes: TextAttributes
-        ) {
-            val g2 = g.create() as java.awt.Graphics2D
-            try {
-                g2.setRenderingHint(
-                    RenderingHints.KEY_TEXT_ANTIALIASING,
-                    RenderingHints.VALUE_TEXT_ANTIALIAS_ON
-                )
-                g2.font = FONT
-                g2.color = COLOR
-                val metrics = g2.fontMetrics
-                val baseline = targetRegion.y +
-                    (targetRegion.height - metrics.height) / 2 + metrics.ascent
-                g2.drawString(text, targetRegion.x, baseline)
-            } finally {
-                g2.dispose()
-            }
-        }
-    }
-
-    private companion object {
-        /** 行尾与 JSON 文本之间留出的间隔，不带括号或图标。 */
-        private const val VALIDATION_INLAY_PREFIX = "  "
-
-        /** 与 Result 失败态同一组红色，深浅主题下都保持可读。 */
-        private val COLOR = JBColor(Color(0xC0392B), Color(0xF28B82))
-
-        /** UI 字体带中文回退，不能直接用 SansSerif。 */
-        private val FONT: Font = UIUtil.getLabelFont().deriveFont(Font.PLAIN, 11f)
     }
 }

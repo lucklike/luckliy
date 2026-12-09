@@ -31,7 +31,8 @@ import java.util.regex.Pattern;
  * Java 代码参数的编译器。
  *
  * 接口/抽象类无法由 Jackson 反序列化，插件在 Label 模式让用户写一段
- * Java 源码：源码里声明一个类并提供 `public static <T> create()`。
+ * Java 源码：源码里声明一个类并提供 `public <T> create()`。类必须标注
+ * @Component 且 create() 为实例方法，由 Spring 容器创建实例并注入依赖；
  * 这里用 JDK 自带编译器在内存中编译，加载后调用 create() 得到方法参数。
  *
  * 编译 classpath 直接取 launcher 进程的 `java.class.path`，与容器本身
@@ -64,8 +65,9 @@ final class DebugCodeArgumentCompiler {
      *
      * @param source       用户编辑的 Java 源码
      * @param expectedType 方法参数的真实类型，用于校验 create() 的返回值
+     * @param context      当前 Spring 容器，@Component 类由它创建实例
      */
-    static Object create(String source, Class<?> expectedType) throws DebugException {
+    static Object create(String source, Class<?> expectedType, Object context) throws DebugException {
         if (source == null || source.trim().isEmpty()) {
             throw error("Java 代码参数为空");
         }
@@ -79,7 +81,7 @@ final class DebugCodeArgumentCompiler {
                 compiled = existing;
             }
         }
-        return instantiate(compiled, expectedType);
+        return instantiate(compiled, expectedType, context);
     }
 
     /**
@@ -187,23 +189,28 @@ final class DebugCodeArgumentCompiler {
         }
     }
 
-    private static Object instantiate(Class<?> generated, Class<?> expectedType) throws DebugException {
+    private static Object instantiate(Class<?> generated, Class<?> expectedType, Object context)
+            throws DebugException {
         Method create;
         try {
             create = generated.getMethod("create");
         } catch (NoSuchMethodException e) {
-            throw error("Java 代码必须提供 public static " + expectedType.getSimpleName()
+            throw error("Java 代码必须提供 public " + expectedType.getSimpleName()
                     + " create() 方法");
-        }
-        if (!Modifier.isStatic(create.getModifiers())) {
-            throw error("Java 代码的 create() 必须是 static 方法");
         }
         if (create.getParameterTypes().length != 0) {
             throw error("Java 代码的 create() 不能带参数");
         }
+        // 只支持 @Component 实例方法：由容器创建实例，@Autowired/@Value 才会生效
+        if (Modifier.isStatic(create.getModifiers()) || !DebugSpringBeans.isComponent(generated)) {
+            throw error("Java 代码的 create() 必须是实例方法，并给类标注 @Component，"
+                    + "launcher 会用 Spring 容器创建实例并注入依赖");
+        }
+        Object instance = DebugSpringBeans.createBean(
+                generated, context, DebugProtocol.ERROR_ARGUMENT_CONVERT);
         Object value;
         try {
-            value = create.invoke(null);
+            value = create.invoke(instance);
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
             throw new DebugException(

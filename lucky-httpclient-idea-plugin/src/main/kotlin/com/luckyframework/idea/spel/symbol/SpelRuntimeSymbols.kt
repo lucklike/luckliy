@@ -183,9 +183,9 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
             }.getOrDefault(false)
             if (scanned) {
                 val costMs = (System.nanoTime() - startNs) / 1_000_000
-                // 全项目扫描只在声明结构变化时发生；耗时与重启决策直接落盘，
-                // 用于确认类型编辑不再引爆到这里
-                logger.info("[LuckyPerf] symbols rebuild: cost=${costMs}ms restart=$needRestart")
+                // 全项目扫描只在声明结构变化时发生；耗时与重启决策走 debug，
+                // 需要确认类型编辑不再引爆到这里时在 Debug Log Settings 打开本类别
+                logger.debug("[LuckyPerf] symbols rebuild: cost=${costMs}ms restart=$needRestart")
             }
             if (needRestart) {
                 scheduleDaemonRestart(project)

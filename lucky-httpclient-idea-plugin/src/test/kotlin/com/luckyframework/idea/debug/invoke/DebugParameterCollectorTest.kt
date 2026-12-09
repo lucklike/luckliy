@@ -499,7 +499,7 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertTrue(nestedSource, nestedSource.contains("import p.Handler;"))
         assertTrue(nestedSource, nestedSource.contains("import p.Response;"))
         assertTrue(nestedSource, nestedSource.contains("import p.Result;"))
-        assertTrue(nestedSource, nestedSource.contains("public static Handler<Result<Response>> create()"))
+        assertTrue(nestedSource, nestedSource.contains("public Handler<Result<Response>> create()"))
 
         // 通配符：extends/super/无界都保留在原位，只给边界类型加 import
         val wildcards = collect("wildcards")
@@ -508,12 +508,12 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals("p.Handler<?>", wildcards[2].genericTypeName)
         val extendsSource = DebugCodeArguments.skeleton(wildcards[0])
         assertTrue(extendsSource, extendsSource.contains("import p.Response;"))
-        assertTrue(extendsSource, extendsSource.contains("public static Handler<? extends Response> create()"))
+        assertTrue(extendsSource, extendsSource.contains("public Handler<? extends Response> create()"))
         val superSource = DebugCodeArguments.skeleton(wildcards[1])
-        assertTrue(superSource, superSource.contains("public static Handler<? super Response> create()"))
+        assertTrue(superSource, superSource.contains("public Handler<? super Response> create()"))
         val anySource = DebugCodeArguments.skeleton(wildcards[2])
         assertFalse(anySource, anySource.contains("import p.Response;"))
-        assertTrue(anySource, anySource.contains("public static Handler<?> create()"))
+        assertTrue(anySource, anySource.contains("public Handler<?> create()"))
 
         // 数组类型实参：保留 []，java.lang 组件不生成 import
         val arrays = collect("arrays")
@@ -522,14 +522,14 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals("p.Handler<java.util.List<p.Response>[]>", arrays[2].genericTypeName)
         val objectArraySource = DebugCodeArguments.skeleton(arrays[0])
         assertTrue(objectArraySource, objectArraySource.contains("import p.Response;"))
-        assertTrue(objectArraySource, objectArraySource.contains("public static Handler<Response[]> create()"))
+        assertTrue(objectArraySource, objectArraySource.contains("public Handler<Response[]> create()"))
         val stringArraySource = DebugCodeArguments.skeleton(arrays[1])
         assertFalse(stringArraySource, stringArraySource.contains("import java.lang.String;"))
-        assertTrue(stringArraySource, stringArraySource.contains("public static Handler<String[]> create()"))
+        assertTrue(stringArraySource, stringArraySource.contains("public Handler<String[]> create()"))
         // 参数化类型的数组：[] 必须留在泛型实参末尾，不能被当成 <> 的闭合符
         val nestedArraySource = DebugCodeArguments.skeleton(arrays[2])
         assertTrue(nestedArraySource, nestedArraySource.contains("import java.util.List;"))
-        assertTrue(nestedArraySource, nestedArraySource.contains("public static Handler<List<Response>[]> create()"))
+        assertTrue(nestedArraySource, nestedArraySource.contains("public Handler<List<Response>[]> create()"))
         assertFalse(nestedArraySource, nestedArraySource.contains(">[;"))
     }
 
@@ -603,7 +603,7 @@ class DebugParameterCollectorTest : BasePlatformTestCase() {
         assertEquals("p.Api.Outer.InnerHandler", handler.genericTypeName)
         val source = DebugCodeArguments.skeleton(handler)
         assertTrue(source, source.contains("import p.Api.Outer.InnerHandler;"))
-        assertTrue(source, source.contains("public static InnerHandler create() throws Throwable"))
+        assertTrue(source, source.contains("public InnerHandler create() throws Throwable"))
 
         // 嵌套类数组同样用 binary name，getTypeName() 的数组形式是 `类型名[]`
         assertEquals("p.Api\$NestedItem[]", target.parameters[1].typeName)
