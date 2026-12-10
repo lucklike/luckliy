@@ -30,7 +30,10 @@ object DebugProtocol {
     const val STATE_FAILED = "FAILED"
     const val STATE_STOPPED = "STOPPED"
 
-    const val DEFAULT_TIMEOUT_MILLIS = 60_000L
+    /** 单次方法调用的默认超时（秒）；未单独设置超时的方法使用该值。 */
+    const val DEFAULT_TIMEOUT_SECONDS = 60
+
+    const val DEFAULT_TIMEOUT_MILLIS = DEFAULT_TIMEOUT_SECONDS * 1000L
     const val CONNECT_TIMEOUT_MILLIS = 5_000
     const val PING_INTERVAL_MILLIS = 10_000L
 }

@@ -11,13 +11,13 @@ import javax.swing.ListSelectionModel
  *
  * - 关闭平台隔行条纹，记录行统一使用表格底色；
  * - 鼠标悬停只高亮记录行，分组标题保持原底色；
- * - 选中行使用选择背景色，且只允许单选。
+ * - 选中行使用选择背景色，允许 Ctrl/⌘ 多选（用于对比）。
  */
 class DebugCallHistoryPanelRowStyleTest : BasePlatformTestCase() {
 
     private lateinit var panel: DebugCallHistoryPanel
 
-    fun testRowsAreNotStripedAndSelectionIsSingle() {
+    fun testRowsAreNotStripedAndSelectionIsMultiple() {
         prepareRecords()
 
         try {
@@ -26,12 +26,19 @@ class DebugCallHistoryPanelRowStyleTest : BasePlatformTestCase() {
                 val table = panel.tableForTest()
 
                 assertFalse(table.isStriped)
-                assertEquals(ListSelectionModel.SINGLE_SELECTION, table.selectionModel.selectionMode)
+                assertEquals(
+                    ListSelectionModel.MULTIPLE_INTERVAL_SELECTION,
+                    table.selectionModel.selectionMode
+                )
 
-                // 切换到另一行后仍只有一行选中
+                // 无修饰键点选另一行时仍只有一行选中
                 table.setRowSelectionInterval(2, 2)
                 table.setRowSelectionInterval(3, 3)
                 assertEquals(1, table.selectedRowCount)
+
+                // Ctrl 追加选区：两行同时选中（多选用于对比）
+                table.addRowSelectionInterval(2, 2)
+                assertEquals(2, table.selectedRowCount)
             }
         } finally {
             disposePanel()

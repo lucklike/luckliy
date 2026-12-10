@@ -3,7 +3,7 @@ package com.luckyframework.idea.debug.history
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 
 /**
- * 详情顶部信息：方法名、状态、请求、模块与提示，以及 HTML 转义。
+ * 详情顶部信息：方法名、状态、请求与返回类型，以及 HTML 转义。
  */
 class DebugCallHistoryDetailRendererTest : BasePlatformTestCase() {
 
@@ -14,8 +14,10 @@ class DebugCallHistoryDetailRendererTest : BasePlatformTestCase() {
         assertTrue(html.contains("SUCCESS"))
         assertTrue(html.contains("POST"))
         assertTrue(html.contains("/api/users"))
-        assertTrue(html.contains("Module: demo&lt;module&gt;"))
-        assertTrue(html.contains("Double-click the record"))
+        assertTrue(html.contains("Return type: java.lang.String"))
+        // 头部已清理：模块名由列表分组标题展示，双击提示属冗余说明
+        assertFalse(html.contains("Module:"))
+        assertFalse(html.contains("Double-click"))
     }
 
     fun testHeaderShowsTagChipBeforeMethodName() {

@@ -45,6 +45,7 @@ import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugValidationKind
 import com.luckyframework.idea.debug.invoke.DebugValidationRule
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
+import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
 import java.awt.Color
@@ -78,6 +79,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         settings.loadState(LuckyHttpClientSettings.State())
         // Args 是项目级持久化，测试方法之间清空，避免上一个用例的输入被下一个恢复
         DebugArgumentsStore.getInstance(project).getState().entries.clear()
+        // 调用超时同样按项目持久化，用例之间隔离
+        DebugTimeoutStore.getInstance(project).apply {
+            getState().entries.clear()
+            putGlobalTimeoutSeconds(DebugProtocol.DEFAULT_TIMEOUT_SECONDS)
+        }
     }
 
     override fun tearDown() {
@@ -85,6 +91,39 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             originalSettings?.let { LuckyHttpClientSettings.getInstance().loadState(it) }
         } finally {
             super.tearDown()
+        }
+    }
+
+    /** 调用超时按方法持久化：默认沿用协议值，设置后重新打开同一方法仍能读到。 */
+    fun `test invoke timeout defaults to protocol value and is stored per method`() {
+        val panel = panel()
+        try {
+            assertEquals(DebugProtocol.DEFAULT_TIMEOUT_SECONDS, panel.timeoutSeconds())
+            panel.setTimeoutSeconds(180)
+            assertEquals(180, panel.timeoutSeconds())
+
+            val reopened = panel()
+            try {
+                assertEquals(180, reopened.timeoutSeconds())
+            } finally {
+                Disposer.dispose(reopened)
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 全局超时是未单独设置超时方法的默认值，方法级设置优先。 */
+    fun `test invoke timeout falls back to global timeout`() {
+        DebugTimeoutStore.getInstance(project).putGlobalTimeoutSeconds(240)
+        val panel = panel()
+        try {
+            assertEquals(240, panel.timeoutSeconds())
+
+            panel.setTimeoutSeconds(30)
+            assertEquals(30, panel.timeoutSeconds())
+        } finally {
+            Disposer.dispose(panel)
         }
     }
 

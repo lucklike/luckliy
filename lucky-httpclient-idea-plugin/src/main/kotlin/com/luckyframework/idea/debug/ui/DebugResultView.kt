@@ -21,6 +21,7 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
@@ -225,7 +226,7 @@ internal class DebugResultView(
     }
 
     /**
-     * XML/HTML 结果背后的虚拟 PSI 文件：平台折叠 builder 只能基于 PSI 计算折叠区。
+     * XML 结果背后的虚拟 PSI 文件：平台折叠 builder 只能基于 PSI 计算折叠区。
      * 与 JSON 一样显式开启事件系统，否则 2026.3 中取不到 virtualFile。
      */
     private val xmlPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
@@ -235,13 +236,21 @@ internal class DebugResultView(
             )
         }
     )
-    private val htmlPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
-        Computable {
-            PsiFileFactory.getInstance(project).createFileFromText(
-                HTML_FILE_NAME, htmlFileType, "", System.currentTimeMillis(), true
-            )
-        }
-    )
+    /**
+     * HTML 结果背后的虚拟 PSI 文件：改到后台线程创建，不在面板构造期同步建。
+     *
+     * 创建 HTML PSI 会触发平台的语言替换（WebFrameworkHtmlLanguageSubstitutor →
+     * PolyContext），后者要沿虚拟文件所在目录向上查找 angular.json / package.json
+     * 等上下文文件，属于 VFS 慢操作；在 EDT 上同步执行会冻结 UI
+     * （SlowOperations 报 slow operation may freeze UI）。
+     * 因此延后到后台创建，编辑器先挂普通文档，就绪后再热切换成 PSI 文档。
+     */
+    @Volatile
+    private var htmlPsiFile: PsiFile? = null
+
+    /** HTML PSI 是否已在后台排队创建，避免重复提交。 */
+    @Volatile
+    private var htmlPsiPreparing = false
     private val yamlPsiFile: PsiFile = createResultPsiFile(YAML_FILE_NAME, yamlFileType)
     private val propertiesPsiFile: PsiFile =
         createResultPsiFile(PROPERTIES_FILE_NAME, propertiesFileType)
@@ -259,6 +268,70 @@ internal class DebugResultView(
         )
 
     /**
+     * 后台准备 HTML 虚拟 PSI，就绪后热切换到 HTML 编辑器。
+     *
+     * 创建 HTML PSI 会触发语言替换并扫描 VFS 找 Web 框架上下文文件（慢操作），
+     * 只能放在后台读操作里做；完成后在 EDT 上把编辑器从普通文档换成 PSI 文档，
+     * 正文随之迁移，折叠与格式化重新生效。
+     * 测试环境没有 UI 冻结风险，保留同步创建，让折叠/格式化断言可立即使用。
+     */
+    private fun ensureHtmlPsiReady() {
+        if (htmlPsiFile != null || htmlPsiPreparing) {
+            return
+        }
+        if (ApplicationManager.getApplication().isUnitTestMode) {
+            val prepared = createHtmlPsi() ?: return
+            htmlPsiFile = prepared.first
+            applyHtmlPsi(prepared.second)
+            return
+        }
+        htmlPsiPreparing = true
+        AppExecutorUtil.getAppExecutorService().execute {
+            if (disposed || project.isDisposed) {
+                htmlPsiPreparing = false
+                return@execute
+            }
+            val prepared = runCatching { createHtmlPsi() }.getOrNull()
+            if (prepared == null) {
+                // 创建失败（如项目已关闭）：释放标记，后续展示 HTML 结果时再试
+                htmlPsiPreparing = false
+                return@execute
+            }
+            ApplicationManager.getApplication().invokeLater {
+                if (disposed || project.isDisposed) {
+                    return@invokeLater
+                }
+                htmlPsiPreparing = false
+                htmlPsiFile = prepared.first
+                applyHtmlPsi(prepared.second)
+            }
+        }
+    }
+
+    /** 读操作里创建 HTML 虚拟 PSI 与它的文档；调用方负责决定放在哪个线程。 */
+    private fun createHtmlPsi(): Pair<PsiFile, Document>? =
+        ApplicationManager.getApplication().runReadAction(
+            Computable {
+                val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
+                    HTML_FILE_NAME, htmlFileType, "", System.currentTimeMillis(), true
+                )
+                psiFile.viewProvider.document?.let { psiFile to it }
+            }
+        )
+
+    /** HTML 编辑器从普通文档热切换到 PSI 文档，正文随之迁移，折叠与格式化恢复。 */
+    private fun applyHtmlPsi(document: Document) {
+        // 普通文档上的正文迁移到 PSI 文档，切换后折叠/格式化都以 PSI 为准
+        val text = htmlField.document.text
+        htmlField.setNewDocumentAndFileType(htmlFileType, document)
+        if (text.isNotEmpty()) {
+            htmlField.setText(text)
+            scheduleFoldRegions(htmlField.getEditor(false), ResultLanguage.HTML)
+        }
+        toolbar.updateActionsAsync()
+    }
+
+    /**
      * 三个虚拟文件的文档。
      *
      * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
@@ -270,9 +343,6 @@ internal class DebugResultView(
     )
     private val xmlDocument: Document? = ApplicationManager.getApplication().runReadAction(
         Computable { xmlPsiFile.viewProvider.document }
-    )
-    private val htmlDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { htmlPsiFile.viewProvider.document }
     )
     private val yamlDocument: Document? = ApplicationManager.getApplication().runReadAction(
         Computable { yamlPsiFile.viewProvider.document }
@@ -374,8 +444,14 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
+    /**
+     * HTML 源码编辑器：先挂普通文档，语法高亮按文件类型构建、不依赖 PSI。
+     *
+     * HTML 的虚拟 PSI 要等 [ensureHtmlPsiReady] 在后台建好后才能用，
+     * 就绪时编辑器热切换到 PSI 文档，折叠与格式化随之可用。
+     */
     private val htmlField = object : EditorTextField(
-        htmlDocument,
+        EditorFactory.getInstance().createDocument(""),
         project,
         htmlFileType
     ) {
@@ -1001,6 +1077,8 @@ internal class DebugResultView(
         sqlField.setDisposedWith(disposable)
         plainField.setDisposedWith(disposable)
         Disposer.register(disposable, expressionBar)
+        // HTML 虚拟 PSI 的创建会扫 VFS 找 Web 框架上下文文件，放到后台，避免阻塞 EDT
+        ensureHtmlPsiReady()
     }
 
     /**
@@ -2783,7 +2861,12 @@ internal class DebugResultView(
 
     /** 当前卡片能否格式化：只限 JSON/XML/HTML 源码卡片，且正文非空。 */
     private fun formatAvailable(): Boolean {
-        if (!isEditorCard() || !supportsFormatting(languageOfCard(currentCard))) {
+        val language = languageOfCard(currentCard)
+        if (!isEditorCard() || !supportsFormatting(language)) {
+            return false
+        }
+        // HTML 虚拟 PSI 还在后台准备：先置灰，就绪后工具栏刷新自动启用
+        if (language == ResultLanguage.HTML && htmlPsiFile == null) {
             return false
         }
         return (cardField(currentCard)?.document?.textLength ?: 0) > 0
@@ -2832,7 +2915,8 @@ internal class DebugResultView(
         when (languageOfCard(currentCard)) {
             ResultLanguage.JSON -> formatWithPlatform(jsonPsiFile)
             ResultLanguage.XML -> formatWithPlatform(xmlPsiFile)
-            ResultLanguage.HTML -> formatWithPlatform(htmlPsiFile)
+            // HTML PSI 在后台创建，未就绪时跳过（入口此时置灰）
+            ResultLanguage.HTML -> htmlPsiFile?.let { formatWithPlatform(it) } ?: ensureHtmlPsiReady()
             ResultLanguage.YAML -> formatWithPlatform(yamlPsiFile)
             ResultLanguage.PROPERTIES -> formatWithPlatform(propertiesPsiFile)
             ResultLanguage.JAVA -> formatWithPlatform(javaPsiFile)

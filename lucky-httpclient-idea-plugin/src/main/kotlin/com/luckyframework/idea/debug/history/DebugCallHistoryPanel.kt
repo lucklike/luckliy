@@ -7,7 +7,6 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.JBColor
-import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -15,6 +14,8 @@ import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.invoke.DebugTarget
+import com.luckyframework.idea.debug.ui.DividerGripSplitter
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -52,6 +53,11 @@ import javax.swing.table.TableCellRenderer
  * 数据来自项目级 [DebugCallHistoryService]：调用可能来自任意调试页，
  * 面板只读快照并在记录变化时刷新。双击一行等价于打开该方法对应的调试页，
  * 具体导航由 [onOpenRecord] 注入（避免面板直接依赖 PSI 与导航容器）。
+ *
+ * 列表支持多选：选中一条时下方展示单条详情，选中两条时切换为平台原生
+ * 左右 diff，选中三到四条时切换为并排对比，方便比较同一接口多次调用的
+ * 参数与结果。[showMethodHistory] 是调试标签右键菜单的入口，只保留指定
+ * 方法的调用记录。
  */
 class DebugCallHistoryPanel(
     private val project: Project,
@@ -59,6 +65,9 @@ class DebugCallHistoryPanel(
 ) : Disposable {
 
     private val service = DebugCallHistoryService.getInstance(project)
+
+    /** 方法维度过滤：从调试标签右键「Show Call History」进入时设置。 */
+    private var methodFilter: DebugCallMethodFilter? = null
 
     @Volatile
     private var disposed = false
@@ -145,7 +154,8 @@ class DebugCallHistoryPanel(
         fillsViewportHeight = true
         // 记录行统一使用表格底色，不用平台的隔行条纹
         isStriped = false
-        setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
+        // 多选用于对比：两条走原生左右 diff，三条及以上并排对比
+        setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
         autoResizeMode = JTable.AUTO_RESIZE_ALL_COLUMNS
         tableHeader.reorderingAllowed = false
         // 平台悬停会一并覆盖分组标题底色；改由渲染器按记录行自行绘制
@@ -249,6 +259,38 @@ class DebugCallHistoryPanel(
         addActionListener { clearAllHistory() }
     }
 
+    /** 方法过滤标签：从调试标签右键进入时显示当前方法的短名。 */
+    private val methodFilterLabel = JBLabel().apply {
+        icon = AllIcons.Nodes.Method
+        foreground = UIUtil.getLabelForeground()
+        border = JBUI.Borders.empty(2, 6, 2, 2)
+    }
+
+    /** 清除方法过滤：恢复为全部方法的调用记录。 */
+    private val methodFilterClear = JButton(AllIcons.Actions.Close).apply {
+        toolTipText = "Show calls of every method"
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(20, 20)
+        addActionListener { clearMethodFilter() }
+    }
+
+    /** 方法过滤条：过滤生效时占据搜索框左侧，未过滤时整条隐藏。 */
+    private val methodFilterBar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), 0)).apply {
+        isOpaque = false
+        border = JBUI.Borders.compound(
+            JBUI.Borders.empty(0, 2),
+            JBUI.Borders.customLine(JBColor.border())
+        )
+        add(methodFilterLabel)
+        add(methodFilterClear)
+        isVisible = false
+    }
+
     private val searchField = SearchTextField().apply {
         textEditor.emptyText.text = "Filter calls by time, method, status, duration, or arguments"
         toolTipText = "Filter recorded calls"
@@ -263,6 +305,7 @@ class DebugCallHistoryPanel(
 
     private val toolbar = JPanel(BorderLayout()).apply {
         border = JBUI.Borders.empty(4, 4, 2, 4)
+        add(methodFilterBar, BorderLayout.WEST)
         add(searchField, BorderLayout.CENTER)
         add(
             JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
@@ -274,13 +317,25 @@ class DebugCallHistoryPanel(
         )
     }
 
-    /** 详情区：顶部信息（含跳转按钮）+ Arguments/Result/Script 只读代码页。 */
+    /** 单条记录详情：顶部信息（含跳转按钮）+ Arguments/Result/Script 只读代码页。 */
     private val detailPanel = DebugCallHistoryDetailPanel(project, onOpenRecord)
 
-    /** 上方记录列表、下方详情，分隔条可拖动。 */
-    private val splitter = OnePixelSplitter(true, DEFAULT_LIST_PROPORTION).apply {
+    /** 多选对比：两条用平台原生 diff，三条及以上并排展示。 */
+    private val comparePanel = DebugCallHistoryComparePanel(project, this)
+
+    /** 详情卡片：单条记录用 [detailPanel]，多选切换为 [comparePanel]。 */
+    private val detailCards = JPanel(CardLayout()).apply {
+        add(detailPanel.component, DETAIL_CARD)
+        add(comparePanel.component, COMPARE_CARD)
+    }
+
+    /** 当前展示的详情卡片；只在卡片真正切换时重新布局。 */
+    private var currentDetailCard = DETAIL_CARD
+
+    /** 上方记录列表、下方详情/对比，分隔条可拖动，交界处中央显示抓手。 */
+    private val splitter = DividerGripSplitter(true, DEFAULT_LIST_PROPORTION).apply {
         firstComponent = listCards
-        secondComponent = detailPanel.component
+        secondComponent = detailCards
         border = JBUI.Borders.empty()
     }
 
@@ -329,9 +384,88 @@ class DebugCallHistoryPanel(
         table.requestFocusInWindow()
     }
 
-    /** 当前选中的记录；选中分组标题或没有选中时返回 null。 */
+    /** 当前选中的记录（锚点行）；选中分组标题或没有选中时返回 null。 */
     fun selectedRecord(): DebugCallRecord? =
         (visibleRows.getOrNull(table.selectedRow) as? DebugCallHistoryRow.Call)?.record
+
+    /**
+     * 调试标签右键「Show Call History」入口：只看该方法的历史，并回到跟随最新记录。
+     *
+     * 方法过滤与搜索框的文本过滤叠加：进入时清空文本过滤，避免上一次搜索把
+     * 本次目标隐藏；工具栏过滤条显示当前方法，可一键清除恢复全部记录。
+     */
+    fun showMethodHistory(target: DebugTarget) {
+        if (disposed) {
+            return
+        }
+        methodFilter = DebugCallMethodFilter.of(target)
+        // 清空搜索词；文档监听自身会触发一次刷新，下面再显式刷新保证过滤条同步
+        if (searchField.text.isNotEmpty()) {
+            searchField.text = ""
+        }
+        followNewest = true
+        refreshMethodFilterBar()
+        refreshFromService()
+    }
+
+    /** 清除方法过滤：恢复展示全部方法的记录。 */
+    private fun clearMethodFilter() {
+        if (methodFilter == null) {
+            return
+        }
+        methodFilter = null
+        followNewest = true
+        refreshMethodFilterBar()
+        refreshFromService()
+    }
+
+    /** 同步方法过滤条的可见性与文案。 */
+    private fun refreshMethodFilterBar() {
+        val filter = methodFilter
+        methodFilterBar.isVisible = filter != null
+        if (filter != null) {
+            methodFilterLabel.text = filter.label
+            methodFilterLabel.toolTipText = filter.tooltip
+        }
+        toolbar.revalidate()
+        toolbar.repaint()
+    }
+
+    /** 当前生效的方法过滤标签；未过滤时返回 null。 */
+    internal fun methodFilterLabelForTest(): String? =
+        if (methodFilterBar.isVisible) methodFilterLabel.text else null
+
+    /** 模拟点击过滤条上的清除按钮。 */
+    internal fun clearMethodFilterForTest() = methodFilterClear.doClick(0)
+
+    /** 详情区当前是否处于多选对比模式。 */
+    internal fun comparingForTest(): Boolean = currentDetailCard == COMPARE_CARD
+
+    /** 对比视图中的记录 id，按列顺序排列。 */
+    internal fun compareRecordIdsForTest(): List<Long> = comparePanel.recordIds()
+
+    /** 对比视图的代码页标题（Args / Result / Script）。 */
+    internal fun compareTabTitlesForTest(): List<String> = comparePanel.tabTitlesForTest()
+
+    /** 对比视图各代码页每列的差异区间，供测试验证差异高亮的落点。 */
+    internal fun compareDiffRangesForTest(tabTitle: String): List<List<IntRange>> =
+        comparePanel.diffRangesForTest(tabTitle)
+
+    /** 当前对比是否使用平台原生左右 diff（仅选中两条时）。 */
+    internal fun compareUsesNativeDiffForTest(): Boolean = comparePanel.usesNativeDiffForTest()
+
+    /** 原生 diff 两侧的文本，供测试验证对比数据来源。 */
+    internal fun compareNativeDiffTextsForTest(tabTitle: String): Pair<String, String>? =
+        comparePanel.nativeDiffTextsForTest(tabTitle)
+
+    /** 模拟 Ctrl 点选多行，触发与真实点选一致的选中监听。 */
+    internal fun selectRowsForTest(rows: List<Int>) {
+        if (rows.isEmpty()) {
+            return
+        }
+        table.setRowSelectionInterval(rows.first(), rows.first())
+        rows.drop(1).forEach { table.addRowSelectionInterval(it, it) }
+    }
 
     /** 设置过滤词；供测试与渲染预览验证过滤/高亮。 */
     internal fun setFilterTextForTest(text: String) {
@@ -409,14 +543,16 @@ class DebugCallHistoryPanel(
         }
         val previousId = selectedRecord()?.id
         val all = service.snapshot()
+        // 方法过滤先收窄范围，再在范围内按搜索词过滤
+        val scoped = methodFilter?.let { filter -> all.filter { filter.matches(it) } } ?: all
         val query = searchField.text.trim()
         // 渲染器读取同一过滤词高亮命中片段；先赋值再刷新模型
         activeQuery = query
         visibleRecords.clear()
         visibleRecords += if (query.isEmpty()) {
-            all
+            scoped
         } else {
-            all.filter { DebugCallHistorySearch.matches(it, query) }
+            scoped.filter { DebugCallHistorySearch.matches(it, query) }
         }
         // 行结构重建后旧的悬停行号可能指向别的记录，先清除
         hoveredRow = -1
@@ -430,8 +566,8 @@ class DebugCallHistoryPanel(
         } finally {
             updatingSelection = false
         }
-        updateCount(all.size)
-        updateEmptyState(all.isEmpty())
+        updateCount(scoped.size, all.size)
+        updateEmptyState(all.isEmpty(), scoped.isEmpty())
         when {
             followNewest && visibleRecords.isNotEmpty() -> selectRecord(visibleRecords.first())
             previousId != null -> {
@@ -486,18 +622,22 @@ class DebugCallHistoryPanel(
         refreshFromService()
     }
 
-    /** 右键菜单：删除单条记录、日期分组或模块分组。 */
+    /** 右键菜单：删除单条记录、选中多条记录、日期分组或模块分组。 */
     private fun showRowPopup(event: MouseEvent) {
         val row = table.rowAtPoint(event.point).takeIf { it >= 0 } ?: return
         val item = visibleRows.getOrNull(row) ?: return
-        updatingSelection = true
-        try {
-            table.setRowSelectionInterval(row, row)
-        } finally {
-            updatingSelection = false
+        // 右键已选中的行时保留多选，便于对整组记录操作；否则改为只选当前行
+        if (!table.isRowSelected(row)) {
+            updatingSelection = true
+            try {
+                table.setRowSelectionInterval(row, row)
+            } finally {
+                updatingSelection = false
+            }
         }
         updateDetail()
         followNewest = false
+        val selectedCalls = selectedRecords()
         val menu = JPopupMenu()
         when (item) {
             is DebugCallHistoryRow.Call -> {
@@ -509,11 +649,22 @@ class DebugCallHistoryPanel(
                     }
                 )
                 menu.addSeparator()
-                menu.add(
-                    JMenuItem("Delete Record", AllIcons.Actions.GC).apply {
-                        addActionListener { deleteCall(item.record) }
-                    }
-                )
+                if (selectedCalls.size > 1) {
+                    menu.add(
+                        JMenuItem(
+                            "Delete Selected Records (${selectedCalls.size})",
+                            AllIcons.Actions.GC
+                        ).apply {
+                            addActionListener { deleteCalls(selectedCalls) }
+                        }
+                    )
+                } else {
+                    menu.add(
+                        JMenuItem("Delete Record", AllIcons.Actions.GC).apply {
+                            addActionListener { deleteCall(item.record) }
+                        }
+                    )
+                }
             }
 
             is DebugCallHistoryRow.Group -> {
@@ -534,8 +685,13 @@ class DebugCallHistoryPanel(
         menu.show(table, event.x, event.y)
     }
 
-    /** 键盘 Delete：按当前选中行类型删除。 */
+    /** 键盘 Delete：多选时删除选中的记录，否则按当前行类型删除。 */
     private fun deleteSelectedRow(skipGroupConfirmation: Boolean = false) {
+        val selectedCalls = selectedRecords()
+        if (selectedCalls.size > 1) {
+            deleteCalls(selectedCalls, skipGroupConfirmation)
+            return
+        }
         when (val item = visibleRows.getOrNull(table.selectedRow)) {
             // 单条记录直接删除，不再弹确认
             is DebugCallHistoryRow.Call -> deleteCall(item.record)
@@ -547,6 +703,20 @@ class DebugCallHistoryPanel(
     /** 删除单条记录：调用历史可重新产生，直接删除不打断操作。 */
     private fun deleteCall(record: DebugCallRecord) {
         service.remove(setOf(record.id))
+    }
+
+    /** 删除一组选中的记录：多条删除不可撤销，先确认再执行。 */
+    private fun deleteCalls(records: List<DebugCallRecord>, skipConfirmation: Boolean = false) {
+        if (records.size <= 1) {
+            records.firstOrNull()?.let(::deleteCall)
+            return
+        }
+        if (!skipConfirmation &&
+            !confirmDelete("Delete ${records.size} recorded call(s)?", "Delete Call History")
+        ) {
+            return
+        }
+        service.remove(records.map { it.id }.toSet())
     }
 
     /** 打开标记编辑对话框；确认后写回服务，列表与详情由服务通知刷新。 */
@@ -625,22 +795,30 @@ class DebugCallHistoryPanel(
         updateDetail()
     }
 
-    private fun updateCount(total: Int) {
+    /** 计数按当前方法范围展示；文本过滤生效时再带上「命中/范围内总数」。 */
+    private fun updateCount(scopedTotal: Int, allTotal: Int) {
         val filtered = visibleRecords.size
-        countLabel.text = if (filtered == total) {
-            if (total == 1) "1 call" else "$total calls"
-        } else {
-            "$filtered of $total calls"
+        countLabel.text = when {
+            filtered != scopedTotal -> "$filtered of $scopedTotal calls"
+            scopedTotal == 1 -> "1 call"
+            else -> "$scopedTotal calls"
         }
-        clearButton.isEnabled = total > 0
+        clearButton.isEnabled = allTotal > 0
     }
 
-    private fun updateEmptyState(noRecords: Boolean) {
-        emptyState.text = if (noRecords) {
-            "<html><div style='text-align:center;'>No calls recorded yet.<br>" +
-                "Run a method from the <b>Debug</b> tab to see it here.</div></html>"
-        } else {
-            "<html><div style='text-align:center;'>No calls match the current filter.</div></html>"
+    /** 空列表占位：全局无记录、方法范围内无记录与过滤无结果使用不同文案。 */
+    private fun updateEmptyState(noRecords: Boolean, noScopedRecords: Boolean = false) {
+        emptyState.text = when {
+            noRecords ->
+                "<html><div style='text-align:center;'>No calls recorded yet.<br>" +
+                    "Run a method from the <b>Debug</b> tab to see it here.</div></html>"
+
+            noScopedRecords ->
+                "<html><div style='text-align:center;'>No calls recorded for this method yet.<br>" +
+                    "Run it from the <b>Debug</b> tab to see it here.</div></html>"
+
+            else ->
+                "<html><div style='text-align:center;'>No calls match the current filter.</div></html>"
         }
         (listCards.layout as CardLayout).show(
             listCards,
@@ -650,8 +828,34 @@ class DebugCallHistoryPanel(
         listCards.repaint()
     }
 
+    /** 选中一条展示单条详情，选中多条切换为对比；分组行不参与详情。 */
     private fun updateDetail() {
-        detailPanel.show(selectedRecord())
+        val records = selectedRecords()
+        if (records.size > 1) {
+            comparePanel.show(records)
+            showDetailCard(COMPARE_CARD)
+        } else {
+            detailPanel.show(records.firstOrNull())
+            showDetailCard(DETAIL_CARD)
+        }
+    }
+
+    /** 当前选中的记录，按列表顺序（最新在前）；分组标题行不计入。 */
+    private fun selectedRecords(): List<DebugCallRecord> =
+        // JTable.selectedRows 是 IntArray，转成 List 后才能用 mapNotNull 过滤分组行
+        table.selectedRows.asList().mapNotNull { row ->
+            (visibleRows.getOrNull(row) as? DebugCallHistoryRow.Call)?.record
+        }
+
+    /** 切换详情卡片；卡片未变化时不重新布局，避免每次选择都闪烁。 */
+    private fun showDetailCard(card: String) {
+        if (currentDetailCard == card) {
+            return
+        }
+        currentDetailCard = card
+        (detailCards.layout as CardLayout).show(detailCards, card)
+        detailCards.revalidate()
+        detailCards.repaint()
     }
 
     /**
@@ -870,6 +1074,10 @@ class DebugCallHistoryPanel(
     private companion object {
         private const val EMPTY_CARD = "empty"
         private const val TABLE_CARD = "table"
+
+        /** 详情卡片：单条记录详情与多选对比。 */
+        private const val DETAIL_CARD = "detail"
+        private const val COMPARE_CARD = "compare"
 
         /** 列表与详情的默认分割比例：列表略大。 */
         private const val DEFAULT_LIST_PROPORTION = 0.58f

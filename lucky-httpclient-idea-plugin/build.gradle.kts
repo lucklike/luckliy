@@ -58,6 +58,9 @@ dependencies {
         testFramework(TestFrameworkType.Plugin.Java)
     }
     testImplementation("junit:junit:4.13.2")
+    // 帮助文档用 Markdown 编写，由 CommonMark 引擎渲染成 HTML；
+    // 纯 Java 实现、无传递依赖，随插件一起打包
+    implementation("org.commonmark:commonmark:0.22.0")
     // 仅测试用：验证受控求值对真实 spring-expression 的反射调用。
     // 插件产物不打包 Spring，运行期从用户项目 classpath 加载。
     testImplementation("org.springframework:spring-expression:6.2.7")

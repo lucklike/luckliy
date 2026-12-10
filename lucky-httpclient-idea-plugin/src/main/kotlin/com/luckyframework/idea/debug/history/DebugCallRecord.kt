@@ -35,7 +35,7 @@ data class DebugCallTag(
  * 记录在调用结束后由 [DebugCallRecordFactory] 生成，保存展示快照与
  * 原始输入：前者供列表/详情渲染，后者（[argumentMode]、[formValues]、
  * [jsonArguments]、[labelArguments]、[scriptSource]）用于重新打开方法时
- * 把参数和脚本带回调试页。所有文本都按上限截断。
+ * 把参数和脚本带回调试页。所有文本都原样保留，不做长度截断。
  * [parameterTypes] 用于从历史记录反查 PSI 方法时区分重载，
  * [parameterNames] 用于详情页按参数分页展示 Args。
  */
@@ -69,7 +69,12 @@ data class DebugCallRecord(
     val returnType: String?,
     val resultKind: String?,
     val resultText: String,
-    /** 参数、结果或脚本是否因超过保留上限被截断。 */
+    /**
+     * 参数、结果或脚本是否被截断。
+     *
+     * 新记录不再截断，创建时恒为 false；只有旧版本保存的历史可能为 true，
+     * 详情页据此提示当前快照不完整。
+     */
     val truncated: Boolean,
     /** 用户手动添加的标记；null 表示未标记。 */
     val tag: DebugCallTag? = null
@@ -129,8 +134,8 @@ data class DebugCallRecord(
     /**
      * 搜索用的小写文本。
      *
-     * 结果正文可能很大，只取前 [MAX_SEARCHED_RESULT_CHARS] 个字符参与过滤，
-     * 避免每次击键对全部历史记录做整段小写转换。
+     * 首次搜索时构建并缓存，避免每次击键对全部历史记录重复做整段小写
+     * 转换；参数与结果全文参与过滤，便于在大正文里定位内容。
      */
     val searchText: String by lazy {
         buildString {
@@ -143,35 +148,22 @@ data class DebugCallRecord(
             requestLabel.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
             // 完整地址让域名也能参与过滤；旧记录没有 baseUrl 时退化为 path
             fullRequestUrl.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
-            append(argumentsText, 0, argumentsText.length.coerceAtMost(MAX_SEARCHED_ARGUMENT_CHARS))
+            append(argumentsText)
             append('\n')
-            append(resultText, 0, resultText.length.coerceAtMost(MAX_SEARCHED_RESULT_CHARS))
+            append(resultText)
         }.lowercase()
-    }
-
-    private companion object {
-        private const val MAX_SEARCHED_ARGUMENT_CHARS = 4_000
-        private const val MAX_SEARCHED_RESULT_CHARS = 1_000
     }
 }
 
 /**
  * [DebugCallRecord] 的构造规则。
  *
- * 与 UI/平台服务无关，便于单测覆盖文本裁剪与状态映射。
+ * 与 UI/平台服务无关，便于单测覆盖参数/结果快照与状态映射。
+ *
+ * 参数、结果与脚本都按调用时的原文保存：大参数与大结果不做任何长度
+ * 截断，历史详情可以原样回看并复制。
  */
 object DebugCallRecordFactory {
-
-    /**
-     * 参数、结果与脚本单段保留的字符上限。
-     *
-     * 500 条记录 × 三段文本的最坏占用约 30MB；需要完整结果时回到 Debug 页
-     * 重新查看，历史只用于回顾调用过程。
-     */
-    const val MAX_TEXT_CHARS = 20_000
-
-    /** 截断标记；详情面板据此提示正文不完整。 */
-    const val TRUNCATED_MARKER = "\n… (truncated)"
 
     fun create(
         target: DebugTarget,
@@ -188,45 +180,14 @@ object DebugCallRecordFactory {
             jsonArguments != null -> DebugCallArgumentMode.JSON
             else -> DebugCallArgumentMode.FORM
         }
-        val arguments = limit(describeArguments(target, formValues, jsonArguments, labelArguments))
-        val result = limit(describeResult(outcome))
-        var truncated = arguments.second || result.second
+        val arguments = describeArguments(target, formValues, jsonArguments, labelArguments)
+        val result = describeResult(outcome)
 
-        // 原始输入用于回填调试页，与展示文本一样按上限截断，避免大参数撑大历史
-        val form = if (mode == DebugCallArgumentMode.FORM) {
-            formValues.mapValues { (_, value) ->
-                val limited = limit(value)
-                truncated = truncated || limited.second
-                limited.first
-            }
-        } else {
-            emptyMap()
-        }
-        val json = if (mode == DebugCallArgumentMode.JSON) {
-            jsonArguments?.let {
-                val limited = limit(it)
-                truncated = truncated || limited.second
-                limited.first
-            }
-        } else {
-            null
-        }
-        val labels = if (mode == DebugCallArgumentMode.LABEL) {
-            labelArguments.orEmpty().map { input ->
-                val limited = limit(input.text)
-                truncated = truncated || limited.second
-                input.copy(text = limited.first)
-            }
-        } else {
-            emptyList()
-        }
-        val script = scriptSource
-            ?.takeIf { it.isNotBlank() }
-            ?.let {
-                val limited = limit(it)
-                truncated = truncated || limited.second
-                limited.first
-            }
+        // 原始输入按调用时的原文保存，回填调试页时不丢内容
+        val form = if (mode == DebugCallArgumentMode.FORM) formValues else emptyMap()
+        val json = if (mode == DebugCallArgumentMode.JSON) jsonArguments else null
+        val labels = if (mode == DebugCallArgumentMode.LABEL) labelArguments.orEmpty() else emptyList()
+        val script = scriptSource?.takeIf { it.isNotBlank() }
         val success = outcome is DebugCallOutcome.Success
         return DebugCallRecord(
             id = id,
@@ -244,7 +205,7 @@ object DebugCallRecordFactory {
             formValues = form,
             jsonArguments = json,
             labelArguments = labels,
-            argumentsText = arguments.first,
+            argumentsText = arguments,
             scriptSource = script,
             success = success,
             status = when (outcome) {
@@ -257,8 +218,8 @@ object DebugCallRecordFactory {
             },
             returnType = (outcome as? DebugCallOutcome.Success)?.returnType,
             resultKind = (outcome as? DebugCallOutcome.Success)?.kind,
-            resultText = result.first,
-            truncated = truncated
+            resultText = result,
+            truncated = false
         )
     }
 
@@ -312,12 +273,4 @@ object DebugCallRecordFactory {
             outcome.detail?.takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
         }
     }
-
-    /** 按上限截断单段文本；返回文本与是否发生了截断。 */
-    private fun limit(text: String): Pair<String, Boolean> =
-        if (text.length <= MAX_TEXT_CHARS) {
-            text to false
-        } else {
-            text.substring(0, MAX_TEXT_CHARS) + TRUNCATED_MARKER to true
-        }
 }

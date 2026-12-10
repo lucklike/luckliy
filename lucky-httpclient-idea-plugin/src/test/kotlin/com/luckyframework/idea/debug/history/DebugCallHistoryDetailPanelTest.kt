@@ -1,6 +1,8 @@
 package com.luckyframework.idea.debug.history
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.util.Disposer
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.luckyframework.idea.debug.invoke.DebugLabelInput
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
@@ -129,6 +131,144 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun testStructuredResultInstallsFoldsWithToolbarOnRight() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val disposable = Disposer.newDisposable()
+        try {
+            var toolbarOnRight = false
+            var formatEnabled: Boolean? = null
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.show(record())
+                val field = panel.codeFieldForTest("Result")
+                field?.setDisposedWith(disposable)
+                // 强制创建编辑器：折叠区在编辑器创建后由设置回调安装
+                field?.getEditor(true)
+                toolbarOnRight = panel.toolbarOnRightForTest("Result") == true
+                formatEnabled = panel.formatEnabledForTest("Result")
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            var regions = 0
+            ApplicationManager.getApplication().invokeAndWait {
+                regions = panel.foldRegionCountForTest("Result")
+            }
+            assertTrue("result toolbar should be on the right", toolbarOnRight)
+            assertEquals(true, formatEnabled)
+            // 嵌套 JSON 至少能折外层对象与 data
+            assertTrue("fold regions=$regions", regions > 0)
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    fun testJsonArgumentsInstallFoldRegions() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val disposable = Disposer.newDisposable()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.show(
+                    record().copy(
+                        jsonArguments = MULTILINE_JSON,
+                        argumentsText = MULTILINE_JSON
+                    )
+                )
+                val field = panel.codeFieldForTest("Args")
+                field?.setDisposedWith(disposable)
+                field?.getEditor(true)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            var regions = 0
+            ApplicationManager.getApplication().invokeAndWait {
+                regions = panel.foldRegionCountForTest("Args")
+            }
+            assertTrue("args fold regions=$regions", regions > 0)
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    fun testFormatActionReformatsCompactJson() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val disposable = Disposer.newDisposable()
+        try {
+            var before = ""
+            var after = ""
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.show(record().copy(resultText = COMPACT_JSON))
+                val field = panel.codeFieldForTest("Result")
+                field?.setDisposedWith(disposable)
+                field?.getEditor(true)
+                before = field?.text.orEmpty()
+                panel.formatForTest("Result")
+                after = field?.text.orEmpty()
+            }
+            assertEquals(COMPACT_JSON, before)
+            // 格式化后应当换行缩进，且内容不变
+            assertTrue("formatted text should break lines: $after", after.contains("\n"))
+            assertTrue("formatted text should keep content: $after", after.contains("\"id\""))
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    fun testPlainTextResultHasNoFormatEntry() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(record().copy(resultKind = "text", resultText = "just a single line"))
+
+            assertEquals("PLAIN_TEXT", panel.fileTypeNameForTest("Result"))
+            assertEquals(false, panel.formatEnabledForTest("Result"))
+        }
+    }
+
+    fun testXmlResultInstallsFoldRegions() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val disposable = Disposer.newDisposable()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.show(record().copy(resultKind = "", resultText = MULTILINE_XML))
+                val field = panel.codeFieldForTest("Result")
+                field?.setDisposedWith(disposable)
+                field?.getEditor(true)
+                assertEquals("XML", panel.fileTypeNameForTest("Result"))
+                // PSI 文档就绪后格式化入口可用
+                assertEquals(true, panel.formatEnabledForTest("Result"))
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            var regions = 0
+            ApplicationManager.getApplication().invokeAndWait {
+                regions = panel.foldRegionCountForTest("Result")
+            }
+            assertTrue("xml fold regions=$regions", regions > 0)
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
+    fun testHtmlResultInstallsFoldRegions() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val disposable = Disposer.newDisposable()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                // 测试模式同步准备 HTML 虚拟 PSI，不经过后台线程
+                panel.show(record().copy(resultKind = "", resultText = MULTILINE_HTML))
+                val field = panel.codeFieldForTest("Result")
+                field?.setDisposedWith(disposable)
+                field?.getEditor(true)
+                assertEquals("HTML", panel.fileTypeNameForTest("Result"))
+                // 热切换后文档已是 PSI：Format 入口应可用
+                assertEquals(true, panel.formatEnabledForTest("Result"))
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            var regions = 0
+            ApplicationManager.getApplication().invokeAndWait {
+                regions = panel.foldRegionCountForTest("Result")
+            }
+            assertTrue("html fold regions=$regions", regions > 0)
+        } finally {
+            Disposer.dispose(disposable)
+        }
+    }
+
     private fun labelRecord(): DebugCallRecord = record().copy(
         argumentMode = DebugCallArgumentMode.LABEL,
         parameterTypes = listOf(
@@ -177,4 +317,37 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         """.trimIndent(),
         truncated = false
     )
+
+    private companion object {
+        /** 紧凑 JSON：用于验证 Format 会重排成多行。 */
+        const val COMPACT_JSON = """{"ok":true,"data":{"id":1}}"""
+
+        /** 多行嵌套 JSON：单行 JSON 没有跨行结构，平台不会生成折叠区。 */
+        val MULTILINE_JSON = """
+            {
+              "id": 1,
+              "nested": {
+                "ok": true
+              }
+            }
+        """.trimIndent()
+
+        /** 多行 XML：标签跨行时平台 XmlFoldingBuilder 才会生成折叠区。 */
+        val MULTILINE_XML = """
+            <root>
+              <item>
+                <id>1</id>
+              </item>
+            </root>
+        """.trimIndent()
+
+        /** 多行 HTML：开头匹配 <html 时识别为 HTML，共用平台 XmlFoldingBuilder。 */
+        val MULTILINE_HTML = """
+            <html>
+              <body>
+                <p>hi</p>
+              </body>
+            </html>
+        """.trimIndent()
+    }
 }

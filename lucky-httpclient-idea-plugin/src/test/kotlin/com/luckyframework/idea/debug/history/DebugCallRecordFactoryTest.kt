@@ -18,7 +18,7 @@ import org.junit.Test
  *
  * - 成功调用记录 SUCCESS、耗时与返回类型，失败调用记录错误码；
  * - 三种传参模式分别生成可读的参数文本；
- * - 大文本按上限截断并标记；
+ * - 大文本原样保留，不做长度截断；
  * - 搜索文本覆盖方法、路径、参数与状态且不区分大小写。
  */
 class DebugCallRecordFactoryTest {
@@ -180,8 +180,8 @@ class DebugCallRecordFactoryTest {
     }
 
     @Test
-    fun `large texts are truncated and flagged`() {
-        val large = "x".repeat(DebugCallRecordFactory.MAX_TEXT_CHARS + 10)
+    fun `large texts are kept as is`() {
+        val large = "x".repeat(30_000)
         val record = DebugCallRecordFactory.create(
             target = target(),
             jsonArguments = large,
@@ -194,11 +194,11 @@ class DebugCallRecordFactoryTest {
             id = 3
         )
 
-        assertTrue(record.truncated)
-        assertTrue(record.argumentsText.endsWith(DebugCallRecordFactory.TRUNCATED_MARKER))
-        assertTrue(record.resultText.endsWith(DebugCallRecordFactory.TRUNCATED_MARKER))
-        assertTrue(record.argumentsText.length <= DebugCallRecordFactory.MAX_TEXT_CHARS +
-            DebugCallRecordFactory.TRUNCATED_MARKER.length)
+        // 参数与结果原样保留：不截断、不追加截断标记、不置 truncated
+        assertFalse(record.truncated)
+        assertEquals(large, record.jsonArguments)
+        assertEquals(large, record.argumentsText)
+        assertEquals(large, record.resultText)
     }
 
     @Test

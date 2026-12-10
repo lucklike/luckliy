@@ -10,6 +10,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.xml.XmlFile
+import com.luckyframework.idea.debug.DebugRenderLimits
 
 /**
  * 只读结果编辑器（Result 页与历史详情）的折叠区域安装。
@@ -44,6 +45,12 @@ internal object DebugResultEditorFolding {
         }
         val document = editor.document
         if (document.textLength == 0) {
+            return
+        }
+        // 超大正文跳过折叠：提交 PSI 与 folding builder 计算都在 EDT 上，
+        // 会长时间冻结界面；正文仍可滚动查看与复制。调用方对跨阈值
+        // 的正文会重建编辑器，旧折叠区随编辑器一起销毁
+        if (document.textLength > DebugRenderLimits.MAX_RENDERED_CHARS) {
             return
         }
         val ranges = foldRanges(project, document, language)

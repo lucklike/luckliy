@@ -7,7 +7,6 @@ import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
-import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
@@ -19,6 +18,8 @@ import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.ui.InputValidatorEx
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
@@ -46,6 +47,7 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.Alarm
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.EmptyIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.LuckyModificationTrackers
@@ -60,6 +62,7 @@ import com.luckyframework.idea.debug.invoke.DebugTargetFactory
 import com.luckyframework.idea.debug.ui.ContainerLogPanel
 import com.luckyframework.idea.debug.ui.DebugNavigatorPanel
 import com.luckyframework.idea.debug.ui.DebugSessionStore
+import com.luckyframework.idea.debug.ui.DebugTimeoutStore
 import com.luckyframework.idea.debug.ui.SelectedTabStyle
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
@@ -75,6 +78,7 @@ import java.awt.Component
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
+import java.awt.Font
 import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
@@ -111,6 +115,7 @@ import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
+import javax.swing.UIManager
 import javax.swing.border.EmptyBorder
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
@@ -134,7 +139,7 @@ import kotlin.math.sin
  * 顶部搜索框只保留命中关键字的组件并高亮命中文本：组件的方法也命中时
  * 默认展开组件，只有组件自身命中时保持折叠但仍可手动展开查看全部方法，
  * 清空搜索后还原完整树。
- * 标题栏齿轮菜单可关闭包名展示。
+ * 标题栏齿轮菜单可关闭包名展示、设置全局调试超时。
  */
 class LuckyNavigatorPanel(
     private val project: Project,
@@ -2006,7 +2011,7 @@ class LuckyNavigatorPanel(
             actions += ExpandAllNavigatorAction()
             actions += CollapseAllNavigatorAction()
         }
-        actions += SettingsActionGroup()
+        actions += SettingsAction()
         toolWindow.setTitleActions(actions)
     }
 
@@ -2169,7 +2174,8 @@ class LuckyNavigatorPanel(
         if (index < 0) {
             return
         }
-        val target = debugTabOf(info)?.panel?.target
+        val debugTab = debugTabOf(info)
+        val target = debugTab?.panel?.target
         val infos = (0 until debugPageTabs.tabCount).map { debugPageTabs.getTabAt(it) }
         val menu = JPopupMenu()
 
@@ -2193,6 +2199,16 @@ class LuckyNavigatorPanel(
         )
         menu.addSeparator()
         menu.add(debugTabMenuItem("Copy Path/Reference...") { copyDebugReference(info) })
+        menu.add(
+            debugTabMenuItem(
+                "Show Call History",
+                icon = LuckyIcons.History,
+                enabled = target != null
+            ) {
+                target?.let(::showMethodCallHistory)
+            }
+        )
+        menu.add(debugTabTimeoutMenuItem("Set Debug Timeout...", debugTab?.panel))
         menu.addSeparator()
         menu.add(
             debugTabMenuItem(
@@ -2206,20 +2222,36 @@ class LuckyNavigatorPanel(
         menu.show(component, x, y)
     }
 
-    /** 菜单项：文本、可选快捷键与可用性。 */
+    /** 菜单项：文本、可选快捷键、图标与可用性。 */
     private fun debugTabMenuItem(
         text: String,
         accelerator: KeyStroke? = null,
+        icon: Icon? = null,
         enabled: Boolean = true,
         action: () -> Unit
     ): JMenuItem = JMenuItem(text).apply {
         this.accelerator = accelerator
+        this.icon = icon
         isEnabled = enabled
         addActionListener { action() }
     }
 
     /** 右键标签对应的调试页；容器日志页返回 null。 */
     private fun debugTabOf(info: TabInfo): DebugTab? = debugTabs.firstOrNull { it.info == info }
+
+    /**
+     * 右键「Show Call History」：切到 History 页并只看当前方法的调用记录。
+     *
+     * 页面切换与选中最新记录都由 History 页自身完成；历史为空时也会进入
+     * 空状态提示，方便用户确认该方法确实还没执行过。
+     */
+    private fun showMethodCallHistory(target: DebugTarget) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        historyPanel.showMethodHistory(target)
+        selectTopPage(TopPage.HISTORY)
+    }
 
     /** 关闭一个调试子标签：调试页与容器日志页走各自的关闭流程。 */
     private fun closeDebugPage(info: TabInfo) {
@@ -2243,6 +2275,55 @@ class LuckyNavigatorPanel(
             ?: logPanel?.takeIf { logPanelInfo == info }?.moduleName
             ?: return
         CopyPasteManager.getInstance().setContents(StringSelection(reference))
+    }
+
+    /** 右键「Set Debug Timeout...」项：右侧展示当前方法的超时，没有调试页时禁用。 */
+    private fun debugTabTimeoutMenuItem(
+        text: String,
+        panel: DebugNavigatorPanel?
+    ): JMenuItem = TrailingTextMenuItem(
+        text,
+        trailingText = { panel?.let { "${it.timeoutSeconds()}s" }.orEmpty() }
+    ).apply {
+        isEnabled = panel != null
+        addActionListener { panel?.let(::editDebugTimeout) }
+    }
+
+    /**
+     * 右键「Set Debug Timeout...」：输入并保存当前方法的调用超时（秒）。
+     *
+     * 输入框内校验取值范围，非法值不关闭对话框；保存后下一次执行生效。
+     */
+    private fun editDebugTimeout(panel: DebugNavigatorPanel) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        val input = Messages.showInputDialog(
+            project,
+            "Timeout for ${panel.target.displayName} (seconds):",
+            "Set Debug Timeout",
+            null,
+            panel.timeoutSeconds().toString(),
+            timeoutInputValidator()
+        ) ?: return
+        input.trim().toIntOrNull()?.let(panel::setTimeoutSeconds)
+    }
+
+    /** 超时输入框校验：1~3600 的整数秒，方法级与全局设置共用。 */
+    private fun timeoutInputValidator(): InputValidatorEx = object : InputValidatorEx {
+        override fun getErrorText(inputString: String?): String? {
+            val seconds = inputString?.trim()?.toIntOrNull()
+            return if (seconds == null || seconds !in DEBUG_TIMEOUT_SECONDS_RANGE) {
+                "Enter a whole number of seconds between " +
+                    "${DEBUG_TIMEOUT_SECONDS_RANGE.first} and ${DEBUG_TIMEOUT_SECONDS_RANGE.last}."
+            } else {
+                null
+            }
+        }
+
+        override fun checkInput(inputString: String?): Boolean = getErrorText(inputString) == null
+
+        override fun canClose(inputString: String?): Boolean = checkInput(inputString)
     }
 
     /**
@@ -2757,31 +2838,80 @@ class LuckyNavigatorPanel(
         }
     }
 
-    /** 标题栏齿轮菜单：当前提供包名展示开关。 */
-    private inner class SettingsActionGroup : DefaultActionGroup("Navigator Settings", true) {
-        init {
-            templatePresentation.icon = AllIcons.General.GearPlain
-            templatePresentation.description = "Navigator settings"
-            add(ShowPackageNamesAction())
-        }
-
-        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-    }
-
-    private inner class ShowPackageNamesAction : ToggleAction(
-        "Show Package Names",
-        "Show package nodes and package subtitles in the navigator tree",
-        null
+    /** 标题栏齿轮：点击弹出设置菜单；图标与提示词保持原有渲染。 */
+    private inner class SettingsAction : AnAction(
+        "Navigator Settings",
+        "Navigator settings",
+        AllIcons.General.GearPlain
     ) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
-        override fun isSelected(event: AnActionEvent): Boolean =
-            LuckyHttpClientSettings.getInstance().isShowPackageNames
-
-        override fun setSelected(event: AnActionEvent, state: Boolean) {
-            LuckyHttpClientSettings.getInstance().isShowPackageNames = state
-            renderFiltered()
+        override fun actionPerformed(event: AnActionEvent) {
+            if (disposed || project.isDisposed) {
+                return
+            }
+            // 工具栏按钮的输入事件是 MouseEvent，component 即齿轮按钮
+            val anchor = (event.inputEvent as? MouseEvent)?.component
+                ?: (event.inputEvent?.source as? Component)
+                ?: return
+            showSettingsPopup(anchor)
         }
+    }
+
+    /**
+     * 齿轮菜单：包名展示开关与全局调试超时。
+     *
+     * 菜单改用 [JPopupMenu]，全局超时值才能与标签右键菜单一样展示在
+     * 平台快捷键列；勾选图标沿用平台的 [AllIcons.Actions.Checked]。
+     */
+    private fun showSettingsPopup(anchor: Component) {
+        val settings = LuckyHttpClientSettings.getInstance()
+        val timeoutStore = DebugTimeoutStore.getInstance(project)
+        val menu = JPopupMenu()
+        menu.add(
+            JMenuItem("Show Package Names").apply {
+                icon = if (settings.isShowPackageNames) {
+                    AllIcons.Actions.Checked
+                } else {
+                    EmptyIcon.ICON_16
+                }
+                addActionListener {
+                    settings.isShowPackageNames = !settings.isShowPackageNames
+                    renderFiltered()
+                }
+            }
+        )
+        menu.addSeparator()
+        menu.add(
+            TrailingTextMenuItem(
+                "Set Global Debug Timeout...",
+                trailingText = { "${timeoutStore.globalTimeoutSeconds()}s" }
+            ).apply {
+                addActionListener { editGlobalDebugTimeout() }
+            }
+        )
+        menu.show(anchor, 0, anchor.height)
+    }
+
+    /**
+     * 齿轮菜单「Set Global Debug Timeout...」：输入并保存全局默认超时（秒）。
+     *
+     * 方法级超时优先于该值；保存后对所有未单独设置超时的方法生效。
+     */
+    private fun editGlobalDebugTimeout() {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        val store = DebugTimeoutStore.getInstance(project)
+        val input = Messages.showInputDialog(
+            project,
+            "Timeout for methods without a per-method setting (seconds):",
+            "Set Global Debug Timeout",
+            null,
+            store.globalTimeoutSeconds().toString(),
+            timeoutInputValidator()
+        ) ?: return
+        input.trim().toIntOrNull()?.let(store::putGlobalTimeoutSeconds)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -3202,6 +3332,9 @@ class LuckyNavigatorPanel(
         /** 关闭图标兜底轮询间隔（毫秒）。 */
         private const val CLOSE_ICON_POLL_INTERVAL_MS = 1000
 
+        /** 调试方法的调用超时范围（秒）；输入框与菜单展示共用。 */
+        private val DEBUG_TIMEOUT_SECONDS_RANGE = 1..3600
+
         /** 搜索命中片段：浅色主题深橙、深色主题亮橙，树行背景上均清晰可辨。 */
         private val SEARCH_MATCH_ATTRIBUTES = SimpleTextAttributes(
             SimpleTextAttributes.STYLE_BOLD,
@@ -3356,6 +3489,63 @@ private object EmptyTabActionIcon : Icon {
     override fun getIconHeight(): Int = 16
 
     override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) = Unit
+}
+
+/**
+ * 菜单项：在右侧固定展示一段自定义文本，替代平台的快捷键列。
+ *
+ * 平台菜单项的快捷键文本只能由 KeyStroke 生成，无法展示 "60s" 这类配置值；
+ * 这里在首选宽度中预留文本空间，并按平台快捷键的字体与配色绘制，
+ * 使超时值与其它菜单项的快捷键列对齐。
+ */
+private class TrailingTextMenuItem(
+    text: String,
+    private val trailingText: () -> String
+) : JMenuItem(text) {
+
+    override fun getPreferredSize(): Dimension {
+        val size = super.getPreferredSize()
+        return Dimension(size.width + trailingWidth() + JBUI.scale(TRAILING_TEXT_GAP), size.height)
+    }
+
+    override fun paintComponent(g: Graphics) {
+        super.paintComponent(g)
+        val value = trailingText()
+        if (value.isEmpty()) {
+            return
+        }
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.font = acceleratorFont()
+            g2.color = when {
+                !isEnabled -> UIManager.getColor("MenuItem.disabledForeground") ?: foreground
+                model.isArmed || model.isSelected ->
+                    UIManager.getColor("MenuItem.acceleratorSelectionForeground") ?: foreground
+                else -> UIManager.getColor("MenuItem.acceleratorForeground")
+                    ?: UIManager.getColor("MenuItem.foreground")
+                    ?: foreground
+            }
+            val metrics = g2.fontMetrics
+            val x = width - insets.right - metrics.stringWidth(value)
+            val y = (height - metrics.height) / 2 + metrics.ascent
+            g2.drawString(value, x, y)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    /** 文本宽度；与绘制使用同一个加速器字体，保证预留空间准确。 */
+    private fun trailingWidth(): Int =
+        getFontMetrics(acceleratorFont()).stringWidth(trailingText())
+
+    /** 平台快捷键字体；未配置时回退菜单项自身字体。 */
+    private fun acceleratorFont(): Font =
+        UIManager.getFont("MenuItem.acceleratorFont") ?: font
+
+    private companion object {
+        /** 文本与左侧菜单文字之间的最小间隔（逻辑像素）。 */
+        private const val TRAILING_TEXT_GAP = 16
+    }
 }
 
 /** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */

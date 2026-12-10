@@ -18,9 +18,9 @@ import java.util.concurrent.atomic.AtomicLong
  * 记录。记录随项目持久化到 `.idea/lucky-debug-history.xml`，重启 IDE 后仍可
  * 查看，并能在重新打开方法时把参数与 Result Script 带回调试页。
  *
- * 持久化结果正文按 [MAX_PERSISTED_RESULT_CHARS] 单独截断，控制项目文件体积；
- * 参数与脚本保留到单段文本上限，保证回填内容完整。注册/注销监听器都在 EDT
- * 上完成，通知本身可能来自任意线程，UI 监听器需要自行切回 EDT。
+ * 参数、结果与脚本都按原文持久化，不做长度截断；大结果会让项目配置
+ * 文件相应变大。注册/注销监听器都在 EDT 上完成，通知本身可能来自任意
+ * 线程，UI 监听器需要自行切回 EDT。
  */
 @State(name = "LuckyDebugCallHistory", storages = [Storage("lucky-debug-history.xml")])
 @Service(Service.Level.PROJECT)
@@ -244,8 +244,9 @@ class DebugCallHistoryService(private val project: Project) :
         elapsedMs = this@toPersisted.elapsedMs
         returnType = this@toPersisted.returnType
         resultKind = this@toPersisted.resultKind
-        resultText = persistedResult(this@toPersisted.resultText)
-        truncated = this@toPersisted.truncated || resultText.length < this@toPersisted.resultText.length
+        resultText = this@toPersisted.resultText
+        // 新记录不再截断，旧历史的 truncated 标记原样保留，详情页仍会提示
+        truncated = this@toPersisted.truncated
         tagText = this@toPersisted.tag?.text
         tagColor = this@toPersisted.tag?.color
         tagColorEnd = this@toPersisted.tag?.colorEnd
@@ -293,20 +294,9 @@ class DebugCallHistoryService(private val project: Project) :
         text = text
     )
 
-    /** 结果正文的持久化上限：历史回看足够，避免大响应让项目配置文件膨胀。 */
-    private fun persistedResult(text: String): String =
-        if (text.length <= MAX_PERSISTED_RESULT_CHARS) {
-            text
-        } else {
-            text.substring(0, MAX_PERSISTED_RESULT_CHARS)
-        }
-
     companion object {
         /** 保留的记录条数上限：足够回看多轮调试，同时限制内存与文件体积。 */
         const val MAX_RECORDS = 500
-
-        /** 单条结果写入项目配置时的字符上限。 */
-        const val MAX_PERSISTED_RESULT_CHARS = 8_000
 
         fun getInstance(project: Project): DebugCallHistoryService = project.service()
     }

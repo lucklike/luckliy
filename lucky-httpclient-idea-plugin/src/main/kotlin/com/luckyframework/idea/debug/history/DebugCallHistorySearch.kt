@@ -1,5 +1,6 @@
 package com.luckyframework.idea.debug.history
 
+import com.luckyframework.idea.debug.invoke.DebugTarget
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -113,5 +114,39 @@ object DebugCallHistorySearch {
                 else -> append(char)
             }
         }
+    }
+}
+
+/**
+ * 方法维度的过滤条件。
+ *
+ * 从调试标签右键「Show Call History」进入时生成：只保留同一方法（类名 +
+ * 方法名；参数类型列表非空时还要求签名一致）的调用记录，与搜索框的
+ * 文本过滤叠加使用——先按方法范围收窄，再在范围内按文本过滤。
+ */
+data class DebugCallMethodFilter(
+    val className: String,
+    val methodName: String,
+    val parameterTypes: List<String> = emptyList()
+) {
+
+    /** 工具栏过滤标签的短文案：简单类名#方法名。 */
+    val label: String get() = className.substringAfterLast('.') + "#" + methodName
+
+    /** tooltip：完整类名与参数类型，重载方法也能区分。 */
+    val tooltip: String
+        get() = buildString {
+            append(className).append('#').append(methodName)
+            append('(').append(parameterTypes.joinToString(", ")).append(')')
+        }
+
+    fun matches(record: DebugCallRecord): Boolean =
+        record.className == className &&
+            record.methodName == methodName &&
+            (parameterTypes.isEmpty() || record.parameterTypes == parameterTypes)
+
+    companion object {
+        fun of(target: DebugTarget): DebugCallMethodFilter =
+            DebugCallMethodFilter(target.className, target.methodName, target.parameterTypes)
     }
 }

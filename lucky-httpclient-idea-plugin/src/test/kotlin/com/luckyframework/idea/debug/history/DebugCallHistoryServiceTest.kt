@@ -7,7 +7,7 @@ import com.luckyframework.idea.debug.invoke.DebugLabelMode
 
 /**
  * [DebugCallHistoryService] 的存储规则：最新在前、容量上限、清空、监听通知，
- * 以及持久化状态的往返（参数、Script 与结果截断）。
+ * 以及持久化状态的往返（参数、Script 与大结果）。
  */
 class DebugCallHistoryServiceTest : BasePlatformTestCase() {
 
@@ -243,16 +243,15 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
         )
     }
 
-    fun testPersistedResultIsCapped() {
+    fun testPersistedResultKeepsLargeText() {
         val original = DebugCallHistoryService(project)
-        original.record(record(1, resultText = "x".repeat(20_000)))
+        val large = "x".repeat(20_000)
+        original.record(record(1, resultText = large))
 
         val persisted = original.getState().records.single()
-        assertEquals(
-            DebugCallHistoryService.MAX_PERSISTED_RESULT_CHARS,
-            persisted.resultText.length
-        )
-        assertTrue(persisted.truncated)
+        // 大结果原样写入项目配置，持久化层不做二次截断
+        assertEquals(large, persisted.resultText)
+        assertFalse(persisted.truncated)
     }
 
     /** 平台 XML 序列化器必须能处理嵌套 DTO、Map 与列表，否则重启后读不回记录。 */

@@ -55,7 +55,6 @@ import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
-import com.intellij.ui.OnePixelSplitter
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
@@ -311,15 +310,85 @@ class DebugNavigatorPanel(
      * 纯图案按钮：去掉按钮边框与内边距，并锁定为图标尺寸。
      *
      * 平台默认按钮边框即使不绘制也会贡献 insets，把相邻图标之间的空隙撑大。
+     * 鼠标移入时指针变手型，并在图标四周垫一层留白的圆角高亮（背景比图标大一圈，
+     * 正好包住图标）；按下时高亮加深一档，禁用态不高亮、指针保持默认。
      */
-    private fun iconButton(icon: Icon, tooltip: String): JButton = JButton(icon).apply {
+    private fun iconButton(icon: Icon, tooltip: String): JButton = object : JButton(icon) {
+        // 匿名对象外部由 apply 初始化监听；保持默认可见性，private 成员对包含作用域不可见
+        var hovered = false
+
+        init {
+            updateCursor()
+        }
+
+        override fun setEnabled(enabled: Boolean) {
+            super.setEnabled(enabled)
+            updateCursor()
+        }
+
+        /** 可点击时显示手型；禁用态回退默认箭头，避免误导可以点击。 */
+        private fun updateCursor() {
+            cursor = Cursor.getPredefinedCursor(
+                if (isEnabled) Cursor.HAND_CURSOR else Cursor.DEFAULT_CURSOR
+            )
+        }
+
+        override fun paintComponent(g: Graphics) {
+            // 按下后把指针拖出按钮时仍保持按下的高亮，松开或禁用才恢复
+            val background = when {
+                !isEnabled -> null
+                model.isPressed && model.isArmed -> ICON_BUTTON_PRESSED_BACKGROUND
+                hovered -> ICON_BUTTON_HOVER_BACKGROUND
+                else -> null
+            }
+            if (background != null) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(
+                        RenderingHints.KEY_ANTIALIASING,
+                        RenderingHints.VALUE_ANTIALIAS_ON
+                    )
+                    g2.color = background
+                    // 按按钮的首选尺寸绘制：布局把按钮拉伸时高亮仍保持紧凑的胶囊形
+                    val highlightWidth = minOf(width, preferredSize.width)
+                    val highlightHeight = minOf(height, preferredSize.height)
+                    val arc = JBUI.scale(ICON_BUTTON_HOVER_ARC)
+                    g2.fillRoundRect(
+                        (width - highlightWidth) / 2, (height - highlightHeight) / 2,
+                        highlightWidth - 1, highlightHeight - 1, arc, arc
+                    )
+                } finally {
+                    g2.dispose()
+                }
+            }
+            super.paintComponent(g)
+        }
+    }.apply {
         toolTipText = tooltip
+        isOpaque = false
         isBorderPainted = false
         isContentAreaFilled = false
         isFocusable = false
         margin = JBUI.insets(0)
         border = JBUI.Borders.empty()
-        preferredSize = Dimension(icon.iconWidth, icon.iconHeight)
+        // 高亮背景需要包住图标：水平方向多留余量，垂直方向贴住图标
+        val paddingX = JBUI.scale(ICON_BUTTON_HOVER_PADDING_X)
+        val paddingY = JBUI.scale(ICON_BUTTON_HOVER_PADDING_Y)
+        preferredSize = Dimension(
+            icon.iconWidth + paddingX * 2,
+            icon.iconHeight + paddingY * 2
+        )
+        addMouseListener(object : MouseAdapter() {
+            override fun mouseEntered(event: MouseEvent) {
+                hovered = true
+                repaint()
+            }
+
+            override fun mouseExited(event: MouseEvent) {
+                hovered = false
+                repaint()
+            }
+        })
     }
 
     /**
@@ -349,7 +418,8 @@ class DebugNavigatorPanel(
         }
     }.apply {
         isOpaque = false
-        border = JBUI.Borders.empty(8, 8, 8, 8)
+        // 按钮比图标高出一圈悬停留白，上下内边距相应收小，胶囊行高保持不变
+        border = JBUI.Borders.empty(5, 8, 5, 8)
         add(
             JPanel(GridBagLayout()).apply {
                 isOpaque = false
@@ -1140,9 +1210,8 @@ class DebugNavigatorPanel(
                 DebugCodeHelp.show(
                     project,
                     e.inputEvent?.component ?: component,
-                    "Java Argument Code Help",
-                    DebugCodeHelp.argumentBody(parameter)
-                )
+                    "Java Argument Code Help"
+                ) { DebugCodeHelp.argumentBody(parameter) }
             }
         }
 
@@ -1668,6 +1737,9 @@ class DebugNavigatorPanel(
 
     private val argumentsStore: DebugArgumentsStore = DebugArgumentsStore.getInstance(project)
 
+    /** 调用超时同样按方法持久化，与 Args/Script 共用 [argumentsKey]。 */
+    private val timeoutStore: DebugTimeoutStore = DebugTimeoutStore.getInstance(project)
+
     /** 代码编辑历史：Args 的 Java 代码与 Result Script 各自记录版本快照。 */
     private val codeHistoryStore: DebugCodeHistoryStore = DebugCodeHistoryStore.getInstance(project)
 
@@ -1679,6 +1751,15 @@ class DebugNavigatorPanel(
 
     /** Args Java 代码的历史 key：每个参数独立。 */
     private fun javaHistoryKey(index: Int): String = "$argumentsKey#java:$index"
+
+    /** 当前方法的调用超时（秒）：方法级设置优先，其次全局默认值。 */
+    fun timeoutSeconds(): Int =
+        timeoutStore.timeoutSecondsOf(argumentsKey) ?: timeoutStore.globalTimeoutSeconds()
+
+    /** 保存当前方法的调用超时（秒），下一次执行生效。 */
+    fun setTimeoutSeconds(seconds: Int) {
+        timeoutStore.putTimeoutSeconds(argumentsKey, seconds)
+    }
 
     /** Result Script 的历史 key：每个方法独立。 */
     private fun scriptHistoryKey(): String = "$scriptKey#script"
@@ -1796,9 +1877,8 @@ class DebugNavigatorPanel(
             DebugCodeHelp.show(
                 project,
                 e.inputEvent?.component ?: scriptPage,
-                "Result Script Help",
-                DebugCodeHelp.scriptBody(target)
-            )
+                "Result Script Help"
+            ) { DebugCodeHelp.scriptBody(target) }
         }
     }
 
@@ -2929,7 +3009,7 @@ class DebugNavigatorPanel(
 
         // 嵌入标签页：参数在上、结果/日志在下，分隔条可拖动。
         // 分割条按比例分配空间，布局时按实际参数行高折算比例，参数区最多露三行。
-        val splitter = object : OnePixelSplitter(true, DEFAULT_ARGUMENTS_PROPORTION) {
+        val splitter = object : DividerGripSplitter(true, DEFAULT_ARGUMENTS_PROPORTION) {
             /** 用户拖动过分隔条后不再按默认行数校准。 */
             private var userMovedDivider = false
 
@@ -3870,7 +3950,12 @@ class DebugNavigatorPanel(
         AppExecutorUtil.getAppExecutorService().execute {
             try {
                 val outcome = executor.invoke(
-                    target, values, jsonText, labelInputs, scriptSource = scriptSource
+                    target,
+                    values,
+                    jsonText,
+                    labelInputs,
+                    timeoutMillis = timeoutSeconds() * 1000L,
+                    scriptSource = scriptSource
                 )
                 ui {
                     closeLogWindow(logWindow)
@@ -5206,6 +5291,12 @@ class DebugNavigatorPanel(
         }
         // 尚未由导航栏对齐时的内容区左缩进（逻辑像素）
         private const val DEFAULT_CONTENT_LEFT_INSET = 6
+        // 图标按钮悬停：高亮背景在图标外留余量，水平方向更宽；按下加深一档，深浅主题各自可见
+        private val ICON_BUTTON_HOVER_BACKGROUND = JBColor(Color(0xE9EBEE), Color(0x3F4248))
+        private val ICON_BUTTON_PRESSED_BACKGROUND = JBColor(Color(0xD8DCE2), Color(0x4C5058))
+        private const val ICON_BUTTON_HOVER_ARC = 8
+        private const val ICON_BUTTON_HOVER_PADDING_X = 6
+        private const val ICON_BUTTON_HOVER_PADDING_Y = 3
         // 方法展示胶囊：全局字号增量与方法徽标缩放
         private const val URL_FONT_DELTA = 1f
         private const val METHOD_BADGE_SCALE = 1.3f
