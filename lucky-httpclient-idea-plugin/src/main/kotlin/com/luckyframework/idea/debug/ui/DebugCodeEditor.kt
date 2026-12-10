@@ -15,6 +15,7 @@ import com.intellij.openapi.fileEditor.impl.text.TextEditorComponent
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import javax.swing.JComponent
 
@@ -55,7 +56,11 @@ internal class DebugCodeEditorHost private constructor(
         val application = ApplicationManager.getApplication()
         val release: () -> Unit = {
             runCatching {
-                fileEditor.dispose()
+                // 必须走 Disposer.dispose：平台会给真实 TextEditor 挂子 disposable
+                // （如悬浮代码工具栏），直接调用 dispose() 只释放对象本身，Disposer
+                // 树中的节点与子对象会残留到应用退出，触发 "Editor ... wasn't disposed"
+                // 内存泄漏告警。未注册到 Disposer 时该调用等价于直接 dispose。
+                Disposer.dispose(fileEditor)
                 // 2024.1 的 TextEditorImpl.dispose 只释放 AsyncEditorLoader，
                 // 组件要显式销毁才会走 EditorFactory.releaseEditor 释放编辑器；
                 // 2026.3 已在 dispose 内销毁组件，isDisposed 保证不会重复释放

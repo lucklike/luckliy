@@ -3,10 +3,14 @@ package com.luckyframework.idea.navigator
 import com.intellij.icons.AllIcons
 import com.intellij.ide.util.PsiNavigationSupport
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CustomShortcutSet
 import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.Separator
+import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
@@ -47,7 +51,6 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.Alarm
 import com.intellij.util.concurrency.AppExecutorUtil
-import com.intellij.util.ui.EmptyIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.LuckyModificationTrackers
@@ -115,7 +118,6 @@ import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
-import javax.swing.UIManager
 import javax.swing.border.EmptyBorder
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
@@ -125,7 +127,19 @@ import javax.swing.tree.TreeModel
 import javax.swing.tree.TreePath
 import javax.swing.tree.TreeSelectionModel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.Supplier
 import kotlin.math.sin
+
+/**
+ * 调试子标签右键菜单的动作位置。
+ *
+ * 平台要求 `createActionPopupMenu` 的位置标识唯一（不能是
+ * `ActionPlaces.UNKNOWN`），否则会在日志中输出告警。
+ */
+private const val DEBUG_TAB_POPUP_PLACE = "LuckyDebugTabPopup"
+
+/** 导航面板齿轮菜单的动作位置；与右键菜单区分，便于平台定位菜单来源。 */
+private const val SETTINGS_POPUP_PLACE = "LuckyNavigatorSettingsPopup"
 
 /**
  * Lucky 侧边导航栏：模块/外部库/jar → 固定分组 → 包 → 组件 → 接口方法/函数。
@@ -501,13 +515,18 @@ class LuckyNavigatorPanel(
                 }
             }
         )
-        // 调试子标签的右键菜单：关闭系列、复制引用与跳转源码
-        (debugPageTabs as? JBTabsImpl)?.addTabMouseListener(
-            object : MouseAdapter() {
-                override fun mousePressed(event: MouseEvent) = maybeShowDebugTabPopup(event)
-
-                override fun mouseReleased(event: MouseEvent) = maybeShowDebugTabPopup(event)
-            }
+        // 调试子标签的右键菜单：关闭系列、复制引用与跳转源码。
+        // 交给标签栏自己的 popup 通道渲染：平台在弹出前会写入本次右键的
+        // TabInfo，菜单项据此动态构建；同时注册唯一的动作位置，避免与
+        // 平台自带菜单抢占以及 ActionPlaces.UNKNOWN 告警。
+        debugPageTabs.setPopupGroup(
+            Supplier {
+                (debugPageTabs as? JBTabsImpl)?.popupInfo
+                    ?.let(::debugTabPopupGroup)
+                    ?: DefaultActionGroup()
+            },
+            DEBUG_TAB_POPUP_PLACE,
+            false
         )
         containerService.addListener({ scheduleContainerRepaint() }, alarmDisposable)
         structureTracker.addStructureListener(structureListener)
@@ -2154,53 +2173,49 @@ class LuckyNavigatorPanel(
     // 调试子标签右键菜单
     // ---------------------------------------------------------------------------------------------
 
-    /** 右键标签时弹出菜单；非右键触发时直接返回。 */
-    private fun maybeShowDebugTabPopup(event: MouseEvent) {
-        if (!event.isPopupTrigger || disposed) {
-            return
-        }
-        val info = (debugPageTabs as? JBTabsImpl)?.findInfo(event) ?: return
-        showDebugTabPopup(info, event.component, event.x, event.y)
-    }
-
     /**
      * 调试子标签的右键菜单。
+     *
+     * 由 [JBTabs.setPopupGroup] 在平台弹出标签菜单时按当前右键的 [TabInfo]
+     * 动态构建，菜单的位置、弹出时机与关闭行为都由标签栏统一管理。
      *
      * 关闭系列沿用平台编辑器标签的菜单命名；调试页没有编辑器式的“修改”状态，
      * 全部页都视为未修改，因此 `Close Unmodified Tabs` 与 `Close All Tabs` 等价。
      */
-    private fun showDebugTabPopup(info: TabInfo, component: Component, x: Int, y: Int) {
+    private fun debugTabPopupGroup(info: TabInfo): DefaultActionGroup {
         val index = debugPageTabs.getIndexOf(info)
+        val group = DefaultActionGroup()
         if (index < 0) {
-            return
+            return group
         }
         val debugTab = debugTabOf(info)
         val target = debugTab?.panel?.target
         val infos = (0 until debugPageTabs.tabCount).map { debugPageTabs.getTabAt(it) }
-        val menu = JPopupMenu()
 
-        menu.add(debugTabMenuItem("Close", KeyStroke.getKeyStroke(KeyEvent.VK_F4, InputEvent.CTRL_DOWN_MASK)) {
-            closeDebugPage(info)
-        })
-        menu.add(debugTabMenuItem("Close Other Tabs", enabled = infos.size > 1) {
+        group.add(
+            platformAction("Close", shortcut = KeyStroke.getKeyStroke(KeyEvent.VK_F4, InputEvent.CTRL_DOWN_MASK)) {
+                closeDebugPage(info)
+            }
+        )
+        group.add(platformAction("Close Other Tabs", enabled = infos.size > 1) {
             closeDebugPages(infos.filter { it != info })
         })
-        menu.add(debugTabMenuItem("Close All Tabs") { closeDebugPages(infos) })
-        menu.add(debugTabMenuItem("Close Unmodified Tabs") { closeDebugPages(infos) })
-        menu.add(
-            debugTabMenuItem("Close Tabs to the Left", enabled = index > 0) {
+        group.add(platformAction("Close All Tabs") { closeDebugPages(infos) })
+        group.add(platformAction("Close Unmodified Tabs") { closeDebugPages(infos) })
+        group.add(
+            platformAction("Close Tabs to the Left", enabled = index > 0) {
                 closeDebugPages(infos.take(index))
             }
         )
-        menu.add(
-            debugTabMenuItem("Close Tabs to the Right", enabled = index < infos.size - 1) {
+        group.add(
+            platformAction("Close Tabs to the Right", enabled = index < infos.size - 1) {
                 closeDebugPages(infos.drop(index + 1))
             }
         )
-        menu.addSeparator()
-        menu.add(debugTabMenuItem("Copy Path/Reference...") { copyDebugReference(info) })
-        menu.add(
-            debugTabMenuItem(
+        group.add(Separator.getInstance())
+        group.add(platformAction("Copy Path/Reference...") { copyDebugReference(info) })
+        group.add(
+            platformAction(
                 "Show Call History",
                 icon = LuckyIcons.History,
                 enabled = target != null
@@ -2208,32 +2223,54 @@ class LuckyNavigatorPanel(
                 target?.let(::showMethodCallHistory)
             }
         )
-        menu.add(debugTabTimeoutMenuItem("Set Debug Timeout...", debugTab?.panel))
-        menu.addSeparator()
-        menu.add(
-            debugTabMenuItem(
+        val timeoutPanel = debugTab?.panel
+        val timeoutSeconds = timeoutPanel?.timeoutSeconds()
+        group.add(
+            platformAction(
+                if (timeoutSeconds != null) "Set Debug Timeout... (${timeoutSeconds}s)" else "Set Debug Timeout...",
+                enabled = timeoutPanel != null
+            ) {
+                timeoutPanel?.let(::editDebugTimeout)
+            }
+        )
+        group.add(Separator.getInstance())
+        group.add(
+            platformAction(
                 "Jump to Source",
-                KeyStroke.getKeyStroke(KeyEvent.VK_F4, 0),
+                shortcut = KeyStroke.getKeyStroke(KeyEvent.VK_F4, 0),
                 enabled = target != null
             ) {
                 target?.let { jumpToSource(it) }
             }
         )
-        menu.show(component, x, y)
+        return group
     }
 
-    /** 菜单项：文本、可选快捷键、图标与可用性。 */
-    private fun debugTabMenuItem(
+    /**
+     * 平台动作：菜单由 [ActionManager] 生成，勾选列、图标列、快捷键列、
+     * 分隔线与悬停样式都与 IDE 原生弹出菜单保持一致。
+     */
+    private fun platformAction(
         text: String,
-        accelerator: KeyStroke? = null,
         icon: Icon? = null,
         enabled: Boolean = true,
+        shortcut: KeyStroke? = null,
         action: () -> Unit
-    ): JMenuItem = JMenuItem(text).apply {
-        this.accelerator = accelerator
-        this.icon = icon
-        isEnabled = enabled
-        addActionListener { action() }
+    ): AnAction = object : AnAction(text, null, icon) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun update(event: AnActionEvent) {
+            // 2026.3 禁止直接修改 templatePresentation 的 enabled/visible，
+            // 动作状态只能在每次更新事件的 presentation 上设置
+            event.presentation.isEnabled = enabled
+            event.presentation.isVisible = true
+        }
+
+        override fun actionPerformed(event: AnActionEvent) = action()
+    }.apply {
+        if (shortcut != null) {
+            shortcutSet = CustomShortcutSet(shortcut)
+        }
     }
 
     /** 右键标签对应的调试页；容器日志页返回 null。 */
@@ -2275,18 +2312,6 @@ class LuckyNavigatorPanel(
             ?: logPanel?.takeIf { logPanelInfo == info }?.moduleName
             ?: return
         CopyPasteManager.getInstance().setContents(StringSelection(reference))
-    }
-
-    /** 右键「Set Debug Timeout...」项：右侧展示当前方法的超时，没有调试页时禁用。 */
-    private fun debugTabTimeoutMenuItem(
-        text: String,
-        panel: DebugNavigatorPanel?
-    ): JMenuItem = TrailingTextMenuItem(
-        text,
-        trailingText = { panel?.let { "${it.timeoutSeconds()}s" }.orEmpty() }
-    ).apply {
-        isEnabled = panel != null
-        addActionListener { panel?.let(::editDebugTimeout) }
     }
 
     /**
@@ -2861,36 +2886,35 @@ class LuckyNavigatorPanel(
     /**
      * 齿轮菜单：包名展示开关与全局调试超时。
      *
-     * 菜单改用 [JPopupMenu]，全局超时值才能与标签右键菜单一样展示在
-     * 平台快捷键列；勾选图标沿用平台的 [AllIcons.Actions.Checked]。
+     * 使用平台 [DefaultActionGroup] + [ActionManager] 生成弹出菜单，勾选开关
+     * 用 [ToggleAction] 呈现，与 IDE 原生菜单的勾选列和悬停样式一致。
      */
     private fun showSettingsPopup(anchor: Component) {
         val settings = LuckyHttpClientSettings.getInstance()
         val timeoutStore = DebugTimeoutStore.getInstance(project)
-        val menu = JPopupMenu()
-        menu.add(
-            JMenuItem("Show Package Names").apply {
-                icon = if (settings.isShowPackageNames) {
-                    AllIcons.Actions.Checked
-                } else {
-                    EmptyIcon.ICON_16
-                }
-                addActionListener {
-                    settings.isShowPackageNames = !settings.isShowPackageNames
+        val group = DefaultActionGroup()
+        group.add(
+            object : ToggleAction("Show Package Names") {
+                override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+                override fun isSelected(event: AnActionEvent): Boolean = settings.isShowPackageNames
+
+                override fun setSelected(event: AnActionEvent, state: Boolean) {
+                    settings.isShowPackageNames = state
                     renderFiltered()
                 }
             }
         )
-        menu.addSeparator()
-        menu.add(
-            TrailingTextMenuItem(
-                "Set Global Debug Timeout...",
-                trailingText = { "${timeoutStore.globalTimeoutSeconds()}s" }
-            ).apply {
-                addActionListener { editGlobalDebugTimeout() }
-            }
+        group.add(Separator.getInstance())
+        group.add(
+            platformAction(
+                "Set Global Debug Timeout... (${timeoutStore.globalTimeoutSeconds()}s)"
+            ) { editGlobalDebugTimeout() }
         )
-        menu.show(anchor, 0, anchor.height)
+        ActionManager.getInstance()
+            .createActionPopupMenu(SETTINGS_POPUP_PLACE, group)
+            .component
+            .show(anchor, 0, anchor.height)
     }
 
     /**
@@ -3489,63 +3513,6 @@ private object EmptyTabActionIcon : Icon {
     override fun getIconHeight(): Int = 16
 
     override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) = Unit
-}
-
-/**
- * 菜单项：在右侧固定展示一段自定义文本，替代平台的快捷键列。
- *
- * 平台菜单项的快捷键文本只能由 KeyStroke 生成，无法展示 "60s" 这类配置值；
- * 这里在首选宽度中预留文本空间，并按平台快捷键的字体与配色绘制，
- * 使超时值与其它菜单项的快捷键列对齐。
- */
-private class TrailingTextMenuItem(
-    text: String,
-    private val trailingText: () -> String
-) : JMenuItem(text) {
-
-    override fun getPreferredSize(): Dimension {
-        val size = super.getPreferredSize()
-        return Dimension(size.width + trailingWidth() + JBUI.scale(TRAILING_TEXT_GAP), size.height)
-    }
-
-    override fun paintComponent(g: Graphics) {
-        super.paintComponent(g)
-        val value = trailingText()
-        if (value.isEmpty()) {
-            return
-        }
-        val g2 = g.create() as Graphics2D
-        try {
-            g2.font = acceleratorFont()
-            g2.color = when {
-                !isEnabled -> UIManager.getColor("MenuItem.disabledForeground") ?: foreground
-                model.isArmed || model.isSelected ->
-                    UIManager.getColor("MenuItem.acceleratorSelectionForeground") ?: foreground
-                else -> UIManager.getColor("MenuItem.acceleratorForeground")
-                    ?: UIManager.getColor("MenuItem.foreground")
-                    ?: foreground
-            }
-            val metrics = g2.fontMetrics
-            val x = width - insets.right - metrics.stringWidth(value)
-            val y = (height - metrics.height) / 2 + metrics.ascent
-            g2.drawString(value, x, y)
-        } finally {
-            g2.dispose()
-        }
-    }
-
-    /** 文本宽度；与绘制使用同一个加速器字体，保证预留空间准确。 */
-    private fun trailingWidth(): Int =
-        getFontMetrics(acceleratorFont()).stringWidth(trailingText())
-
-    /** 平台快捷键字体；未配置时回退菜单项自身字体。 */
-    private fun acceleratorFont(): Font =
-        UIManager.getFont("MenuItem.acceleratorFont") ?: font
-
-    private companion object {
-        /** 文本与左侧菜单文字之间的最小间隔（逻辑像素）。 */
-        private const val TRAILING_TEXT_GAP = 16
-    }
 }
 
 /** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */

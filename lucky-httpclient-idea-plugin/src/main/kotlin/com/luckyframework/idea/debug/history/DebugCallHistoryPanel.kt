@@ -3,19 +3,25 @@ package com.luckyframework.idea.debug.history
 import com.intellij.icons.AllIcons
 import com.intellij.ide.ui.LafManagerListener
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
+import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.JBColor
-import com.intellij.ui.SearchTextField
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextField
 import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.ui.DividerGripSplitter
+import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -23,18 +29,23 @@ import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.FontMetrics
+import java.awt.Graphics
+import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
+import java.awt.RenderingHints
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import javax.swing.AbstractAction
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JLabel
-import javax.swing.JMenuItem
 import javax.swing.JPanel
-import javax.swing.JPopupMenu
 import javax.swing.JTable
 import javax.swing.KeyStroke
 import javax.swing.ListSelectionModel
@@ -46,6 +57,9 @@ import javax.swing.event.DocumentListener
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.table.TableCellRenderer
+
+/** 调用历史行右键菜单的动作位置；平台要求唯一，避免日志输出来源告警。 */
+private const val HISTORY_ROW_POPUP_PLACE = "LuckyDebugHistoryRowPopup"
 
 /**
  * 方法调用记录页：列出最近的调试调用，选中行查看参数与结果。
@@ -259,39 +273,8 @@ class DebugCallHistoryPanel(
         addActionListener { clearAllHistory() }
     }
 
-    /** 方法过滤标签：从调试标签右键进入时显示当前方法的短名。 */
-    private val methodFilterLabel = JBLabel().apply {
-        icon = AllIcons.Nodes.Method
-        foreground = UIUtil.getLabelForeground()
-        border = JBUI.Borders.empty(2, 6, 2, 2)
-    }
-
-    /** 清除方法过滤：恢复为全部方法的调用记录。 */
-    private val methodFilterClear = JButton(AllIcons.Actions.Close).apply {
-        toolTipText = "Show calls of every method"
-        isBorderPainted = false
-        isContentAreaFilled = false
-        isFocusPainted = false
-        isOpaque = false
-        margin = JBUI.insets(0)
-        border = JBUI.Borders.empty()
-        preferredSize = JBUI.size(20, 20)
-        addActionListener { clearMethodFilter() }
-    }
-
-    /** 方法过滤条：过滤生效时占据搜索框左侧，未过滤时整条隐藏。 */
-    private val methodFilterBar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), 0)).apply {
-        isOpaque = false
-        border = JBUI.Borders.compound(
-            JBUI.Borders.empty(0, 2),
-            JBUI.Borders.customLine(JBColor.border())
-        )
-        add(methodFilterLabel)
-        add(methodFilterClear)
-        isVisible = false
-    }
-
-    private val searchField = SearchTextField().apply {
+    /** 过滤搜索框：圆角外框内嵌方法过滤胶囊，替代平台搜索框的独立过滤条。 */
+    private val searchField = HistoryFilterField(onClearMethodFilter = ::clearMethodFilter).apply {
         textEditor.emptyText.text = "Filter calls by time, method, status, duration, or arguments"
         toolTipText = "Filter recorded calls"
         addDocumentListener(object : DocumentListener {
@@ -305,7 +288,6 @@ class DebugCallHistoryPanel(
 
     private val toolbar = JPanel(BorderLayout()).apply {
         border = JBUI.Borders.empty(4, 4, 2, 4)
-        add(methodFilterBar, BorderLayout.WEST)
         add(searchField, BorderLayout.CENTER)
         add(
             JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
@@ -392,14 +374,19 @@ class DebugCallHistoryPanel(
      * 调试标签右键「Show Call History」入口：只看该方法的历史，并回到跟随最新记录。
      *
      * 方法过滤与搜索框的文本过滤叠加：进入时清空文本过滤，避免上一次搜索把
-     * 本次目标隐藏；工具栏过滤条显示当前方法，可一键清除恢复全部记录。
+     * 本次目标隐藏；搜索框内嵌的过滤胶囊显示当前方法，可一键清除恢复全部记录。
      */
     fun showMethodHistory(target: DebugTarget) {
+        showMethodHistory(DebugCallMethodFilter.of(target))
+    }
+
+    /** 按方法过滤记录：调试标签右键与记录行右键共用同一入口。 */
+    private fun showMethodHistory(filter: DebugCallMethodFilter) {
         if (disposed) {
             return
         }
-        methodFilter = DebugCallMethodFilter.of(target)
-        // 清空搜索词；文档监听自身会触发一次刷新，下面再显式刷新保证过滤条同步
+        methodFilter = filter
+        // 清空搜索词；文档监听自身会触发一次刷新，下面再显式刷新保证过滤胶囊同步
         if (searchField.text.isNotEmpty()) {
             searchField.text = ""
         }
@@ -419,24 +406,18 @@ class DebugCallHistoryPanel(
         refreshFromService()
     }
 
-    /** 同步方法过滤条的可见性与文案。 */
+    /** 同步搜索框内方法过滤胶囊的可见性与文案。 */
     private fun refreshMethodFilterBar() {
-        val filter = methodFilter
-        methodFilterBar.isVisible = filter != null
-        if (filter != null) {
-            methodFilterLabel.text = filter.label
-            methodFilterLabel.toolTipText = filter.tooltip
-        }
+        searchField.setMethodFilter(methodFilter)
         toolbar.revalidate()
         toolbar.repaint()
     }
 
-    /** 当前生效的方法过滤标签；未过滤时返回 null。 */
-    internal fun methodFilterLabelForTest(): String? =
-        if (methodFilterBar.isVisible) methodFilterLabel.text else null
+    /** 当前生效的方法过滤胶囊文案；未过滤时返回 null。 */
+    internal fun methodFilterLabelForTest(): String? = searchField.methodFilterLabel
 
-    /** 模拟点击过滤条上的清除按钮。 */
-    internal fun clearMethodFilterForTest() = methodFilterClear.doClick(0)
+    /** 模拟点击过滤胶囊上的清除按钮。 */
+    internal fun clearMethodFilterForTest() = searchField.clickMethodFilterClear()
 
     /** 详情区当前是否处于多选对比模式。 */
     internal fun comparingForTest(): Boolean = currentDetailCard == COMPARE_CARD
@@ -637,31 +618,46 @@ class DebugCallHistoryPanel(
         }
         updateDetail()
         followNewest = false
+        // 由平台 ActionPopupMenu 渲染：分组、图标列、悬停样式与 IDE 原生菜单一致
+        ActionManager.getInstance()
+            .createActionPopupMenu(HISTORY_ROW_POPUP_PLACE, buildRowActions(item))
+            .component
+            .show(table, event.x, event.y)
+    }
+
+    /** 行菜单动作组：记录行含标签、方法过滤与删除入口；分组行只有整组删除。 */
+    private fun buildRowActions(item: DebugCallHistoryRow): DefaultActionGroup {
         val selectedCalls = selectedRecords()
-        val menu = JPopupMenu()
+        val group = DefaultActionGroup()
         when (item) {
             is DebugCallHistoryRow.Call -> {
                 // 已有标记时菜单变为编辑入口；标记的清除在对话框内完成
                 val tagLabel = if (item.record.tag == null) "Add Tag..." else "Edit Tag..."
-                menu.add(
-                    JMenuItem(tagLabel, AllIcons.Nodes.Tag).apply {
-                        addActionListener { editTag(item.record) }
+                group.add(historyAction(tagLabel, AllIcons.Nodes.Tag) { editTag(item.record) })
+                // 只看这条记录所属方法的历史：与调试标签右键的 Show Call History 一致
+                group.add(
+                    historyAction("Show Call History for This Method", AllIcons.Nodes.Method) {
+                        showMethodHistory(
+                            DebugCallMethodFilter(
+                                item.record.className,
+                                item.record.methodName,
+                                item.record.parameterTypes
+                            )
+                        )
                     }
                 )
-                menu.addSeparator()
+                group.add(Separator.getInstance())
                 if (selectedCalls.size > 1) {
-                    menu.add(
-                        JMenuItem(
+                    group.add(
+                        historyAction(
                             "Delete Selected Records (${selectedCalls.size})",
                             AllIcons.Actions.GC
-                        ).apply {
-                            addActionListener { deleteCalls(selectedCalls) }
-                        }
+                        ) { deleteCalls(selectedCalls) }
                     )
                 } else {
-                    menu.add(
-                        JMenuItem("Delete Record", AllIcons.Actions.GC).apply {
-                            addActionListener { deleteCall(item.record) }
+                    group.add(
+                        historyAction("Delete Record", AllIcons.Actions.GC) {
+                            deleteCall(item.record)
                         }
                     )
                 }
@@ -674,15 +670,30 @@ class DebugCallHistoryPanel(
                 } else {
                     "Delete Day \"${item.day}\""
                 }
-                menu.add(
-                    JMenuItem("$label (${target.size})", AllIcons.Actions.GC).apply {
-                        addActionListener { deleteGroup(item) }
+                group.add(
+                    historyAction("$label (${target.size})", AllIcons.Actions.GC) {
+                        deleteGroup(item)
                     }
                 )
             }
         }
         // 清空全部由工具栏按钮承担，行菜单只保留当前分组的删除入口
-        menu.show(table, event.x, event.y)
+        return group
+    }
+
+    /** 构建指定行的菜单动作；供测试验证菜单项。 */
+    internal fun rowActionsForTest(row: Int): List<AnAction>? =
+        visibleRows.getOrNull(row)?.let { buildRowActions(it).getChildren(null).toList() }
+
+    /** 行菜单动作：交给平台 ActionPopupMenu 渲染，图标列与文字边界由平台统一。 */
+    private fun historyAction(
+        text: String,
+        icon: Icon?,
+        action: () -> Unit
+    ): AnAction = object : AnAction(text) {
+        override fun actionPerformed(event: AnActionEvent) = action()
+    }.apply {
+        templatePresentation.icon = icon
     }
 
     /** 键盘 Delete：多选时删除选中的记录，否则按当前行类型删除。 */
@@ -1099,5 +1110,285 @@ class DebugCallHistoryPanel(
         private const val MATCH_BACKGROUND_DARK = "#5C4A12"
         private const val MATCH_FOREGROUND_LIGHT = "#1F2328"
         private const val MATCH_FOREGROUND_DARK = "#FFE58A"
+    }
+}
+
+/**
+ * 历史页过滤输入框：圆角外框内嵌方法过滤胶囊。
+ *
+ * 平台 [SearchTextField] 无法把自定义组件放进输入框内部，这里用 [JBTextField]
+ * 组合出同样的搜索框外观：左侧放大镜，方法胶囊紧随其后，文本框占满剩余宽度。
+ * 聚焦时外框改用平台焦点色，与其它输入框的视觉保持一致。
+ */
+private class HistoryFilterField(
+    private val onClearMethodFilter: () -> Unit
+) : JPanel(BorderLayout()) {
+
+    /** 文本编辑区；对外暴露占位提示与文档监听。 */
+    val textEditor = JBTextField().apply {
+        columns = 15
+        isOpaque = false
+        border = JBUI.Borders.empty()
+    }
+
+    private val methodChip = MethodFilterChip(onClearMethodFilter)
+
+    /** 文本清空按钮：只有输入了过滤词时才出现，与平台搜索框一致。 */
+    private val clearTextButton = JButton(AllIcons.Actions.Close).apply {
+        toolTipText = "Clear filter"
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(18, 18)
+        isVisible = false
+        addActionListener { text = "" }
+    }
+
+    init {
+        isOpaque = false
+        border = JBUI.Borders.empty(3, 8, 3, 8)
+        add(createLeadingPanel(), BorderLayout.WEST)
+        add(textEditor, BorderLayout.CENTER)
+        add(clearTextButton, BorderLayout.EAST)
+        textEditor.addFocusListener(object : FocusAdapter() {
+            override fun focusGained(event: FocusEvent) = repaint()
+
+            override fun focusLost(event: FocusEvent) = repaint()
+        })
+        textEditor.document.addDocumentListener(object : DocumentListener {
+            override fun insertUpdate(event: DocumentEvent) = syncClearButton()
+
+            override fun removeUpdate(event: DocumentEvent) = syncClearButton()
+
+            override fun changedUpdate(event: DocumentEvent) = Unit
+        })
+    }
+
+    /** 搜索图标与方法 chip：垂直居中，chip 隐藏时不占额外宽度。 */
+    private fun createLeadingPanel(): JPanel = JPanel(GridBagLayout()).apply {
+        isOpaque = false
+        add(
+            JBLabel(AllIcons.Actions.Search),
+            GridBagConstraints().apply {
+                gridx = 0
+                gridy = 0
+                insets = JBUI.insets(0, 0, 0, 4)
+            }
+        )
+        add(
+            methodChip,
+            GridBagConstraints().apply {
+                gridx = 1
+                gridy = 0
+                insets = JBUI.insets(0)
+            }
+        )
+    }
+
+    /** 文本框内容；接口与平台 [SearchTextField] 的文本属性保持一致。 */
+    var text: String
+        get() = textEditor.text
+        set(value) {
+            textEditor.text = value
+        }
+
+    fun addDocumentListener(listener: DocumentListener) =
+        textEditor.document.addDocumentListener(listener)
+
+    /** 更新内嵌方法 chip；null 表示不再按方法过滤。 */
+    fun setMethodFilter(filter: DebugCallMethodFilter?) {
+        methodChip.isVisible = filter != null
+        if (filter != null) {
+            methodChip.update(filter)
+        }
+        revalidate()
+        repaint()
+    }
+
+    /** chip 当前展示的方法短名；过滤未生效时为 null。 */
+    val methodFilterLabel: String?
+        get() = methodChip.filterLabel
+
+    /** 模拟点击 chip 上的关闭按钮。 */
+    fun clickMethodFilterClear() = methodChip.clickClear()
+
+    private fun syncClearButton() {
+        clearTextButton.isVisible = text.isNotEmpty()
+    }
+
+    /** 圆角外框：输入框底色 + 中性描边，聚焦时描边切成平台焦点色。 */
+    override fun paintComponent(g: Graphics) {
+        if (width <= 0 || height <= 0) return
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            val arc = JBUI.scale(ARC)
+            val focused = textEditor.hasFocus()
+            g2.color = UIUtil.getTextFieldBackground()
+            g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+            g2.color = if (focused) FOCUS_COLOR else JBColor.border()
+            g2.stroke = BasicStroke(JBUI.scale(if (focused) 2 else 1).toFloat())
+            val inset = JBUI.scale(if (focused) 1 else 0)
+            g2.drawRoundRect(
+                inset,
+                inset,
+                width - 1 - inset * 2,
+                height - 1 - inset * 2,
+                arc,
+                arc
+            )
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private companion object {
+        /** 外框圆角半径；比胶囊更克制，贴近平台输入框。 */
+        const val ARC = 10
+
+        val FOCUS_COLOR = JBColor.namedColor(
+            "Component.focusColor",
+            JBColor(0x3B82F6, 0x5A9CF8)
+        )
+    }
+}
+
+/**
+ * 方法过滤胶囊：方法图标 + 短名 + 关闭按钮，绘制为圆角药丸。
+ *
+ * chip 最大宽度固定，窄方法名自适应，超长时省略中间并优先保留方法名完整；
+ * 完整签名放在 tooltip 里。背景与描边使用主题双色，深浅主题下与输入框都有
+ * 足够对比度。
+ */
+private class MethodFilterChip(
+    private val onClear: () -> Unit
+) : JPanel(BorderLayout()) {
+
+    private val label = JBLabel().apply {
+        icon = AllIcons.Nodes.Method
+        iconTextGap = JBUI.scale(4)
+        border = JBUI.Borders.emptyLeft(6)
+    }
+
+    private val clearButton = JButton(AllIcons.Actions.Close).apply {
+        toolTipText = "Show calls of every method"
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty(0, 3)
+        preferredSize = JBUI.size(22, 18)
+        addActionListener { onClear() }
+    }
+
+    init {
+        isOpaque = false
+        border = JBUI.Borders.empty(1, 0)
+        add(label, BorderLayout.CENTER)
+        add(clearButton, BorderLayout.EAST)
+        isVisible = false
+    }
+
+    /** chip 当前展示的方法短名（可能已中间省略）；隐藏时为 null。 */
+    val filterLabel: String?
+        get() = label.text.takeIf { isVisible }
+
+    fun update(filter: DebugCallMethodFilter) {
+        label.text = fitLabel(filter.label, maxTextWidth())
+        toolTipText = filter.tooltip
+    }
+
+    fun clickClear() = clearButton.doClick(0)
+
+    /** 文字可用宽度：胶囊上限扣除图标、间距与关闭按钮。 */
+    private fun maxTextWidth(): Int {
+        val decorations = label.insets.left + label.insets.right +
+            (label.icon?.iconWidth ?: 0) + label.iconTextGap +
+            clearButton.preferredSize.width
+        return maxOf(JBUI.scale(MAX_CHIP_WIDTH) - decorations, JBUI.scale(48))
+    }
+
+    /**
+     * 按像素宽度缩略方法短名：优先保留 `#方法名`，只压缩类名并在中间省略；
+     * 方法名自身放不下时才退化为整体中间省略。
+     */
+    private fun fitLabel(text: String, maxWidth: Int): String {
+        val fm = label.getFontMetrics(label.font)
+        if (fm.stringWidth(text) <= maxWidth) {
+            return text
+        }
+        val ellipsis = ELLIPSIS
+        val ellipsisWidth = fm.stringWidth(ellipsis)
+        val hashIndex = text.lastIndexOf('#')
+        if (hashIndex > 0) {
+            val methodPart = text.substring(hashIndex)
+            val methodWidth = fm.stringWidth(methodPart)
+            val classBudget = maxWidth - methodWidth - ellipsisWidth
+            if (classBudget >= 0) {
+                val className = text.substring(0, hashIndex)
+                return middleEllipsize(className, classBudget, fm) + methodPart
+            }
+        }
+        return middleEllipsize(text, maxWidth - ellipsisWidth, fm)
+    }
+
+    /** 保留文本两端、中间用省略号占位，最多占用 [budget] 像素。 */
+    private fun middleEllipsize(text: String, budget: Int, fm: FontMetrics): String {
+        if (budget <= 0) {
+            return ""
+        }
+        var left = 0
+        var right = 0
+        var used = 0
+        while (left + right < text.length) {
+            // 左右交替取字符，保证类名开头与结尾都可见
+            val takeLeft = left <= right
+            val index = if (takeLeft) left else text.length - 1 - right
+            val width = fm.charWidth(text[index])
+            if (used + width > budget) {
+                break
+            }
+            used += width
+            if (takeLeft) {
+                left++
+            } else {
+                right++
+            }
+        }
+        if (left + right == 0) {
+            // 预算不足以放下任何字符时，至少保留省略号提示被截断
+            return ELLIPSIS
+        }
+        return text.substring(0, left) + ELLIPSIS + text.substring(text.length - right)
+    }
+
+    /** 圆角药丸背景：圆角取高度，两端为半圆。 */
+    override fun paintComponent(g: Graphics) {
+        if (width <= 0 || height <= 0) return
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.color = CHIP_BACKGROUND
+            g2.fillRoundRect(0, 0, width - 1, height - 1, height, height)
+            g2.color = CHIP_BORDER
+            g2.drawRoundRect(0, 0, width - 1, height - 1, height, height)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private companion object {
+        /** 胶囊总宽上限（逻辑像素）；超出后方法名完整、类名中间省略。 */
+        const val MAX_CHIP_WIDTH = 170
+
+        /** 中间省略占位符：单字符，避免英文省略号在深色主题下过宽。 */
+        const val ELLIPSIS = "…"
+
+        val CHIP_BACKGROUND = JBColor(Color(0xE8EAED), Color(0x3E4145))
+        val CHIP_BORDER = JBColor(Color(0xD4D7DC), Color(0x50545A))
     }
 }

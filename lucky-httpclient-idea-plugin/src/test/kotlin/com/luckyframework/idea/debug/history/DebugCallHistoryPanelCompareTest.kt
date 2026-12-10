@@ -1,11 +1,15 @@
 package com.luckyframework.idea.debug.history
 
+import com.intellij.openapi.actionSystem.ActionPlaces
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 
@@ -50,6 +54,53 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
                 panel.clearMethodFilterForTest()
                 assertNull(panel.methodFilterLabelForTest())
                 assertEquals(4, panel.rowKindsForTest().count { it.startsWith("call:") })
+            }
+        } finally {
+            disposePanel()
+        }
+    }
+
+    fun testLongMethodFilterIsMiddleEllipsizedButKeepsMethodSuffix() {
+        prepareRecords(1)
+
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel = DebugCallHistoryPanel(project) {}
+                panel.showMethodHistory(target("com.example.VeryLongClassNameForTest", "get"))
+                // 胶囊宽度上限：类名中间省略，方法名保持完整
+                val label = panel.methodFilterLabelForTest()!!
+                assertTrue("expected ellipsis in $label", label.contains("…"))
+                assertTrue("expected method suffix in $label", label.endsWith("#get"))
+            }
+        } finally {
+            disposePanel()
+        }
+    }
+
+    fun testRecordRowPopupCanShowMethodHistory() {
+        prepareRecords(1)
+
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel = DebugCallHistoryPanel(project) {}
+                // 行结构：module / day / call:1
+                panel.selectRowsForTest(listOf(2))
+                val methodHistoryAction = panel.rowActionsForTest(2)!!
+                    .firstOrNull {
+                        it.templatePresentation.text == "Show Call History for This Method"
+                    }
+                assertNotNull(methodHistoryAction)
+
+                // 触发动作后只保留该记录所属方法的调用，过滤胶囊同步出现
+                methodHistoryAction!!.actionPerformed(
+                    AnActionEvent.createFromAnAction(
+                        methodHistoryAction,
+                        null,
+                        ActionPlaces.UNKNOWN,
+                        DataContext.EMPTY_CONTEXT
+                    )
+                )
+                assertEquals("Api#list", panel.methodFilterLabelForTest())
             }
         } finally {
             disposePanel()
