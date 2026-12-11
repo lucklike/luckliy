@@ -124,7 +124,7 @@ object DebugJsonDocumentation {
     fun htmlOf(parameter: DebugParameter): String {
         val name = StringUtil.escapeXmlEntities(parameter.name)
         val type = StringUtil.escapeXmlEntities(parameter.simpleTypeName)
-        val qualified = StringUtil.escapeXmlEntities(parameter.typeName)
+        val qualified = StringUtil.escapeXmlEntities(parameter.displayTypeName)
         val description = descriptionOf(parameter)
         return buildString {
             append("<html><body>")

@@ -1699,7 +1699,7 @@ class DebugNavigatorPanel(
             }
             // 真实文件编辑器随面板销毁；TextEditorImpl.dispose 会释放底层 Editor
             Disposer.register(alarmDisposable, host)
-            host.component.toolTipText = parameter.typeName +
+            host.component.toolTipText = parameter.displayTypeName +
                 " — compiled by the debug launcher; keep the class name, @Component and create() method"
             return CodeLabelEditor(host, fileType)
         }
@@ -3457,7 +3457,7 @@ class DebugNavigatorPanel(
         val typeLabel = JBLabel(typeHint(parameter)).apply {
             font = editorFont().deriveFont((editorFont().size2D - 1f).coerceAtLeast(11f))
             foreground = UIUtil.getLabelDisabledForeground()
-            toolTipText = parameter.typeName
+            toolTipText = parameter.displayTypeName
         }
         val description = descriptionLabel(parameter.description)
         description?.let { inputDescriptions[key] = it.toolTipText.orEmpty() }
@@ -3719,14 +3719,14 @@ class DebugNavigatorPanel(
             // 接口/抽象类参数不能用表单表示，引导到 Label 模式的 Java 编辑器
             val field = JBTextField("Java code — edit in Label mode").apply {
                 isEnabled = false
-                toolTipText = "${parameter.typeName} — write Java code in Label mode"
+                toolTipText = "${parameter.displayTypeName} — write Java code in Label mode"
             }
             ValueInput(parameter, field, { "" })
         }
 
         else -> {
             val field = JBTextField().apply {
-                toolTipText = "${parameter.typeName} — ${DebugArgumentCodec.exampleOf(parameter)}"
+                toolTipText = "${parameter.displayTypeName} — ${DebugArgumentCodec.exampleOf(parameter)}"
             }
             ValueInput(parameter, field, { field.text }) {
                 field.text = it
@@ -3787,7 +3787,7 @@ class DebugNavigatorPanel(
     }
 
     private fun fieldTooltip(parameter: DebugParameter): String = buildString {
-        append(parameter.typeName)
+        append(parameter.displayTypeName)
         parameter.description?.takeIf { it.isNotBlank() }?.let { append(" — ").append(it) }
         if (parameter.kind != DebugParameterKind.OBJECT &&
             parameter.kind != DebugParameterKind.LIST &&
@@ -4241,7 +4241,13 @@ class DebugNavigatorPanel(
         tabs.selectedIndex = tabs.indexOfComponent(resultPage)
         when (outcome) {
             is DebugCallOutcome.Success -> resultView.showSuccess(
-                returnType = outcome.returnType,
+                // 普通调用的展示类型取组件视角（继承方法的声明视角是 E / Result<E>）；
+                // 脚本结果与 API 声明无关，保留 launcher 回传的类型
+                returnType = if (outcome.scripted) {
+                    outcome.returnType
+                } else {
+                    target.returnType?.genericTypeName ?: outcome.returnType
+                },
                 kind = outcome.kind,
                 body = outcome.body,
                 elapsedMs = outcome.elapsedMs,
@@ -4340,7 +4346,7 @@ class DebugNavigatorPanel(
 
     /** 输入框方法维度文本：全限定类名.方法名(简单参数类型)，与 IDE 输入框风格一致。 */
     private fun methodPathText(): String {
-        val parameters = target.parameters.joinToString(", ") { simplifyTypeName(it.typeName) }
+        val parameters = target.parameters.joinToString(", ") { simplifyTypeName(it.displayTypeName) }
         return "${target.className}.${target.methodName}($parameters)"
     }
 

@@ -243,6 +243,111 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         }
     }
 
+    /**
+     * 求值动画做在表达式胶囊内部：提交后表达式先变成尾部待定胶囊，
+     * 胶囊内部循环扫光；结果回来后才落定为正式胶囊。
+     *
+     * 求值任务交给暂存执行器，模拟异步求值期间观察待定胶囊。
+     */
+    fun `test pending capsule shimmers inside while evaluating and settles on result`() {
+        val evaluator = FakeEvaluator(
+            mapOf("#root.records" to ResultExpressionOutcome.success("""[{"id": 15}]"""))
+        )
+        val queued = ArrayList<Runnable>()
+        val view = createView(evaluator) { queued += it }
+        try {
+            showJson(view)
+            ApplicationManager.getApplication().invokeAndWait {
+                view.setExpressionInputForTest("#root.records")
+                view.submitExpressionForTest()
+                assertEquals(
+                    "求值中表达式改成尾部待定胶囊",
+                    "#root.records",
+                    view.pendingExpressionPillTextForTest()
+                )
+                assertTrue(
+                    "待定胶囊内部应循环扫光",
+                    view.pendingExpressionPillAnimatingForTest()
+                )
+                assertTrue("求值中还没有正式胶囊", view.appliedExpressionsForTest().isEmpty())
+            }
+
+            ApplicationManager.getApplication().invokeAndWait { queued.single().run() }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                assertNull("成功后待定胶囊被正式胶囊接替", view.pendingExpressionPillTextForTest())
+                assertEquals(listOf("#root.records"), view.appliedExpressionsForTest())
+                assertEquals(1, view.expressionPillCountForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    /**
+     * 大结果先美化再上屏：第一帧就是多行缩进 JSON，落定扫光收尾后
+     * 正文不再整篇替换，不会出现「紧凑 JSON 闪现、动画结束后才跳成美化格式」。
+     */
+    fun `test large expression result is beautified before it is shown`() {
+        val large = (1..800).joinToString(",", "[", "]") { index ->
+            """{"id":$index,"name":"record-$index","note":"${"x".repeat(16)}"}"""
+        }
+        assertTrue("测试正文应超过同步格式化阈值", large.length > 20_000)
+        val evaluator = FakeEvaluator(mapOf("#root.records" to ResultExpressionOutcome.success(large)))
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            submit(view, "#root.records")
+            var first = ""
+            ApplicationManager.getApplication().invokeAndWait {
+                first = view.textForTest()
+                assertTrue("大结果首次上屏就应是多行 JSON", first.contains("\n"))
+                assertTrue("大结果首次上屏就应带缩进", first.contains("\n  {"))
+                assertJsonEquals("美化不改变数据内容", large, first)
+            }
+            // 落定收尾（测试窗口不显示，收尾立即执行）后正文保持不动：不再有第二次整篇替换
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals("落定后正文不再变化", first, view.textForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
+    /**
+     * 关闭最后一条胶囊：点 × 先同步还原结果（文本切换等重活先做掉），
+     * 再播放胶囊内部的反向扫光与淡出；动画期间胶囊保持在原位，
+     * 动画结束后胶囊行按新模型重建；重复点击不重复出栈。
+     */
+    fun `test closing capsule fades out while result rolls back`() {
+        val evaluator = FakeEvaluator(
+            mapOf("#root.records" to ResultExpressionOutcome.success("""[{"id": 15}]"""))
+        )
+        val view = createView(evaluator)
+        try {
+            showJson(view)
+            submit(view, "#root.records")
+            ApplicationManager.getApplication().invokeAndWait {
+                assertEquals(1, view.appliedExpressionsForTest().size)
+
+                view.closeLastExpressionAnimatedForTest()
+                assertTrue("关闭动画开始", view.expressionPillClosingForTest())
+                assertTrue("数据立即回退，动画随后开始", view.appliedExpressionsForTest().isEmpty())
+                assertEquals("动画期间胶囊仍在原位淡出", 1, view.expressionPillCountForTest())
+
+                view.closeLastExpressionAnimatedForTest()
+                assertTrue("重复点击不重复出栈", view.appliedExpressionsForTest().isEmpty())
+
+                view.finishExpressionPillExitForTest()
+                assertFalse("退场结束后动画收场", view.expressionPillClosingForTest())
+                assertEquals("退场后胶囊行按新模型清空", 0, view.expressionPillCountForTest())
+            }
+        } finally {
+            disposeView(view)
+        }
+    }
+
     fun `test last expression pill can be edited by double click`() {
         val filtered = """[{"id": 15, "projectName": "b"}]"""
         val evaluator = FakeEvaluator(
@@ -1439,14 +1544,17 @@ class DebugResultExpressionTest : BasePlatformTestCase() {
         assertEquals(message, JsonParser.parseString(expected), JsonParser.parseString(actual))
     }
 
-    private fun createView(evaluator: ResultExpressionEvaluator): DebugResultView {
+    private fun createView(
+        evaluator: ResultExpressionEvaluator,
+        executor: (Runnable) -> Unit = { it.run() }
+    ): DebugResultView {
         lateinit var view: DebugResultView
         ApplicationManager.getApplication().invokeAndWait {
             view = DebugResultView(
                 project,
                 moduleProvider = { ModuleManager.getInstance(project).modules.firstOrNull() },
                 expressionEvaluator = evaluator,
-                expressionExecutor = { it.run() },
+                expressionExecutor = executor,
                 expressionErrorReporter = { expressionErrors += it }
             )
         }

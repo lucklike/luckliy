@@ -3,7 +3,10 @@ package com.luckyframework.idea.debug.invoke
 /**
  * 方法参数（或对象字段）的调试元数据。
  *
- * typeName 是擦除泛型后的运行期类型名（嵌套类用 `$` 连接，launcher 侧用它定位重载）；
+ * typeName 是方法声明视角的擦除类型名（嵌套类用 `$` 连接），launcher 用它
+ * 匹配运行期签名定位重载；继承方法在这里仍是父接口类型变量擦除后的 Object。
+ * displayTypeName 是组件视角的擦除类型名，UI 展示用：继承方法会按组件类的
+ * 类型实参展开（`BaseDBApi<User>` 的 `E` → `p.User`）。
  * genericTypeName 是带泛型实参的全限定名（嵌套类保持源码规范名），只用于代码骨架生成，
  * launcher 不认识它。
  * kind 决定表单控件与类型标签，CODE 表示需要在 Label 模式写 Java 代码
@@ -39,7 +42,14 @@ data class DebugParameter(
     /** MAP 的值结构；值类型无法解析或未参数化时为 null。 */
     val mapValue: DebugParameter? = null,
     /** JSR-380 / Hibernate Validator 约束；来自参数、字段上的校验注解。 */
-    val validationRules: List<DebugValidationRule> = emptyList()
+    val validationRules: List<DebugValidationRule> = emptyList(),
+    /**
+     * 组件视角的擦除类型名，只用于 UI 展示与类型提示。
+     *
+     * 继承方法按组件类的类型实参替换后取值，保证调试页展示的不是
+     * 父接口类型变量擦除后的 Object；非继承方法等于 [typeName]。
+     */
+    val displayTypeName: String = typeName
 ) {
 
     /**
@@ -49,7 +59,7 @@ data class DebugParameter(
      * 数组保留 `[]`，例如 `p.Outer$Inner[]` → `Inner[]`。
      */
     val simpleTypeName: String
-        get() = typeName.substringAfterLast('.').substringAfterLast('$')
+        get() = displayTypeName.substringAfterLast('.').substringAfterLast('$')
 
     /** Java 简单基本类型（primitive）；包装类如 Integer 不算。 */
     val isPrimitive: Boolean get() = typeName in PRIMITIVE_TYPE_NAMES

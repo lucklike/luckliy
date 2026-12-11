@@ -25,6 +25,16 @@ class DebugCallHistoryArgumentsTest : TestCase() {
         assertEquals("public class LuckyDebugArg1 { }", arguments[1].text)
     }
 
+    fun testDisplayTypesArePreferredOverDeclaredTypes() {
+        // 继承方法的声明视角是 Object，详情应展示组件类展开后的实际类型
+        val arguments = DebugCallHistoryArguments.labelArgumentsOf(
+            labelRecord(parameterTypes = listOf("java.lang.Object", "java.lang.Object"))
+                .copy(parameterDisplayTypes = listOf("demo.Request", "demo.Handler"))
+        )
+
+        assertEquals(listOf("demo.Request", "demo.Handler"), arguments.map { it.typeName })
+    }
+
     fun testLegacyRecordRecoversNamesAndTypesFromSnapshotHeaders() {
         val arguments = DebugCallHistoryArguments.labelArgumentsOf(
             labelRecord(parameterNames = emptyList(), parameterTypes = emptyList())

@@ -1,9 +1,12 @@
 package com.luckyframework.idea.navigator
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.project.ProjectManager
+import com.intellij.openapi.project.ProjectManagerListener
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
@@ -43,6 +46,23 @@ class LuckyNavigatorToolWindowFactory : ToolWindowFactory, DumbAware {
         val content = ContentFactory.getInstance().createContent(panel.component, null, false)
         // 面板订阅了 PSI 事件与定时器，content 关闭时一并释放
         Disposer.register(content, panel)
+        // 关 IDE 时 content 的释放晚于项目服务：调试参数编辑器（虚拟 Java 文件）
+        // 释放时项目已经是 disposed 状态，LineStatusTrackerManager 的
+        // editorReleased 判断会短路，tracker 占用记录来不及注销，退出日志里
+        // 会出现 "Tracker is being held on dispose"。projectClosing 阶段项目
+        // 尚未 disposed，提前释放面板可让编辑器 tracker 正常配对注销。
+        // 事件发布在 application 总线上（按项目逐个广播），需过滤当前项目；
+        // 连接挂在 panel 上，面板释放时自动断开。
+        ApplicationManager.getApplication().messageBus.connect(panel).subscribe(
+            ProjectManager.TOPIC,
+            object : ProjectManagerListener {
+                override fun projectClosing(closingProject: Project) {
+                    if (closingProject === project) {
+                        Disposer.dispose(panel)
+                    }
+                }
+            }
+        )
         toolWindow.setIcon(LuckyIcons.ToolWindow)
         toolWindow.contentManager.addContent(content)
     }

@@ -86,6 +86,112 @@ public interface DemoClient {
         assertNull(plain.signature)
     }
 
+    /**
+     * 父接口声明的 HTTP 方法出现在子接口组件下，并按子接口的 baseUrl
+     * 解析；条目的 ownerClass 指向组件，调试时才会创建子接口的代理。
+     */
+    fun testInheritedMethodsAreListedUnderComponent() {
+        addClass(
+            "BaseClient",
+            """
+import com.luckyframework.httpclient.proxy.annotations.Get;
+
+public interface BaseClient {
+
+    /**
+     * 按 ID 查询用户。
+     */
+    @Get("/users/{id}")
+    String getUser(String id);
+}
+"""
+        )
+        addClass(
+            "ChildClient",
+            """
+import io.github.lucklike.httpclient.std.StdHttpClient;
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+import com.luckyframework.httpclient.proxy.annotations.Post;
+
+@StdHttpClient
+@HttpRequest("http://api.example.com")
+public interface ChildClient extends BaseClient {
+
+    @Post("/users")
+    String createUser(String body);
+}
+"""
+        )
+        val model = LuckyNavigatorModelBuilder().build(project)
+
+        val component = model.projects.flatMap { it.groups }
+            .flatMap { it.components }
+            .single { it.title == "ChildClient" }
+        val apis = component.items.filterIsInstance<LuckyItemNode.Api>()
+        assertEquals(setOf("createUser", "getUser"), apis.map { it.name }.toSet())
+
+        val inherited = apis.single { it.name == "getUser" }
+        assertEquals("GET", inherited.httpMethod)
+        assertEquals("/users/{id}", inherited.subtitle)
+        // 条目属于子接口组件，方法声明仍在父接口；行内标注声明类供区分
+        assertEquals("demo.ChildClient", inherited.ownerClass?.qualifiedName)
+        assertEquals("demo.BaseClient", (inherited.element as PsiMethod).containingClass?.qualifiedName)
+        assertEquals("BaseClient", inherited.declaredIn)
+        assertEquals("按 ID 查询用户。", inherited.comment?.text)
+
+        val own = apis.single { it.name == "createUser" }
+        assertNull(own.declaredIn)
+    }
+
+    /**
+     * 继承方法的类型参数按组件类的类型实参展示：`Child extends Base<User>`
+     * 中 Base 声明的 `E` 展示为 `User`，签名不再暴露无意义的类型变量。
+     */
+    fun testInheritedMethodSignatureUsesComponentTypeArguments() {
+        addDbClientAnnotation()
+        addClass(
+            "GenericBaseApi",
+            """
+public interface GenericBaseApi<E> {
+
+    E entityClass();
+
+    Wrapper<E> wrapped();
+
+    void save(E entity);
+}
+"""
+        )
+        // 测试夹具没有真实 JDK，嵌套泛型用项目内的 Wrapper<T> 验证
+        addClass("Wrapper", """
+public class Wrapper<T> {
+}
+""")
+        addClass("UserEntity", """
+public class UserEntity {
+}
+""")
+        addClass(
+            "GenericDbApi",
+            """
+import io.github.lucklike.httpclient.dbclient.annotation.DBClient;
+
+@DBClient
+public interface GenericDbApi extends GenericBaseApi<UserEntity> {
+}
+"""
+        )
+        val model = LuckyNavigatorModelBuilder().build(project)
+
+        val component = model.projects.flatMap { it.groups }
+            .flatMap { it.components }
+            .single { it.title == "GenericDbApi" }
+        val apis = component.items.filterIsInstance<LuckyItemNode.Api>()
+        assertEquals("entityClass(): UserEntity", apis.single { it.name == "entityClass" }.signature)
+        assertEquals("wrapped(): Wrapper<UserEntity>", apis.single { it.name == "wrapped" }.signature)
+        assertEquals("save(UserEntity): void", apis.single { it.name == "save" }.signature)
+    }
+
     /** 组件 baseUrl 与 path 共用富文本：`${'$'}{...}` 保留键片段与折叠值。 */
     fun testComponentBaseUrlKeepsRichSegments() {
         myFixture.addFileToProject(
@@ -409,24 +515,7 @@ public final class MathFunctions {
 
     /** `@DBClient` 的 `@LuckyComponent(type = DATABASE)` 应归入 `db` 分组。 */
     fun testDbClientAnnotationUsesDatabaseGroup() {
-        myFixture.addFileToProject(
-            "io/github/lucklike/httpclient/dbclient/annotation/DBClient.java",
-            """
-package io.github.lucklike.httpclient.dbclient.annotation;
-
-import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponent;
-import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponentType;
-import java.lang.annotation.ElementType;
-import java.lang.annotation.Retention;
-import java.lang.annotation.RetentionPolicy;
-import java.lang.annotation.Target;
-
-@Target(ElementType.TYPE)
-@Retention(RetentionPolicy.RUNTIME)
-@LuckyComponent(type = LuckyComponentType.DATABASE, group = "db", priority = -1)
-public @interface DBClient {}
-"""
-        )
+        addDbClientAnnotation()
         addClass(
             "DbUserApi",
             """
@@ -495,6 +584,118 @@ public interface SignatureApi {
 
         val save = items.single { it.signature == "save(String, int): void" }
         assertEquals("save(String, int): void", save.signature)
+    }
+
+    /**
+     * 注释进入模型：组件的类注释与方法注释都按单行归一化；
+     * 没有注释的方法不生成注释项，行内不展示折叠标记。
+     */
+    fun testApiItemsCarryMethodComments() {
+        addCommentApi()
+        val model = LuckyNavigatorModelBuilder().build(project)
+
+        val component = model.projects.flatMap { it.groups }
+            .single { it.kind == LuckyGroupKind.API }
+            .components
+            .single { it.title == "CommentApi" }
+        assertEquals("演示组件。 提供天气与票房查询。", component.comment?.text)
+        assertEquals("demo.CommentApi", component.comment?.key)
+        val items = component.items.filterIsInstance<LuckyItemNode.Api>()
+
+        val weather = items.single { it.name == "weather" }
+        assertEquals("查询天气。 支持按城市名查询。", weather.comment?.text)
+        assertEquals("demo.CommentApi#weather(String)", weather.comment?.key)
+
+        val box = items.single { it.name == "box" }
+        assertEquals("查询电影票房 支持分页", box.comment?.text)
+
+        assertNull(items.single { it.name == "plain" }.comment)
+    }
+
+    /**
+     * 搜索命中注释：方法名/路径之外的 Javadoc、行注释和组件注释都参与匹配。
+     * 方法注释命中的组件默认展开；只命中组件注释时保留组件行但保持折叠。
+     */
+    fun testFilterMatchesComments() {
+        addCommentApi()
+        val model = LuckyNavigatorModelBuilder().build(project)
+
+        val byJavadoc = LuckyNavigatorFilter.filter(model, "城市名")
+        assertEquals(1, byJavadoc.projects.flatMap { it.groups }.flatMap { it.components }.size)
+        assertEquals(
+            setOf("demo.CommentApi"),
+            LuckyNavigatorFilter.autoExpandedComponents(byJavadoc, "城市名")
+        )
+
+        val byLineComment = LuckyNavigatorFilter.filter(model, "支持分页")
+        assertEquals(1, byLineComment.projects.flatMap { it.groups }.flatMap { it.components }.size)
+        assertEquals(
+            setOf("demo.CommentApi"),
+            LuckyNavigatorFilter.autoExpandedComponents(byLineComment, "支持分页")
+        )
+
+        val byComponentComment = LuckyNavigatorFilter.filter(model, "演示组件")
+        assertEquals(1, byComponentComment.projects.flatMap { it.groups }.flatMap { it.components }.size)
+        assertTrue(
+            LuckyNavigatorFilter.autoExpandedComponents(byComponentComment, "演示组件").isEmpty()
+        )
+    }
+
+    /** `@DBClient` 注解夹具：`@LuckyComponent(type = DATABASE)` 的组件入口。 */
+    private fun addDbClientAnnotation() {
+        myFixture.addFileToProject(
+            "io/github/lucklike/httpclient/dbclient/annotation/DBClient.java",
+            """
+package io.github.lucklike.httpclient.dbclient.annotation;
+
+import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponent;
+import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponentType;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
+
+@Target(ElementType.TYPE)
+@Retention(RetentionPolicy.RUNTIME)
+@LuckyComponent(type = LuckyComponentType.DATABASE, group = "db", priority = -1)
+public @interface DBClient {}
+"""
+        )
+    }
+
+    /** `CommentApi` 夹具：组件注释、Javadoc 方法、行注释方法与无注释方法各一个。 */
+    private fun addCommentApi() {
+        addClass(
+            "CommentApi",
+            """
+import io.github.lucklike.httpclient.discovery.HttpClient;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+
+/**
+ * 演示组件。
+ * 提供天气与票房查询。
+ */
+@HttpClient
+public interface CommentApi {
+
+    /**
+     * 查询天气。
+     * 支持按城市名查询。
+     * @param city 城市
+     */
+    @Get("/weather")
+    String weather(String city);
+
+    // 查询电影票房
+    // 支持分页
+    @Get("/box")
+    String box();
+
+    @Get("/plain")
+    String plain();
+}
+"""
+        )
     }
 
     /** 新元注解暂不可解析时，legacy `@HttpClient` 仍应通过根注解清单被收集。 */

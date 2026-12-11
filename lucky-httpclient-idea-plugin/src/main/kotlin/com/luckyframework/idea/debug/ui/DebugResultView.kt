@@ -642,6 +642,18 @@ internal class DebugResultView(
     /** 当前结果的原始 JSON 正文，表达式全部取消后回到它。 */
     private var originalJsonBody: String? = null
 
+    /**
+     * 已格式化 JSON 的正文缓存（紧凑 JSON → 格式化文本）。
+     *
+     * 平台整篇格式化很贵（实测 20KB 约 100ms、100KB 约 460ms），
+     * 关闭/双击编辑回退到上一条结果时复用当时的格式化结果，
+     * 退场动画前不再重跑格式化。按访问顺序只保留最近几条。
+     */
+    private val formattedJsonCache = object : LinkedHashMap<String, String>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_FORMATTED_CACHE
+    }
+
     /** 返回类型字段树：作为表达式补全的静态回退模型。 */
     private var originalReturnFields: DebugParameter? = null
 
@@ -1749,14 +1761,17 @@ internal class DebugResultView(
      * 求值交给注入的执行器；返回时用代次校验丢弃过期结果，
      * 失败保留输入并弹窗提示错误。
      *
+     * 返回值表示视图是否受理了这次求值：false 时不落待定胶囊，
+     * 调用方（表达式栏）据此决定是否切换成扫光中的胶囊。
+     *
      * 求值与序列化可能抛出 Error（例如 Gson 反射访问 JDK 内部结构失败）：
      * 必须在进入异步执行前转成失败结果，否则回调不会到达，
      * 输入框会一直停在 busy 的禁用态（文本变灰且无法编辑）。
      */
-    private fun applyExpression(expression: String) {
-        val original = originalJsonBody ?: return
+    private fun applyExpression(expression: String): Boolean {
+        val original = originalJsonBody ?: return false
         if (expressionBusy) {
-            return
+            return false
         }
         val rootJson = appliedExpressions.lastOrNull()?.json ?: original
         expressionBusy = true
@@ -1769,25 +1784,47 @@ internal class DebugResultView(
             }.getOrElse { error ->
                 ResultExpressionOutcome.failure(errorMessageOf(error))
             }
+            // 大结果先在后台线程美化好再上屏：紧凑 JSON 上屏、动画结束后再整篇
+            // 替换会明显跳一下；平台格式化只能在 EDT 的写命令里做（百毫秒到秒级），
+            // 这里改用与 Format Result 相同的纯文本美化，EDT 上不再二次替换正文
+            val preformatted = if (outcome.isSuccess && outcome.json != null) {
+                preformatLargeResult(outcome.json)
+            } else {
+                null
+            }
             ApplicationManager.getApplication().invokeLater {
                 if (disposed || project.isDisposed || generation != expressionGeneration) {
                     return@invokeLater
                 }
                 expressionBusy = false
-                expressionBar.setBusy(false)
                 val json = outcome.json
                 if (!outcome.isSuccess || json == null) {
+                    // 失败：待定胶囊直接摘除，表达式还回输入框，不能落定成正式胶囊
+                    expressionBar.setBusy(false, success = false)
                     expressionErrorReporter(outcome.error ?: "表达式求值失败")
                     // 弹窗关闭后回到输入框，方便直接修改失败表达式
                     expressionBar.requestInputFocus()
                     return@invokeLater
                 }
+                expressionBar.setBusy(false)
                 appliedExpressions += AppliedExpression(expression, json)
-                expressionBar.setApplied(appliedExpressions.map { it.expression })
                 expressionBar.clearInput()
-                // 回车提交会重建编辑器（setBusy），求值完成主动交回焦点
+                // 先排队交回焦点（必要时重建编辑器），落定扫光排在其后播放，
+                // 否则扫光会被编辑器重建、结果格式化这些 EDT 重活卡住
                 expressionBar.requestInputFocus()
-                showExpressionResult(json)
+                // 小结果同步格式化（百毫秒以内）；大结果在后台已经美化好，
+                // 上屏即最终形态，落定扫光结束后不再整篇替换。
+                // 只有美化失败（非法 JSON）才退回旧路径：紧凑 JSON 上屏，动画后补格式化
+                val formatNow = json.length <= SYNC_FORMAT_CHARS
+                expressionBar.setApplied(
+                    appliedExpressions.map { it.expression },
+                    onSettled = if (preformatted == null) {
+                        { scheduleExpressionBeautify(generation, json) }
+                    } else {
+                        null
+                    }
+                )
+                showExpressionResult(json, formatNow = formatNow, preformattedJson = preformatted)
             }
         }
         try {
@@ -1795,10 +1832,12 @@ internal class DebugResultView(
         } catch (t: Throwable) {
             // 执行器本身拒绝任务（如应用关闭）时同样要复位 busy
             expressionBusy = false
-            expressionBar.setBusy(false)
+            expressionBar.setBusy(false, success = false)
             expressionErrorReporter(errorMessageOf(t))
             expressionBar.requestInputFocus()
+            return false
         }
+        return true
     }
 
     /** 异常转提示：取第一个带消息的异常，没有消息时退化为类名。 */
@@ -1826,7 +1865,8 @@ internal class DebugResultView(
         }
         expressionGeneration++
         expressionBusy = false
-        expressionBar.setBusy(false)
+        // success = false：如果还有待定胶囊（求值中被取消），一并摘掉并把表达式还回输入框
+        expressionBar.setBusy(false, success = false)
         appliedExpressions.removeAt(appliedExpressions.lastIndex)
         expressionBar.setApplied(appliedExpressions.map { it.expression })
         val body = appliedExpressions.lastOrNull()?.json ?: originalJsonBody ?: return
@@ -1849,13 +1889,39 @@ internal class DebugResultView(
     }
 
     /**
+     * 大结果的纯文本美化：不建 PSI，直接输出带缩进的 JSON。
+     *
+     * 只处理超过 [SYNC_FORMAT_CHARS] 且仍走编辑器渲染的正文：更大的正文
+     * 本来就用纯文本渲染，由用户主动点 Format Result。纯计算，
+     * 求值路径在后台线程调用，上屏时正文已经是最终形态。
+     */
+    private fun preformatLargeResult(json: String): String? {
+        if (json.length <= SYNC_FORMAT_CHARS || json.length > DebugRenderLimits.MAX_RENDERED_CHARS) {
+            return null
+        }
+        return runCatching { PRETTY_JSON.toJson(JsonParser.parseString(json)) }.getOrNull()
+    }
+
+    /**
      * 展示表达式结果：JSON 数据模型 + 折叠/注释/补全与当前展示格式保持同步。
      *
      * 表达式结果始终是 JSON；当前用户选择 YAML/XML/Properties 时先转换成
      * 对应格式再写回编辑器，避免数据类型下拉与正文不一致。无法转换时退回
      * JSON 视图并同步下拉选择。
+     *
+     * [formatNow] 为 false 时不在这里做平台格式化：求值路径的大结果
+     * 已经通过 [preformattedJson] 在后台美化好，上屏后不再改正文；
+     * 只有美化失败时才留给 [scheduleExpressionBeautify] 在落定扫光之后补做，
+     * 避免平台格式化（百毫秒到秒级）冻住动画。
+     *
+     * [preformattedJson] 是后台线程用纯文本格式化器算好的正文：命中时直接
+     * 上屏并写入 [formattedJsonCache]，关闭/回退不再重新格式化。
      */
-    private fun showExpressionResult(json: String) {
+    private fun showExpressionResult(
+        json: String,
+        formatNow: Boolean = true,
+        preformattedJson: String? = null
+    ) {
         val targetLanguage = displayLanguage
         val targetFormat = dataFormatOf(targetLanguage)
         val display = if (targetFormat == null || targetFormat == DebugDataFormat.JSON) {
@@ -1863,25 +1929,77 @@ internal class DebugResultView(
         } else {
             DebugResultFormatConverter.convert(json, DebugDataFormat.JSON, targetFormat)
         }
+        // 回到已经展示过的结果：复用格式化文本，省掉整篇重格式化；
+        // 缓存未命中时，大结果用提前算好的美化正文（求值路径已传入，回退路径现算）
+        val cached = if (display == null) formattedJsonCache[json] else null
+        val preformat = if (display == null && cached == null) {
+            preformattedJson ?: preformatLargeResult(json)
+        } else {
+            null
+        }
+        val formattedAhead = cached ?: preformat
         if (display == null) {
             // 当前格式没有可用的转换结果（或本来就是 JSON）：以 JSON 展示并同步下拉
             if (targetFormat != DebugDataFormat.JSON) {
                 kindOverride = ResultLanguage.JSON
                 refreshKindControl()
             }
-            showBody(json, ResultLanguage.JSON)
+            showBody(formattedAhead ?: json, ResultLanguage.JSON)
+            if (cached == null && preformat != null) {
+                formattedJsonCache[json] = preformat
+            }
         } else {
             showBody(display, targetLanguage)
         }
-        if (!rawDisplay) {
+        if (!rawDisplay && formatNow && cached == null && preformat == null) {
             // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致。
             // 表格展示时当前卡片不是编辑器，必须显式指定 JSON 编辑器，格式化与折叠才不会被跳过
             formatWithPlatform(jsonPsiFile, jsonField)
+            if (display == null) {
+                rememberFormattedJson(json)
+            }
         }
         updateJsonDocumentation()
         refreshComments()
         updateExpressionModels()
         refreshMeta()
+    }
+
+    /** 记住本次结果的格式化正文；紧凑 JSON 不变时下次回退直接复用。 */
+    private fun rememberFormattedJson(json: String) {
+        // 单行显示下文档被压成一行，缓存会在切回多行时露馅，不记
+        if (singleLine) {
+            return
+        }
+        val text = jsonField.document.text
+        if (text.isNotBlank() && text != json) {
+            formattedJsonCache[json] = text
+        }
+    }
+
+    /**
+     * 落定扫光结束后的结果美化兜底：小结果补字段注释/行尾注释重建；
+     * 大结果只有在后台美化失败（非法 JSON）时才在这里补一次平台格式化。
+     *
+     * 延迟一拍执行：无论收尾来自扫光自然结束还是胶囊行重建，都不在
+     * 布局/绘制过程中改文档；代次或正文变化后直接跳过，不把旧格式化写进新结果。
+     */
+    private fun scheduleExpressionBeautify(generation: Int, json: String) {
+        ApplicationManager.getApplication().invokeLater {
+            if (disposed || project.isDisposed) {
+                return@invokeLater
+            }
+            if (generation != expressionGeneration || lastShownBody != json) {
+                return@invokeLater
+            }
+            // 小结果已经同步格式化过，这里只补注释重建
+            if (!rawDisplay && formattedJsonCache[json] == null) {
+                formatWithPlatform(jsonPsiFile, jsonField)
+                rememberFormattedJson(json)
+            }
+            updateJsonDocumentation()
+            refreshComments()
+        }
     }
 
     /** 表达式结果与返回类型字段不对应：应用期间移除 key 的悬停文档。 */
@@ -3270,6 +3388,22 @@ internal class DebugResultView(
     /** 表达式输入框当前描边色：空输入聚焦蓝、语法正确绿、语法错误红。 */
     internal fun expressionBorderColorForTest(): Color = expressionBar.shellLineColorForTest()
 
+    /** 求值中尾部待定胶囊的文本；null 表示没有待定胶囊。 */
+    internal fun pendingExpressionPillTextForTest(): String? = expressionBar.pendingPillTextForTest()
+
+    /** 待定胶囊内部的扫光是否在走。 */
+    internal fun pendingExpressionPillAnimatingForTest(): Boolean =
+        expressionBar.pendingPillAnimatingForTest()
+
+    /** 关闭动画是否已开始（胶囊正在淡出，结果尚未回退）。 */
+    internal fun expressionPillClosingForTest(): Boolean = expressionBar.closingForTest()
+
+    /** 点击最后一条胶囊的关闭按钮：走完整退场动画。 */
+    internal fun closeLastExpressionAnimatedForTest() = expressionBar.closePillAnimatedForTest()
+
+    /** 把退场动画直接推到终点：测试不依赖真实时钟。 */
+    internal fun finishExpressionPillExitForTest() = expressionBar.finishPillExitForTest()
+
     internal fun focusExpressionInputForTest(focused: Boolean) =
         expressionBar.focusInputForTest(focused)
 
@@ -3730,6 +3864,16 @@ internal class DebugResultView(
 
         /** 保存反馈的最短显示时间：避免小文件写入时动画一闪而过。 */
         private const val MIN_SAVE_FEEDBACK_MS = 300L
+
+        /** 格式化正文缓存的最大条数：够覆盖表达式栈回退，又不让大结果长期占内存。 */
+        private const val MAX_FORMATTED_CACHE = 6
+
+        /**
+         * 求值结果同步格式化的正文上限（字符）。
+         * 实测平台格式化 5KB 约 44ms、20KB 约 100ms；再大改用后台纯文本
+         * 美化（[PRETTY_JSON]），上屏即最终形态，EDT 不再二次替换正文。
+         */
+        private const val SYNC_FORMAT_CHARS = 20_000
 
         /** 纯文本渲染下 JSON 格式化：不建 PSI，直接输出带缩进的 JSON。 */
         private val PRETTY_JSON = GsonBuilder()

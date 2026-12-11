@@ -45,6 +45,8 @@ class DebugCallHistoryService(private val project: Project) :
         var className: String = ""
         var methodName: String = ""
         var parameterTypes: MutableList<String> = ArrayList()
+        /** 组件视角的参数类型，只用于详情展示；旧版本历史没有该字段。 */
+        var parameterDisplayTypes: MutableList<String> = ArrayList()
         /** 参数名，顺序与 [parameterTypes] 一致；旧版本历史没有该字段。 */
         var parameterNames: MutableList<String> = ArrayList()
         var httpMethod: String? = null
@@ -223,6 +225,7 @@ class DebugCallHistoryService(private val project: Project) :
         className = this@toPersisted.className
         methodName = this@toPersisted.methodName
         parameterTypes = this@toPersisted.parameterTypes.toMutableList()
+        parameterDisplayTypes = this@toPersisted.parameterDisplayTypes.toMutableList()
         parameterNames = this@toPersisted.parameterNames.toMutableList()
         httpMethod = this@toPersisted.httpMethod
         requestPath = this@toPersisted.requestPath
@@ -259,6 +262,8 @@ class DebugCallHistoryService(private val project: Project) :
         className = className,
         methodName = methodName,
         parameterTypes = parameterTypes.toList(),
+        // 旧版本记录没有展示类型，保留空列表，展示时回退 parameterTypes
+        parameterDisplayTypes = parameterDisplayTypes.toList(),
         parameterNames = parameterNames.toList(),
         httpMethod = httpMethod,
         requestPath = requestPath,

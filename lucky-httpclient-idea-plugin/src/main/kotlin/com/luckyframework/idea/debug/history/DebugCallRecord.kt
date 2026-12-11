@@ -37,6 +37,7 @@ data class DebugCallTag(
  * [jsonArguments]、[labelArguments]、[scriptSource]）用于重新打开方法时
  * 把参数和脚本带回调试页。所有文本都原样保留，不做长度截断。
  * [parameterTypes] 用于从历史记录反查 PSI 方法时区分重载，
+ * [parameterDisplayTypes] 是组件视角的参数类型（继承方法已展开实参），只用于详情展示；
  * [parameterNames] 用于详情页按参数分页展示 Args。
  */
 data class DebugCallRecord(
@@ -77,7 +78,14 @@ data class DebugCallRecord(
      */
     val truncated: Boolean,
     /** 用户手动添加的标记；null 表示未标记。 */
-    val tag: DebugCallTag? = null
+    val tag: DebugCallTag? = null,
+    /**
+     * 组件视角的擦除参数类型，与 [parameterTypes] 一一对应，只用于详情展示。
+     *
+     * 继承方法在这里是展开后的类型（`selectList(User)`），比声明视角的
+     * `selectList(Object)` 更易读；旧版本记录没有该字段，展示时回退 [parameterTypes]。
+     */
+    val parameterDisplayTypes: List<String> = emptyList()
 ) {
 
     /** 方法全名；不同类的同名方法在列表中仍可区分。 */
@@ -182,6 +190,15 @@ object DebugCallRecordFactory {
         }
         val arguments = describeArguments(target, formValues, jsonArguments, labelArguments)
         val result = describeResult(outcome)
+        // 普通调用存组件视角的返回类型（继承方法不展示父接口的 E / Result<E>）；
+        // 脚本结果与 API 声明无关，保留 launcher 回传的类型
+        val returnType = (outcome as? DebugCallOutcome.Success)?.let { success ->
+            if (success.scripted) {
+                success.returnType
+            } else {
+                target.returnType?.genericTypeName ?: success.returnType
+            }
+        }
 
         // 原始输入按调用时的原文保存，回填调试页时不丢内容
         val form = if (mode == DebugCallArgumentMode.FORM) formValues else emptyMap()
@@ -196,6 +213,7 @@ object DebugCallRecordFactory {
             className = target.className,
             methodName = target.methodName,
             parameterTypes = target.parameterTypes,
+            parameterDisplayTypes = target.displayParameterTypes,
             parameterNames = target.parameters.map { it.name },
             httpMethod = target.httpMethod,
             requestPath = target.requestPath,
@@ -216,7 +234,7 @@ object DebugCallRecordFactory {
                 is DebugCallOutcome.Success -> outcome.elapsedMs
                 is DebugCallOutcome.Failure -> outcome.elapsedMs
             },
-            returnType = (outcome as? DebugCallOutcome.Success)?.returnType,
+            returnType = returnType,
             resultKind = (outcome as? DebugCallOutcome.Success)?.kind,
             resultText = result,
             truncated = false
@@ -238,7 +256,7 @@ object DebugCallRecordFactory {
                 }
                 append(parameter.name)
                     .append(" (")
-                    .append(parameter.typeName)
+                    .append(parameter.displayTypeName)
                     .append(") [")
                     .append(input.mode.name)
                     .append("]\n")

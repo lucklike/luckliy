@@ -238,7 +238,7 @@ object DebugParameterValidator {
     }
 
     /** INT 统一承载 byte/short/int，按声明类型收窄取值范围。 */
-    private fun intBoundsOf(parameter: DebugParameter): LongRange = when (parameter.typeName) {
+    private fun intBoundsOf(parameter: DebugParameter): LongRange = when (parameter.displayTypeName) {
         "byte", "java.lang.Byte" -> Byte.MIN_VALUE.toLong()..Byte.MAX_VALUE.toLong()
         "short", "java.lang.Short" -> Short.MIN_VALUE.toLong()..Short.MAX_VALUE.toLong()
         else -> Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()

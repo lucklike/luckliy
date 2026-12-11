@@ -9,6 +9,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.io.StringReader;
 import java.lang.reflect.Array;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.lang.reflect.WildcardType;
@@ -236,7 +237,8 @@ final class DebugArgumentBinder {
             int size = values != null && values.isArray() ? values.size() : 0;
             Object array = Array.newInstance(component, size);
             for (int i = 0; i < size; i++) {
-                Array.set(array, i, bindOne(values.get(i), component));
+                // 元素按泛型实参绑定：List<User>[] 的元素不能退化成 LinkedHashMap
+                Array.set(array, i, bindOne(values.get(i), elementType));
             }
             return array;
         }
@@ -292,6 +294,10 @@ final class DebugArgumentBinder {
     }
 
     private Type elementTypeOf(Type type) {
+        if (type instanceof GenericArrayType) {
+            // 泛型数组（E[]）的组件类型可能是类型变量或参数化类型，交给 bindOne 继续解析
+            return unwrap(((GenericArrayType) type).getGenericComponentType());
+        }
         if (type instanceof ParameterizedType) {
             Type[] arguments = ((ParameterizedType) type).getActualTypeArguments();
             if (arguments.length == 1) {
@@ -315,6 +321,11 @@ final class DebugArgumentBinder {
     private Class<?> rawClass(Type type) {
         if (type instanceof Class) {
             return (Class<?>) type;
+        }
+        if (type instanceof GenericArrayType) {
+            // GenericArrayType 没有对应的 Class，按组件类型的运行期擦除创建数组类
+            Class<?> component = rawClass(((GenericArrayType) type).getGenericComponentType());
+            return Array.newInstance(component, 0).getClass();
         }
         if (type instanceof ParameterizedType) {
             return (Class<?>) ((ParameterizedType) type).getRawType();

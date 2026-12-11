@@ -221,7 +221,40 @@ class DebugCallRecordFactoryTest {
         assertTrue(record.searchText.contains("lucky"))
     }
 
-    private fun target(): DebugTarget = DebugTarget(
+    @Test
+    fun `return type prefers component view and keeps scripted type`() {
+        val target = target(
+            returnType = DebugParameter(0, "result", "java.util.List<demo.User>", DebugParameterKind.LIST)
+        )
+        val record = DebugCallRecordFactory.create(
+            target = target,
+            outcome = DebugCallOutcome.Success(
+                returnType = "java.util.List<E>",
+                kind = "json",
+                body = "[]",
+                elapsedMs = 1
+            ),
+            id = 8
+        )
+        // 非脚本调用存组件视角：声明视角的 E 不能出现在历史详情里
+        assertEquals("java.util.List<demo.User>", record.returnType)
+
+        val scripted = DebugCallRecordFactory.create(
+            target = target,
+            outcome = DebugCallOutcome.Success(
+                returnType = "java.util.List<E>",
+                kind = "text",
+                body = "ok",
+                elapsedMs = 1,
+                scripted = true
+            ),
+            id = 9
+        )
+        // 脚本结果与 API 声明无关，保留 launcher 回传的类型
+        assertEquals("java.util.List<E>", scripted.returnType)
+    }
+
+    private fun target(returnType: DebugParameter? = null): DebugTarget = DebugTarget(
         moduleName = "demo",
         className = "demo.UserApi",
         methodName = "getUser",
@@ -232,6 +265,7 @@ class DebugCallRecordFactoryTest {
         signature = "getUser(java.lang.String, demo.Request)",
         httpMethod = "GET",
         baseUrl = "http://localhost:8080",
-        requestPath = "/users/1"
+        requestPath = "/users/1",
+        returnType = returnType
     )
 }

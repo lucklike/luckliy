@@ -17,6 +17,7 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.project.DumbService
@@ -27,11 +28,12 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
+import com.intellij.openapi.wm.WindowManager
 import com.intellij.pom.Navigatable
 import com.intellij.psi.JavaPsiFacade
+import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiMethod
-import com.intellij.psi.PsiModifier
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.ColoredTreeCellRenderer
 import com.intellij.ui.JBColor
@@ -53,6 +55,7 @@ import com.intellij.util.Alarm
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.LuckyApiMethods
 import com.luckyframework.idea.LuckyModificationTrackers
 import com.luckyframework.idea.LuckyStructureTracker
 import com.luckyframework.idea.debug.container.DebugContainerDiscovery
@@ -60,6 +63,7 @@ import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.container.DiscoveredContainer
 import com.luckyframework.idea.debug.history.DebugCallHistoryPanel
 import com.luckyframework.idea.debug.history.DebugCallRecord
+import com.luckyframework.idea.debug.invoke.DebugMethodLocator
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugTargetFactory
 import com.luckyframework.idea.debug.ui.ContainerLogPanel
@@ -464,6 +468,14 @@ class LuckyNavigatorPanel(
      */
     private val expandedFolds = HashSet<String>()
 
+    /**
+     * 已折叠的组件/方法注释；key 来自声明本身，模型重建后仍然稳定。
+     *
+     * 注释默认展开，行内直接显示定长预览；折叠后只显示 `#`，
+     * 再次点击即可恢复。折叠状态属于视图层，不进入可测试的 [LuckyNavigatorModel]。
+     */
+    private val collapsedComments = HashSet<String>()
+
     init {
         // 顶层三个图标页签：默认选中导航页
         selectTopPage(TopPage.NAVIGATOR)
@@ -475,8 +487,8 @@ class LuckyNavigatorPanel(
         // 行尾图标可能超出树默认的选中背景，选择变化时整树重绘以补足选区
         tree.addTreeSelectionListener { tree.repaint() }
         ToolTipManager.sharedInstance().registerComponent(tree)
-        searchField.textEditor.emptyText.text = "Search components, APIs, paths, or packages"
-        searchField.toolTipText = "Filter Lucky components and APIs by keyword"
+        searchField.textEditor.emptyText.text = "Search components, APIs, paths, comments, or packages"
+        searchField.toolTipText = "Filter Lucky components and APIs by name, path, or comment"
         searchField.addDocumentListener(
             object : DocumentListener {
                 override fun insertUpdate(event: DocumentEvent) = renderFiltered()
@@ -639,6 +651,11 @@ class LuckyNavigatorPanel(
     }
 
     override fun dispose() {
+        // projectClosing 会提前释放面板（见 LuckyNavigatorToolWindowFactory）；
+        // 平台随后释放 content 时可能再次触发，保证清理只执行一次
+        if (disposed) {
+            return
+        }
         disposed = true
         refreshIcon.stop()
         if (closeIconTrackingInstalled) {
@@ -872,13 +889,29 @@ class LuckyNavigatorPanel(
                     }
                     return
                 }
-                val treePath = tree.getPathForLocation(event.point.x, event.point.y)
+                val treePath = rowPathAt(event.point.x, event.point.y)
                 val node = treePath?.lastPathComponent as? DefaultMutableTreeNode
-                val segment = if (treePath != null && node != null) {
-                    segmentAt(node, treePath, event.point.x)
+                val xInRow = if (treePath != null && node != null) {
+                    configureRow(node, treePath, event.point.x)
                 } else {
                     null
                 }
+                val comment = node?.let(::commentOf)
+                if (node != null && xInRow != null) {
+                    if (renderer.isCommentAt(xInRow)) {
+                        // 注释热区没有其它点击语义：每次点击都切换。只响应单击会让
+                        // 「点预览折叠后立刻点同一位置的 `#`」被当成双击丢掉事件
+                        toggleComment(node)
+                        return
+                    }
+                    if (comment != null && comment.key in collapsedComments && isCommentTailMissingAt(event.point.x, treePath)) {
+                        // 折叠后行内容变窄，鼠标常还停在原预览位置（现在的行尾空白）：
+                        // 这块区域在当前行内，也视为重新展开注释
+                        toggleComment(node)
+                        return
+                    }
+                }
+                val segment = xInRow?.let { renderer.segmentAt(it) }
                 if (node != null && segment != null && handlePathClick(segment, node, event.clickCount)) {
                     return
                 }
@@ -891,8 +924,11 @@ class LuckyNavigatorPanel(
     }
 
     /**
-     * 导航树右键菜单：模块内的接口方法行提供「Debug Method」，
-     * 与编辑器 gutter 小飞机打开同一个调试页；其它行不弹菜单。
+     * 导航树右键菜单。
+     *
+     * 模块源码方法提供「Debug Method」，点击直接打开调试页；依赖 jar 中的
+     * 方法没有模块归属，菜单直接列出「Run With...」与候选模块，每个
+     * 模块前带容器状态电源图标，点击即用该模块打开调试页。其它行不弹菜单。
      */
     private fun showNavigatorContextMenu(event: MouseEvent): Boolean {
         if (!event.isPopupTrigger) {
@@ -900,15 +936,142 @@ class LuckyNavigatorPanel(
         }
         val path = tree.getPathForLocation(event.x, event.y) ?: return false
         val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return false
-        val item = debugItemOf(path, node) ?: return false
+        val item = debugItemOf(node) ?: return false
+        val method = item.element as? PsiMethod ?: return false
         tree.requestFocusInWindow()
         tree.selectionPath = path
         val menu = JPopupMenu()
-        val debugMenuItem = JMenuItem(DEBUG_METHOD_TOOLTIP, DEBUG_ICON)
-        debugMenuItem.addActionListener { openDebug(item) }
-        menu.add(debugMenuItem)
+        if (projectNodeFor(path)?.kind == LuckyProjectKind.MODULE) {
+            val debugMenuItem = JMenuItem(DEBUG_METHOD_TOOLTIP, DEBUG_ICON)
+            debugMenuItem.addActionListener { openDebug(item) }
+            menu.add(debugMenuItem)
+        } else {
+            // 依赖 jar 方法：先显示标题与加载态，候选模块在后台解析后填入
+            menu.add(debugWithHeader())
+            menu.add(disabledMenuItem(MODULES_LOADING))
+            populateDebugWithModules(menu, item)
+        }
         menu.show(tree, event.x, event.y)
         return true
+    }
+
+    /** 方法节点最近的项目节点；用于区分模块源码与依赖 jar。 */
+    private fun projectNodeFor(path: TreePath): LuckyProjectNode? {
+        var current: TreePath? = path.parentPath
+        while (current != null) {
+            val data = (current.lastPathComponent as? DefaultMutableTreeNode)?.userObject
+            if (data is NodeData.Project) {
+                return data.node
+            }
+            current = current.parentPath
+        }
+        return null
+    }
+
+    /** 「Run With...」分组标题：禁用项让平台按菜单标题样式绘制。 */
+    private fun debugWithHeader(): JMenuItem = JMenuItem(RUN_WITH_TOOLTIP, DEBUG_ICON).apply {
+        isEnabled = false
+        // 禁用项默认把图标灰化，固定禁用态也使用原色小飞机
+        disabledIcon = DEBUG_ICON
+        font = font.deriveFont(Font.BOLD)
+    }
+
+    private fun disabledMenuItem(text: String): JMenuItem = JMenuItem(text).apply {
+        isEnabled = false
+    }
+
+    /** 后台解析候选模块后填入菜单；菜单已关闭时修改不会产生副作用。 */
+    private fun populateDebugWithModules(menu: JPopupMenu, item: LuckyItemNode.Api) {
+        val method = item.element as? PsiMethod ?: return
+        // 继承方法按展示它的组件类反查依赖，代理对象也按组件类创建
+        val owner = item.ownerClass?.takeIf { it.isValid } ?: method.containingClass
+        ReadAction.nonBlocking<List<String>> {
+            owner?.let { LibraryModuleResolver.resolve(it) }.orEmpty().map { it.name }
+        }.finishOnUiThread(ModalityState.nonModal()) { moduleNames ->
+            if (disposed || project.isDisposed) {
+                return@finishOnUiThread
+            }
+            menu.removeAll()
+            menu.add(debugWithHeader())
+            addModuleItems(menu, method, moduleNames, prefill = null, ownerClass = owner)
+            // 菜单已经显示时，内容变化不会自动调整尺寸，重新 pack 才能看到新项
+            menu.pack()
+            menu.revalidate()
+            menu.repaint()
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 模块项：带状态的电源图标 + 模块名，点击直接用该模块打开调试页。 */
+    private fun addModuleItems(
+        menu: JPopupMenu,
+        method: PsiMethod,
+        moduleNames: List<String>,
+        prefill: DebugCallRecord?,
+        ownerClass: PsiClass?
+    ) {
+        if (moduleNames.isEmpty()) {
+            menu.add(disabledMenuItem(NO_DEBUG_MODULE))
+            return
+        }
+        for (name in moduleNames) {
+            val item = JMenuItem(name, ContainerPowerIcon(containerStateOf(name)))
+            item.toolTipText = "Debug ${method.name} with module $name"
+            item.addActionListener { openLibraryMethod(method, name, prefill, ownerClass) }
+            menu.add(item)
+        }
+    }
+
+    /** gutter 与调用历史入口：在鼠标位置弹出与右键一致的模块菜单。 */
+    private fun showModuleMenu(request: DebugOpenRequest.ModuleChoice) {
+        if (disposed || project.isDisposed || !request.method.isValid) {
+            return
+        }
+        val menu = JPopupMenu()
+        menu.add(debugWithHeader())
+        addModuleItems(
+            menu,
+            request.method,
+            request.moduleNames,
+            request.prefill,
+            request.ownerClass
+        )
+        val pointer = MouseInfo.getPointerInfo()?.location ?: return
+        // 平台弹窗工厂要求 owner 非空且正在显示；gutter 点击后焦点可能落回工具窗，
+        // 依次回退到面板与 IDE 主窗口，避免 getPopup 抛空指针
+        val owner = WindowManager.getInstance().getFocusedComponent(project)?.takeIf { it.isShowing }
+            ?: component.takeIf { it.isShowing }
+            ?: WindowManager.getInstance().getIdeFrame(project)?.component?.takeIf { it.isShowing }
+            ?: return
+        // JPopupMenu.show 的坐标相对 owner，屏幕坐标需要先换算
+        val local = Point(pointer)
+        SwingUtilities.convertPointFromScreen(local, owner)
+        menu.show(owner, local.x, local.y)
+    }
+
+    /** 用用户选中的模块打开依赖 jar 方法的调试页。 */
+    private fun openLibraryMethod(
+        method: PsiMethod,
+        moduleName: String,
+        prefill: DebugCallRecord?,
+        ownerClass: PsiClass?
+    ) {
+        if (disposed || project.isDisposed || !method.isValid) {
+            return
+        }
+        val model = lastModel
+        ReadAction.nonBlocking<DebugPanelRequest?> {
+            val module = ModuleManager.getInstance(project).findModuleByName(moduleName)
+                ?: return@nonBlocking null
+            if (disposed || project.isDisposed || !method.isValid) {
+                null
+            } else {
+                buildPanelRequest(module, method, ownerClass, model, prefill)
+            }
+        }.finishOnUiThread(ModalityState.nonModal()) { panelRequest ->
+            if (panelRequest != null && !disposed && !project.isDisposed) {
+                showDebugPanel(panelRequest.target, panelRequest.siblings, panelRequest.prefill)
+            }
+        }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /** 树本体：行尾的容器动作图标画在树组件上，才能与项目行最右侧对齐。 */
@@ -1096,16 +1259,13 @@ class LuckyNavigatorPanel(
     /**
      * 可打开调试页的接口方法；右键菜单入口使用。
      *
-     * 只对项目模块内的接口方法提供入口：外部库与 jar 没有所属模块，无法构建
-     * 调试 classpath。源码失效时不提供，等树重建后自动恢复。
+     * 模块源码方法与依赖 jar 中的方法都提供入口：前者直接使用所属模块，
+     * 后者在右键菜单的「Run With...」中选择执行调试的模块。源码失效
+     * 时不提供，等树重建后自动恢复。
      */
-    private fun debugItemOf(path: TreePath, node: DefaultMutableTreeNode): LuckyItemNode.Api? {
+    private fun debugItemOf(node: DefaultMutableTreeNode): LuckyItemNode.Api? {
         val item = (node.userObject as? NodeData.Item)?.node as? LuckyItemNode.Api ?: return null
         if (item.element !is PsiMethod || !item.element.isValid) {
-            return null
-        }
-        val owner = projectNodeFor(path) ?: return null
-        if (owner.kind != LuckyProjectKind.MODULE) {
             return null
         }
         return item
@@ -1244,20 +1404,6 @@ class LuckyNavigatorPanel(
     private fun hasStartingContainer(): Boolean = containerService.statuses().any {
         it.state == DebugContainerService.State.STARTING ||
             it.state == DebugContainerService.State.RESTARTING
-    }
-
-    /**
-     * 沿树路径找到接口所属的项目节点：模型构建时已按模块/库分组，
-     * 不需要再反查 PSI 的模块归属（在 EDT 上会触发文件索引的慢操作断言）。
-     */
-    private fun projectNodeFor(path: TreePath): LuckyProjectNode? {
-        for (element in path.path) {
-            val data = (element as? DefaultMutableTreeNode)?.userObject
-            if (data is NodeData.Project) {
-                return data.node
-            }
-        }
-        return null
     }
 
     /**
@@ -1637,41 +1783,127 @@ class LuckyNavigatorPanel(
         val prefill: DebugCallRecord? = null
     )
 
+    /**
+     * 一次调试入口的解析结果。
+     *
+     * [Ready] 是模块源码方法，模块已确定；[ModuleChoice] 是依赖 jar 中的方法，
+     * 需要让用户选择执行调试的模块；
+     * [Unavailable] 表示没有任何模块的生产 classpath 包含该方法，无法
+     * 构建调试容器。
+     */
+    private sealed interface DebugOpenRequest {
+        data class Ready(val panel: DebugPanelRequest) : DebugOpenRequest
+        data class ModuleChoice(
+            val method: PsiMethod,
+            val ownerClass: PsiClass?,
+            val moduleNames: List<String>,
+            val prefill: DebugCallRecord?
+        ) : DebugOpenRequest
+
+        data class Unavailable(val className: String, val methodName: String) : DebugOpenRequest
+    }
+
     /** 导航树右键菜单入口：在后台 read action 中解析目标，再回到 EDT 打开调试面板。 */
     private fun openDebug(item: LuckyItemNode.Api) {
         val method = item.element as? PsiMethod ?: return
-        openDebugMethod(method)
+        openDebugMethod(method, ownerClass = item.ownerClass)
     }
 
     /**
-     * 编辑器 gutter 图标入口：与侧边栏共用同一套目标解析与分页规则。
+     * 编辑器 gutter 图标与侧边栏右键共用同一套目标解析与分页规则。
+     *
+     * 模块源码方法直接使用所属模块；依赖 jar 中的方法没有模块归属，
+     * 解析出候选模块后在鼠标位置弹出「Run With...」菜单，统一由用户选择
+     * 执行调试的模块。
      *
      * [prefill] 来自调用历史：打开（或选中）调试页后把参数与脚本写回面板。
+     * [ownerClass] 是展示该方法的组件类：方法可能声明在父接口/父类中，
+     * 模块、代理类与 baseUrl 都要按组件类解析。
      */
-    internal fun openDebugMethod(method: PsiMethod, prefill: DebugCallRecord? = null) {
+    internal fun openDebugMethod(
+        method: PsiMethod,
+        prefill: DebugCallRecord? = null,
+        ownerClass: PsiClass? = null
+    ) {
         if (!method.isValid) {
             refresh()
             return
         }
         val model = lastModel
-        ReadAction.nonBlocking<DebugPanelRequest?> {
+        ReadAction.nonBlocking<DebugOpenRequest?> {
+            val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass
             // 找模块要读 workspace 文件索引，同样不能放在 EDT 上
-            val module = ModuleUtilCore.findModuleForPsiElement(method)
-            if (module == null || disposed || project.isDisposed || !method.isValid) {
-                null
+            val module = owner?.let { ModuleUtilCore.findModuleForPsiElement(it) }
+            if (module != null) {
+                if (disposed || project.isDisposed || !method.isValid) {
+                    null
+                } else {
+                    val request = buildPanelRequest(module, method, owner, model, prefill)
+                        ?: return@nonBlocking null
+                    DebugOpenRequest.Ready(request)
+                }
             } else {
-                val target = DebugTargetFactory.of(module, method) ?: return@nonBlocking null
-                val siblings = siblingApiMethods(model, method)
-                    .filter { it.isValid }
-                    .mapNotNull { DebugTargetFactory.of(module, it) }
-                    .distinct()
-                DebugPanelRequest(target, siblings, prefill)
+                val candidates = owner?.let { LibraryModuleResolver.resolve(it) }.orEmpty()
+                when {
+                    disposed || project.isDisposed || !method.isValid -> null
+                    candidates.isEmpty() -> DebugOpenRequest.Unavailable(
+                        owner?.qualifiedName ?: method.name,
+                        method.name
+                    )
+                    // 依赖 jar 方法统一弹出模块菜单，左键与右键入口保持一致
+                    else -> DebugOpenRequest.ModuleChoice(
+                        method,
+                        owner,
+                        candidates.map { it.name },
+                        prefill
+                    )
+                }
             }
         }.finishOnUiThread(ModalityState.nonModal()) { request ->
-            if (request != null && !disposed && !project.isDisposed) {
-                showDebugPanel(request.target, request.siblings, request.prefill)
+            when (request) {
+                is DebugOpenRequest.Ready -> {
+                    if (!disposed && !project.isDisposed) {
+                        showDebugPanel(request.panel.target, request.panel.siblings, request.panel.prefill)
+                    }
+                }
+
+                is DebugOpenRequest.ModuleChoice -> showModuleMenu(request)
+                is DebugOpenRequest.Unavailable -> {
+                    if (!disposed && !project.isDisposed) {
+                        Messages.showWarningDialog(
+                            project,
+                            "No module's production classpath contains ${request.className}#${request.methodName}. " +
+                                "Add the jar to a module dependency before debugging it.",
+                            "Cannot Debug Method"
+                        )
+                    }
+                }
+
+                null -> Unit
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /**
+     * 按指定模块生成调试页请求；方法或其所属类失效时返回 null。
+     *
+     * [ownerClass] 是展示该方法的组件类，继承方法的目标类与同组方法
+     * 都按它生成，保证调试页里的切换器仍然只列同一组件的方法。
+     */
+    private fun buildPanelRequest(
+        module: Module,
+        method: PsiMethod,
+        ownerClass: PsiClass?,
+        model: LuckyNavigatorModel,
+        prefill: DebugCallRecord?
+    ): DebugPanelRequest? {
+        val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return null
+        val target = DebugTargetFactory.of(module, method, owner) ?: return null
+        val siblings = siblingApiMethods(model, method, owner)
+            .filter { it.isValid }
+            .mapNotNull { DebugTargetFactory.of(module, it, owner) }
+            .distinct()
+        return DebugPanelRequest(target, siblings, prefill)
     }
 
     /**
@@ -1684,19 +1916,22 @@ class LuckyNavigatorPanel(
         if (disposed || project.isDisposed) {
             return
         }
-        ReadAction.nonBlocking<PsiMethod?> {
+        ReadAction.nonBlocking<Pair<PsiMethod, PsiClass>?> {
             val psiClass = JavaPsiFacade.getInstance(project)
                 .findClass(record.className, GlobalSearchScope.allScope(project))
                 ?: return@nonBlocking null
-            val candidates = psiClass.findMethodsByName(record.methodName, false)
-            // 先按参数个数定位重载；参数类型文本在不同 PSI 下可能不一致，
-            // 数量匹配不到时退回第一个同名方法
-            candidates.firstOrNull { it.parameterList.parametersCount == record.parameterTypes.size }
-                ?: candidates.firstOrNull()
-        }.finishOnUiThread(ModalityState.nonModal()) { method ->
+            // 记录里的类名是组件类，方法可能继承自父接口；同名重载按参数擦除类型定位
+            val method = DebugMethodLocator.find(
+                psiClass,
+                record.methodName,
+                record.parameterTypes
+            ) ?: return@nonBlocking null
+            method to psiClass
+        }.finishOnUiThread(ModalityState.nonModal()) { resolved ->
+            val method = resolved?.first
             if (method != null && method.isValid && !disposed && !project.isDisposed) {
                 // 带历史记录打开：调试页会把参数、Script 一起回填
-                openDebugMethod(method, record)
+                openDebugMethod(method, record, resolved.second)
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -1705,17 +1940,20 @@ class LuckyNavigatorPanel(
      * 同一组件下的接口方法，供调试面板的目标选择器使用。
      *
      * 以导航树模型为准，与侧边栏保持同一份清单；模型尚未构建（直接从编辑器
-     * gutter 打开）时回退为同类的实例方法，面板不会退化成只有当前方法。
+     * gutter 打开）时回退为组件类的实例方法（含继承），面板不会退化成
+     * 只有当前方法。
      */
-    private fun siblingApiMethods(model: LuckyNavigatorModel, method: PsiMethod): List<PsiMethod> {
-        val fromModel = siblingApiMethods(model, method.containingClass?.qualifiedName)
+    private fun siblingApiMethods(
+        model: LuckyNavigatorModel,
+        method: PsiMethod,
+        ownerClass: PsiClass? = null
+    ): List<PsiMethod> {
+        val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return emptyList()
+        val fromModel = siblingApiMethods(model, owner.qualifiedName)
         if (fromModel.isNotEmpty()) {
             return fromModel
         }
-        val owner = method.containingClass ?: return emptyList()
-        return owner.methods
-            .filterNot { it.isConstructor }
-            .filterNot { it.hasModifierProperty(PsiModifier.STATIC) }
+        return LuckyApiMethods.of(owner)
     }
 
     /** 在导航树模型中查找指定组件的方法；模型里没有该类时返回空列表。 */
@@ -1873,16 +2111,15 @@ class LuckyNavigatorPanel(
         val psiClass = JavaPsiFacade.getInstance(project)
             .findClass(persisted.className, GlobalSearchScope.allScope(project))
             ?: return null
-        val candidates = psiClass.findMethodsByName(persisted.methodName, false)
-        val method = candidates.firstOrNull {
-            it.parameterList.parametersCount == persisted.parameterTypes.size
-        } ?: candidates.firstOrNull() ?: return null
+        // 类名是组件类，方法可能继承自父接口
+        val method = DebugMethodLocator.find(psiClass, persisted.methodName, persisted.parameterTypes)
+            ?: return null
         val module = ModuleManager.getInstance(project)
             .findModuleByName(persisted.moduleName) ?: return null
-        val target = DebugTargetFactory.of(module, method) ?: return null
-        val siblings = siblingApiMethods(model, method)
+        val target = DebugTargetFactory.of(module, method, psiClass) ?: return null
+        val siblings = siblingApiMethods(model, method, psiClass)
             .filter { it.isValid }
-            .mapNotNull { DebugTargetFactory.of(module, it) }
+            .mapNotNull { DebugTargetFactory.of(module, it, psiClass) }
             .distinct()
         return DebugPanelRequest(target, siblings)
     }
@@ -2370,19 +2607,28 @@ class LuckyNavigatorPanel(
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
-    /** 按调试目标反查接口方法；类不在项目源码范围内时返回 null。 */
+    /**
+     * 按调试目标反查接口方法。
+     *
+     * 类可能来自当前模块的源码，也可能来自依赖 jar：查找范围取目标模块的
+     * 依赖与库，模块已不存在时退回全项目范围。类名是组件类，方法可能继承
+     * 自父接口，同名重载按参数擦除类型精确匹配（见 [DebugMethodLocator]）。
+     */
     private fun findDebugMethod(target: DebugTarget): PsiMethod? {
-        val psiClass = JavaPsiFacade.getInstance(project)
-            .findClass(target.className, GlobalSearchScope.projectScope(project)) ?: return null
-        val candidates = psiClass.findMethodsByName(target.methodName, false)
-            .filter { it.parameterList.parametersCount == target.parameters.size }
-        if (candidates.size <= 1) {
-            return candidates.firstOrNull()
+        val module = ModuleManager.getInstance(project).findModuleByName(target.moduleName)
+        val scope = if (module == null) {
+            GlobalSearchScope.allScope(project)
+        } else {
+            GlobalSearchScope.moduleWithDependenciesAndLibrariesScope(module)
         }
-        val expected = target.parameters.map { it.typeName }
-        return candidates.firstOrNull { method ->
-            method.parameterList.parameters.map { it.type.presentableText } == expected
-        } ?: candidates.first()
+        val psiClass = JavaPsiFacade.getInstance(project)
+            .findClass(target.className, scope) ?: return null
+        return DebugMethodLocator.find(
+            psiClass,
+            target.methodName,
+            // 组件视角才能区分继承方法的同名重载；定位器内部会回退到声明视角
+            target.displayParameterTypes
+        )
     }
 
     /** 可关闭的标签页：标题由 JBTabs 绘制，关闭动作渲染在标签右侧。 */
@@ -2542,17 +2788,36 @@ class LuckyNavigatorPanel(
         else -> HISTORY_TAB_TITLE
     }
 
+    /** 点击位置命中的行；行尾空白回退到最近行，见 [navigatorRowAt]。 */
+    private fun rowPathAt(x: Int, y: Int): TreePath? = navigatorRowAt(tree, x, y)
+
+    /** 点击是否落在该行渲染内容右侧的空白尾段：折叠后原预览位置就落在这里。 */
+    private fun isCommentTailMissingAt(x: Int, treePath: TreePath): Boolean {
+        val bounds = tree.getPathBounds(treePath) ?: return false
+        // 内容宽度取渲染器首选宽度：部分 LAF 会把行 bounds 拉满视口
+        return x >= bounds.x + renderer.preferredSize.width
+    }
+
+    /** 行关联的注释；没有注释时返回 null。 */
+    private fun commentOf(node: DefaultMutableTreeNode): LuckyComment? =
+        when (val data = node.userObject) {
+            is NodeData.Item -> data.node.comment
+            is NodeData.Component -> data.node.comment
+            else -> null
+        }
+
     /**
-     * 鼠标位置对应的 path 片段。
+     * 按被点击行配置渲染器，返回行内 x 偏移。
      *
      * JTree 的双击/单击事件不会先配置行渲染器，这里手动调用一次
-     * `getTreeCellRendererComponent` 让片段坐标与被点击行一致。
+     * `getTreeCellRendererComponent` 让片段坐标与被点击行一致；行不可见
+     * 或尚未布局时返回 null。
      */
-    private fun segmentAt(
+    private fun configureRow(
         node: DefaultMutableTreeNode,
         treePath: TreePath,
         xInTree: Int
-    ): LuckyPathSegment? {
+    ): Int? {
         val row = tree.getRowForPath(treePath)
         val bounds = tree.getPathBounds(treePath)
         if (row < 0 || bounds == null) {
@@ -2567,7 +2832,7 @@ class LuckyNavigatorPanel(
             row,
             true
         )
-        return renderer.segmentAt(xInTree - bounds.x)
+        return xInTree - bounds.x
     }
 
     /**
@@ -2599,6 +2864,15 @@ class LuckyNavigatorPanel(
             return clickCount == 1
         }
         return false
+    }
+
+    /** 单击注释开关：默认展开显示定长预览，折叠后只显示 `#`。 */
+    private fun toggleComment(node: DefaultMutableTreeNode) {
+        val comment = commentOf(node) ?: return
+        if (!collapsedComments.remove(comment.key)) {
+            collapsedComments += comment.key
+        }
+        treeModel.nodeChanged(node)
     }
 
     private fun installKeyboardHandler() {
@@ -2888,6 +3162,11 @@ class LuckyNavigatorPanel(
      *
      * 使用平台 [DefaultActionGroup] + [ActionManager] 生成弹出菜单，勾选开关
      * 用 [ToggleAction] 呈现，与 IDE 原生菜单的勾选列和悬停样式一致。
+     *
+     * 弹窗的数据上下文固定为面板根组件，而不是只把标题栏按钮当锚点使用：
+     * 菜单展开期间平台会重建标题栏按钮（Windows 上尤其明显），旧按钮脱离
+     * 显示层级后，平台会以 “target component is not showing” 为由跳过菜单项
+     * 动作，表现为点击没反应。面板根组件常驻显示，不受标题栏重建影响。
      */
     private fun showSettingsPopup(anchor: Component) {
         val settings = LuckyHttpClientSettings.getInstance()
@@ -2911,10 +3190,10 @@ class LuckyNavigatorPanel(
                 "Set Global Debug Timeout... (${timeoutStore.globalTimeoutSeconds()}s)"
             ) { editGlobalDebugTimeout() }
         )
-        ActionManager.getInstance()
+        val popup = ActionManager.getInstance()
             .createActionPopupMenu(SETTINGS_POPUP_PLACE, group)
-            .component
-            .show(anchor, 0, anchor.height)
+        popup.setTargetComponent(component)
+        popup.component.show(anchor, 0, anchor.height)
     }
 
     /**
@@ -2976,6 +3255,9 @@ class LuckyNavigatorPanel(
         /** path 实际渲染的文本与样式，用于计算灰色圆角背景的宽度。 */
         private val pathRendered = ArrayList<RenderedPathFragment>()
 
+        /** 当前行的注释；悬停注释片段时展示全文。 */
+        private var currentComment: LuckyComment? = null
+
         override fun customizeCellRenderer(
             tree: JTree,
             value: Any?,
@@ -2987,6 +3269,7 @@ class LuckyNavigatorPanel(
         ) {
             pathSegments = emptyList()
             pathRendered.clear()
+            currentComment = null
             val data = (value as? DefaultMutableTreeNode)?.userObject ?: return
             when (data) {
                 is NodeData.Project -> {
@@ -3037,6 +3320,7 @@ class LuckyNavigatorPanel(
                         }
                     }
                     toolTipText = data.node.qualifiedName
+                    appendComment(data.node.comment)
                 }
 
                 is NodeData.Item -> when (val item = data.node) {
@@ -3061,6 +3345,17 @@ class LuckyNavigatorPanel(
                             }
                             toolTipText = listOfNotNull(item.httpMethod, item.subtitle).joinToString(" ")
                         }
+                        // 继承方法标注声明类，与自身声明的方法区分
+                        val declaredIn = item.declaredIn
+                        if (declaredIn != null) {
+                            append("  ← ", GRAYED_ATTRIBUTES)
+                            appendHighlighted(declaredIn, GRAYED_ATTRIBUTES)
+                            toolTipText = listOfNotNull(
+                                toolTipText?.takeIf { it.isNotEmpty() },
+                                "Inherited from $declaredIn"
+                            ).joinToString("\n")
+                        }
+                        appendComment(item.comment)
                     }
 
                     is LuckyItemNode.Function -> {
@@ -3070,6 +3365,7 @@ class LuckyNavigatorPanel(
                             append("  ", GRAYED_ATTRIBUTES)
                             appendHighlighted(it, GRAYED_ATTRIBUTES)
                         }
+                        appendComment(item.comment)
                         toolTipText = item.subtitle?.let { "${item.name} $it" } ?: item.name
                     }
                 }
@@ -3085,7 +3381,7 @@ class LuckyNavigatorPanel(
         private fun appendHighlighted(
             text: String,
             attributes: SimpleTextAttributes,
-            tag: Int? = null
+            tag: Any? = null
         ) {
             val ranges = LuckySearchHighlight.rangesOf(text, searchField.text)
             if (ranges.isEmpty()) {
@@ -3136,6 +3432,35 @@ class LuckyNavigatorPanel(
         }
 
         /**
+         * 追加行尾注释：默认展开，直接显示定长预览（超出部分用省略号）；
+         * 点击预览折叠后只显示 `#`。预览与 `#` 共用同一个片段 tag，整块都
+         * 是点击/悬停热区。
+         */
+        private fun appendComment(comment: LuckyComment?) {
+            if (comment == null) {
+                return
+            }
+            currentComment = comment
+            // 分隔空格也带注释 tag：折叠后行内容变短，热区给足容错，避免点到边缘落空
+            append("  ", GRAYED_ATTRIBUTES, CommentTag)
+            if (comment.key in collapsedComments) {
+                append("#", COMMENT_TOGGLE_ATTRIBUTES, CommentTag)
+                // `#` 右侧补一个同 tag 空格，折叠标记不会只剩一条细线可点
+                append(" ", COMMENT_TOGGLE_ATTRIBUTES, CommentTag)
+            } else {
+                appendHighlighted(commentPreview(comment.text), COMMENT_ATTRIBUTES, CommentTag)
+            }
+        }
+
+        /** 注释预览按固定字符数截断，末尾用省略号表示还有内容。 */
+        private fun commentPreview(text: String): String =
+            if (text.length <= COMMENT_PREVIEW_MAX_CHARS) {
+                text
+            } else {
+                text.take(COMMENT_PREVIEW_MAX_CHARS).trimEnd() + "…"
+            }
+
+        /**
          * 颜色表里找不到键时回退到键自带的默认属性：其它主题没有为插件
          * 注册 additionalTextAttributes 时，`${...}` 仍需保留下划线约定样式。
          */
@@ -3154,11 +3479,14 @@ class LuckyNavigatorPanel(
             }
         }
 
-        /** 像素 x 对应的模型片段；非 path 片段（图标、名称、副标题）返回 null。 */
+        /** 像素 x 对应的模型片段；非 path 片段（图标、名称、副标题、注释）返回 null。 */
         fun segmentAt(x: Int): LuckyPathSegment? {
             val tag = getFragmentTagAt(x) as? Int ?: return null
             return pathSegments.getOrNull(tag)
         }
+
+        /** 像素 x 是否落在注释开关或注释预览上。 */
+        fun isCommentAt(x: Int): Boolean = getFragmentTagAt(x) === CommentTag
 
         /**
          * path 圆角背景在文本之前绘制；临时关闭 opaque，避免 super 用行背景
@@ -3248,8 +3576,11 @@ class LuckyNavigatorPanel(
             return getFontMetrics(styledFont).stringWidth(fragment.text)
         }
 
-        /** 鼠标所在片段的悬停文档；无文档时回退整行提示。 */
+        /** 鼠标所在片段的悬停文档；注释片段展示全文，其余无文档时回退整行提示。 */
         override fun getToolTipText(event: MouseEvent): String? {
+            if (getFragmentTagAt(event.x) === CommentTag) {
+                currentComment?.let { return it.text }
+            }
             val tag = getFragmentTagAt(event.x) as? Int
             val documentation = tag?.let { pathSegments.getOrNull(it)?.documentation }
             if (!documentation.isNullOrBlank()) {
@@ -3276,6 +3607,11 @@ class LuckyNavigatorPanel(
 
         /** 方法行右键菜单项的文字。 */
         private const val DEBUG_METHOD_TOOLTIP = "Debug Method"
+
+        /** 依赖 jar 方法的模块菜单标题与加载/空状态文案。 */
+        private const val RUN_WITH_TOOLTIP = "Run With..."
+        private const val MODULES_LOADING = "Loading modules..."
+        private const val NO_DEBUG_MODULE = "No module depends on this library"
 
         /** 项目行容器动作图标：尺寸、图标之间的间距、与选区右端的留白（逻辑像素）。 */
         private const val ACTION_ICON_SIZE = 16
@@ -3373,6 +3709,19 @@ class LuckyNavigatorPanel(
 
         /** path 圆角底色：浅色主题淡灰、深色主题略亮的灰。 */
         private val PATH_BACKGROUND = JBColor(Color(0xEBECEF), Color(0x4A4E52))
+
+        /** 行尾注释预览（组件与方法共用）：固定字符数，超出截断；灰色斜体与 path、签名区分。 */
+        private const val COMMENT_PREVIEW_MAX_CHARS = 50
+        private val COMMENT_ATTRIBUTES = SimpleTextAttributes(
+            SimpleTextAttributes.STYLE_ITALIC,
+            JBColor(Color(0x7A828E), Color(0x9AA4B0))
+        )
+
+        /** 注释折叠开关 `#`：加粗灰色，作为行内可点击的提示符。 */
+        private val COMMENT_TOGGLE_ATTRIBUTES = SimpleTextAttributes(
+            SimpleTextAttributes.STYLE_BOLD,
+            JBColor(Color(0x6C707E), Color(0xA8ADB8))
+        )
 
         /** 圆角半径与内边距（逻辑像素，按 DPI 缩放）。 */
         private const val PATH_BACKGROUND_ARC = 6
@@ -3518,6 +3867,9 @@ private object EmptyTabActionIcon : Icon {
 /** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */
 private class RenderedPathFragment(val text: String, val attributes: SimpleTextAttributes)
 
+/** 行尾注释片段的 tag：与 path 的下标 tag 区分，用于点击与悬停命中。 */
+private object CommentTag
+
 /**
  * 在项目图标右下角叠画容器状态角标。
  *
@@ -3593,6 +3945,27 @@ private class StatusBadgeIcon(
 internal fun isPackageSubtitle(component: LuckyComponentNode): Boolean {
     val packageName = component.qualifiedName.substringBeforeLast('.', "")
     return packageName.isNotEmpty() && component.subtitle == packageName
+}
+
+/**
+ * 点击位置命中的行。
+ *
+ * `JTree.getPathForLocation` 只认渲染内容的宽度：注释折叠后行内容变短，
+ * 鼠标常还停在原预览位置（现在的行尾空白），这类点击会被整段丢掉。
+ * 这里回退到最近行，但要求 y 落在该行内、x 不落在左侧缩进（展开
+ * 箭头）上，树底部空白与箭头点击仍按原有语义处理。
+ */
+internal fun navigatorRowAt(tree: JTree, x: Int, y: Int): TreePath? {
+    tree.getPathForLocation(x, y)?.let { return it }
+    val row = tree.getClosestRowForLocation(x, y)
+    if (row < 0) {
+        return null
+    }
+    val bounds = tree.getRowBounds(row) ?: return null
+    if (x < bounds.x || y < bounds.y || y >= bounds.y + bounds.height) {
+        return null
+    }
+    return tree.getPathForRow(row)
 }
 
 /**

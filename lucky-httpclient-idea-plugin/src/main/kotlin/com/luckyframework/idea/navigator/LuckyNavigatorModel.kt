@@ -10,10 +10,15 @@ import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiClass
+import com.intellij.psi.PsiComment
+import com.intellij.psi.PsiDocCommentOwner
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.PsiModifier
+import com.intellij.psi.PsiType
+import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.search.GlobalSearchScope
+import com.luckyframework.idea.LuckyApiMethods
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.spel.symbol.SpelSymbol
@@ -71,14 +76,17 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
                     append('C').append(component.qualifiedName).append('\u0001')
                         .append(component.title).append('\u0001')
                         .append(component.subtitle ?: "\u0000").append('\u0001')
-                        .append(component.baseUrl?.text ?: "\u0000").append('\u0002')
+                        .append(component.baseUrl?.text ?: "\u0000").append('\u0001')
+                        .append(component.comment?.text ?: "\u0000").append('\u0002')
                     for (item in component.items) {
                         append('I').append(item.name).append('\u0001')
                             .append(item.subtitle ?: "\u0000").append('\u0001')
+                            .append(item.comment?.text ?: "\u0000").append('\u0001')
                         when (item) {
                             is LuckyItemNode.Api -> append(item.httpMethod ?: "\u0000")
                                 .append('\u0001').append(item.signature ?: "\u0000")
                                 .append('\u0001').append(item.path?.text ?: "\u0000")
+                                .append('\u0001').append(item.declaredIn ?: "\u0000")
                             is LuckyItemNode.Function -> append('F')
                         }
                         append('\u0002')
@@ -141,6 +149,7 @@ data class LuckyPackageNode(val name: String, val components: List<LuckyComponen
  * [subtitle] 是行内副文本：HTTP 接口写类级 baseUrl，其余组件写包名，
  * 让同一分组内的组件仍然可区分。[baseUrl] 是同一 URL 的富文本版本
  * （SpEL 着色、`${...}` 折叠、悬停文档与点击跳转），非 HTTP 组件为 null。
+ * [comment] 是类声明上的注释，与接口方法注释共用折叠展示逻辑。
  */
 data class LuckyComponentNode(
     val title: String,
@@ -148,8 +157,18 @@ data class LuckyComponentNode(
     val subtitle: String?,
     val psiClass: PsiClass,
     val items: List<LuckyItemNode>,
-    val baseUrl: LuckyPathPresentation? = null
+    val baseUrl: LuckyPathPresentation? = null,
+    val comment: LuckyComment? = null
 )
+
+/**
+ * 组件或方法行尾的注释预览。
+ *
+ * [key] 由声明本身生成（类全限定名，或类全限定名 + 方法名 + 参数类型），
+ * 与源码位置无关，重建模型后也不会变化，供视图层记忆折叠状态；[text]
+ * 已归一化为单行文本。
+ */
+data class LuckyComment(val key: String, val text: String)
 
 /** 组件展开后的接口方法或函数。 */
 sealed class LuckyItemNode {
@@ -160,12 +179,20 @@ sealed class LuckyItemNode {
 
     abstract val element: PsiElement
 
+    /** 方法注释；没有注释时为 null，行内不展示任何标记。 */
+    abstract val comment: LuckyComment?
+
     /**
      * 接口方法：[httpMethod] 为 GET/POST 等，未声明时为 null。
      *
      * HTTP 方法用 [subtitle] 展示路径；[path] 是同一路径的富文本版本
      * （SpEL 着色、`${...}` 折叠、悬停文档与点击跳转）。非 HTTP 方法用
      * [signature] 展示完整签名，避免大量重载方法在树中无法区分。
+     *
+     * [ownerClass] 是展示该方法的组件类：方法可能声明在父接口/父类中，
+     * 调试目标、baseUrl 与 YAML 配置都要回到组件类而不是声明类。
+     * [declaredIn] 是继承方法的声明类简称，用于行内标注来源；自身声明的
+     * 方法为 null。
      */
     data class Api(
         override val name: String,
@@ -173,14 +200,18 @@ sealed class LuckyItemNode {
         override val subtitle: String?,
         val signature: String?,
         override val element: PsiElement,
-        val path: LuckyPathPresentation? = null
+        val ownerClass: PsiClass? = null,
+        val path: LuckyPathPresentation? = null,
+        val declaredIn: String? = null,
+        override val comment: LuckyComment? = null
     ) : LuckyItemNode()
 
     /** SpEL 函数：灰色文字是方法签名或返回类型。 */
     data class Function(
         override val name: String,
         override val subtitle: String?,
-        override val element: PsiElement
+        override val element: PsiElement,
+        override val comment: LuckyComment? = null
     ) : LuckyItemNode()
 }
 
@@ -495,12 +526,13 @@ class LuckyNavigatorModelBuilder {
             subtitle = baseUrl?.text ?: packageOf(psiClass),
             psiClass = psiClass,
             items = items,
-            baseUrl = baseUrl
+            baseUrl = baseUrl,
+            comment = componentCommentOf(project, psiClass)
         )
     }
 
     /**
-     * 接口方法：只取非静态、非构造方法。
+     * 接口方法：自身声明的 + 从父接口/父类继承的，只取非静态、非构造方法。
      *
      * `@StdHttpClient` 接口的所有方法都会被代理成请求，请求方法按运行期规则
      * 取值（见 [httpMethodOf]）。路径优先取方法上的注解 URL，其次回退到 YAML
@@ -510,9 +542,7 @@ class LuckyNavigatorModelBuilder {
     private fun apiItemsOf(project: Project, psiClass: PsiClass): List<LuckyItemNode.Api> {
         val entry = StdHttpClientIndex.getInstance(project).entryOf(psiClass)
         val apiIdByMethod = entry?.methods?.associate { it.method to it.apiId }.orEmpty()
-        return psiClass.methods
-            .filterNot { it.isConstructor }
-            .filterNot { it.hasModifierProperty(PsiModifier.STATIC) }
+        return LuckyApiMethods.of(psiClass)
             .map { method ->
                 val apiId = apiIdByMethod[method] ?: method.name
                 val httpMethod = LuckyRequestInfo.httpMethodOf(method, entry, apiId)
@@ -521,9 +551,12 @@ class LuckyNavigatorModelBuilder {
                     name = method.name,
                     httpMethod = httpMethod,
                     subtitle = path?.text,
-                    signature = if (httpMethod == null) methodSignatureOf(method) else null,
+                    signature = if (httpMethod == null) methodSignatureOf(method, psiClass) else null,
                     element = method,
-                    path = path
+                    ownerClass = psiClass,
+                    path = path,
+                    declaredIn = method.containingClass?.takeIf { it != psiClass }?.name,
+                    comment = methodCommentOf(project, psiClass, method)
                 )
             }
             // sortedBy 是稳定排序：两组内部保持方法声明顺序
@@ -533,12 +566,159 @@ class LuckyNavigatorModelBuilder {
     /**
      * 非 HTTP 方法的完整签名，格式与 Structure 视图一致：
      * `method(String, int): void`。
+     *
+     * 继承方法的类型参数按组件类的祖先链替换：`Child extends Base<User>`
+     * 中 Base 声明的 `E` 展示为 `User`；方法声明在组件类自身时保持原样
+     * （组件自己的类型参数没有实参可替换）。
      */
-    private fun methodSignatureOf(method: PsiMethod): String {
-        val parameters = method.parameterList.parameters
-            .joinToString(", ") { it.type.presentableText }
-        val returnType = method.returnType?.presentableText ?: "void"
+    private fun methodSignatureOf(method: PsiMethod, owner: PsiClass): String {
+        val substitutor = LuckyGenericTypes.substitutorFor(method, owner)
+        fun render(type: PsiType): String =
+            LuckyGenericTypes.substitute(type, substitutor).presentableText
+        val parameters = method.parameterList.parameters.joinToString(", ") { render(it.type) }
+        val returnType = method.returnType?.let(::render) ?: "void"
         return "${method.name}($parameters): $returnType"
+    }
+
+    /**
+     * 方法注释：Javadoc 优先，没有时收集方法前紧邻的 `//` / `/* */` 注释。
+     *
+     * key 只取声明本身（类 + 方法名 + 参数类型），与源码位置无关，
+     * 重建模型后也不会变化，折叠状态可以跨刷新保持。
+     */
+    private fun methodCommentOf(project: Project, owner: PsiClass, method: PsiMethod): LuckyComment? {
+        val text = commentTextOf(project, method) ?: return null
+        val parameters = method.parameterList.parameters
+            .joinToString(",") { it.type.presentableText }
+        val ownerName = owner.qualifiedName ?: owner.name ?: ""
+        return LuckyComment("$ownerName#${method.name}($parameters)", text)
+    }
+
+    /** 组件注释：只以类全限定名作 key，与方法注释的 key 天然区分。 */
+    private fun componentCommentOf(project: Project, psiClass: PsiClass): LuckyComment? {
+        val text = commentTextOf(project, psiClass) ?: return null
+        return LuckyComment(psiClass.qualifiedName ?: psiClass.name ?: "", text)
+    }
+
+    /**
+     * 注释文本。
+     *
+     * 库中的声明以 class 文件 PSI（`ClsClass`/`ClsMethod`）参与建模，
+     * `docComment` 恒为 null：附件 sources 时真正带注释的是 navigationElement
+     * 指向的源码声明；依赖 jar 没有 sources、但同名源码就在当前项目里时，
+     * 按全限定名与签名回退到项目源码。
+     */
+    private fun commentTextOf(project: Project, owner: PsiDocCommentOwner): String? {
+        directCommentOf(owner)?.let { return it }
+        val navigated = owner.navigationElement as? PsiDocCommentOwner
+        if (navigated != null && navigated !== owner && navigated.isValid) {
+            directCommentOf(navigated)?.let { return it }
+        }
+        val source = sourceDeclarationOf(project, owner) ?: return null
+        return directCommentOf(source)
+    }
+
+    /** 声明自身的注释：Javadoc 优先，其次收集紧邻的 `//` / `/* */` 注释。 */
+    private fun directCommentOf(owner: PsiDocCommentOwner): String? {
+        val doc = owner.docComment?.text
+        if (doc != null) {
+            normalizeComment(doc)?.let { return it }
+        }
+        // 行注释紧邻注解或声明时会被并入节点，作为 modifier list 之前的子节点
+        val leading = ArrayList<String>()
+        var child = owner.firstChild
+        while (child != null) {
+            when (child) {
+                is PsiWhiteSpace -> child = child.nextSibling
+                is PsiComment -> {
+                    leading += child.text
+                    child = child.nextSibling
+                }
+
+                else -> break
+            }
+        }
+        // 没有并入节点的注释仍可能作为前一个兄弟节点存在
+        val before = ArrayList<String>()
+        var sibling = owner.prevSibling
+        while (sibling != null) {
+            when (sibling) {
+                is PsiWhiteSpace -> sibling = sibling.prevSibling
+                is PsiComment -> {
+                    before.add(0, sibling.text)
+                    sibling = sibling.prevSibling
+                }
+
+                else -> break
+            }
+        }
+        return (before + leading)
+            .mapNotNull(::normalizeComment)
+            .joinToString(" ")
+            .takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * 库声明在项目源码中的同名方法/类。
+     *
+     * 依赖以 jar 形式消费同项目源码模块时没有 sources 可附件，class 文件里
+     * 也不写 Javadoc；只能按全限定名与参数类型回到项目源码取注释。
+     */
+    private fun sourceDeclarationOf(project: Project, owner: PsiDocCommentOwner): PsiDocCommentOwner? {
+        val declaringClass = when (owner) {
+            is PsiClass -> owner
+            is PsiMethod -> owner.containingClass ?: return null
+            else -> return null
+        }
+        if (!isLibraryClass(project, declaringClass)) {
+            return null
+        }
+        val qualifiedName = declaringClass.qualifiedName ?: return null
+        val sourceClass = runCatching {
+            JavaPsiFacade.getInstance(project).findClass(qualifiedName, GlobalSearchScope.projectScope(project))
+        }.getOrNull() ?: return null
+        // 项目作用域也可能命中项目内以 jar 方式引入的同名 class，必须排除
+        if (isLibraryClass(project, sourceClass)) {
+            return null
+        }
+        if (owner is PsiClass) {
+            return sourceClass
+        }
+        val method = owner as PsiMethod
+        return sourceClass.findMethodsByName(method.name, false)
+            .firstOrNull { sameParameters(it, method) }
+    }
+
+    /** 重载按参数类型区分，与导出/导入的写法无关。 */
+    private fun sameParameters(left: PsiMethod, right: PsiMethod): Boolean {
+        val leftParameters = left.parameterList.parameters
+        val rightParameters = right.parameterList.parameters
+        return leftParameters.size == rightParameters.size &&
+            leftParameters.zip(rightParameters).all { (a, b) ->
+                a.type.canonicalText == b.type.canonicalText
+            }
+    }
+
+    /**
+     * 注释归一化为单行：去掉文档注释与行注释的起始、结束标记和行首 `*`，
+     * 块标签（`@param` 等）及其后续内容不再参与预览，其余描述行用空格拼接。
+     */
+    private fun normalizeComment(raw: String): String? {
+        val text = raw.lines()
+            .map { line ->
+                line.trim()
+                    .removePrefix("/**")
+                    .removePrefix("/*")
+                    .removePrefix("//")
+                    .removeSuffix("*/")
+                    .trim()
+                    .removePrefix("*")
+                    .trim()
+            }
+            .takeWhile { !it.startsWith("@") }
+            .filter { it.isNotEmpty() }
+            .joinToString(" ")
+        return text.takeIf { it.isNotEmpty() }
     }
 
     /**
@@ -554,10 +734,12 @@ class LuckyNavigatorModelBuilder {
             }
         if (registered.isNotEmpty()) {
             return registered.map { symbol ->
+                val declaration = symbol.declaration!!
                 LuckyItemNode.Function(
                     name = symbol.name,
                     subtitle = symbol.signature ?: symbol.type ?: NO_PATH,
-                    element = symbol.declaration!!
+                    element = declaration,
+                    comment = (declaration as? PsiMethod)?.let { methodCommentOf(project, psiClass, it) }
                 )
             }
         }
@@ -565,10 +747,15 @@ class LuckyNavigatorModelBuilder {
             .filter { it.isPublicStaticFunction() }
             .filterNot { method -> method.hasAnnotation(FUNCTION_FILTER) }
             .map { method ->
+                // 与 apiItemsOf 一致：继承的泛型声明按组件类实参展开后再展示
+                val substitutor = LuckyGenericTypes.substitutorFor(method, psiClass)
                 LuckyItemNode.Function(
                     name = method.name,
-                    subtitle = method.returnType?.presentableText ?: NO_PATH,
-                    element = method
+                    subtitle = method.returnType
+                        ?.let { LuckyGenericTypes.substitute(it, substitutor) }
+                        ?.presentableText ?: NO_PATH,
+                    element = method,
+                    comment = methodCommentOf(project, psiClass, method)
                 )
             }
     }
@@ -648,10 +835,10 @@ internal fun isAncestorPath(ancestor: String, path: String): Boolean {
  * 导航树的搜索过滤。
  *
  * 大小写不敏感的包含匹配，匹配范围包括模块/依赖库名、包名、分组标题、
- * 组件名/全限定名/副标题，以及方法名/路径/请求方法。没有任何命中的模块、
- * 依赖库、分组不展示；命中的组件保留它的全部方法，默认展开与否由视图层
- * 按 [autoExpandedComponents] 决定——组件保留方法清单是为了让折叠的组件行
- * 仍有展开箭头，展开后能看到完整方法。
+ * 组件名/全限定名/副标题/注释，以及方法名/路径/请求方法/注释。没有任何
+ * 命中的模块、依赖库、分组不展示；命中的组件保留它的全部方法，默认展开
+ * 与否由视图层按 [autoExpandedComponents] 决定——组件保留方法清单是为了
+ * 让折叠的组件行仍有展开箭头，展开后能看到完整方法。
  */
 object LuckyNavigatorFilter {
 
@@ -668,8 +855,9 @@ object LuckyNavigatorFilter {
     /**
      * 搜索时默认展开的组件：自身有方法命中关键字的组件全限定名。
      *
-     * 组件行保留全部方法后需要有选择地展开：方法命中的组件默认展开，
-     * 只有组件名/路径/上层节点命中时保持折叠，用户仍可手动展开查看全部方法。
+     * 组件行保留全部方法后需要有选择地展开：方法名、路径或方法注释命中的
+     * 组件默认展开，只有组件名/路径/组件注释/上层节点命中时保持折叠，用户
+     * 仍可手动展开查看全部方法。
      */
     fun autoExpandedComponents(model: LuckyNavigatorModel, query: String): Set<String> {
         val needle = query.trim().lowercase()
@@ -731,7 +919,8 @@ object LuckyNavigatorFilter {
         val componentMatched = inherited || listOfNotNull(
             component.title,
             component.qualifiedName,
-            component.subtitle
+            component.subtitle,
+            component.comment?.text
         ).any { it.lowercase().contains(needle) }
         // 命中组件保留全部方法：折叠时只展示组件行，展开后能看到完整方法清单
         if (componentMatched || component.items.any { matches(it, needle) }) {
@@ -743,8 +932,15 @@ object LuckyNavigatorFilter {
     private fun matches(item: LuckyItemNode, needle: String): Boolean {
         val texts = when (item) {
             is LuckyItemNode.Api ->
-                listOfNotNull(item.name, item.httpMethod, item.subtitle, item.signature)
-            is LuckyItemNode.Function -> listOfNotNull(item.name, item.subtitle)
+                listOfNotNull(
+                    item.name,
+                    item.httpMethod,
+                    item.subtitle,
+                    item.signature,
+                    item.declaredIn,
+                    item.comment?.text
+                )
+            is LuckyItemNode.Function -> listOfNotNull(item.name, item.subtitle, item.comment?.text)
         }
         return texts.any { it.lowercase().contains(needle) }
     }

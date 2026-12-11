@@ -5,6 +5,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.openapi.module.Module
+import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiMethod
 import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
@@ -19,8 +20,9 @@ import com.luckyframework.idea.std.StdHttpClientIndex
 /**
  * 一次调试目标：接口方法、请求路径及其参数元数据。
  *
- * [parameters] 的顺序与运行期方法签名一致，[parameterTypes] 用于 launcher
- * 定位重载；两者都由 [DebugTargetFactory] 在 read action 中一次性生成。
+ * [parameters] 的顺序与运行期方法签名一致，[parameterTypes] 是方法声明视角的
+ * 擦除签名，用于 launcher 匹配运行期重载；[displayParameterTypes] 是组件视角，
+ * 用于 UI 展示。两者都由 [DebugTargetFactory] 在 read action 中一次性生成。
  * [httpMethod]/[baseUrl]/[requestPath] 与侧边栏同一套解析规则，供调试
  * 面板头部按“方法徽标 + 完整路径”展示；非 HTTP 方法保持为空。
  * [returnType] 是返回值的字段结构，只用于 Result JSON 的行尾注释。
@@ -37,8 +39,16 @@ data class DebugTarget(
     val returnType: DebugParameter? = null
 ) {
 
-    /** 擦除泛型后的参数类型，顺序与方法签名一致。 */
+    /**
+     * 运行期定位重载使用的擦除签名，顺序与方法签名一致。
+     *
+     * 继承方法取声明视角：`BaseDBApi<E>#selectList(E)` 在运行期是
+     * `selectList(Object)`，组件视角的 `selectList(User)` 反而匹配不到。
+     */
     val parameterTypes: List<String> get() = parameters.map { it.typeName }
+
+    /** 组件视角的擦除类型：继承方法按组件类实参展开，只用于 UI 展示与反查 PSI。 */
+    val displayParameterTypes: List<String> get() = parameters.map { it.displayTypeName }
 
     val displayName: String get() = "$className#$methodName"
 }
@@ -51,12 +61,19 @@ data class DebugTarget(
  */
 object DebugTargetFactory {
 
-    fun of(module: Module, method: PsiMethod): DebugTarget? {
-        val psiClass = method.containingClass ?: return null
+    /**
+     * [ownerClass] 是方法向外暴露的组件类：方法可能声明在父接口/父类中，
+     * 代理对象、baseUrl 与 YAML 配置都属于组件类而不是声明类。未指定时
+     * 使用方法的声明类。
+     */
+    fun of(module: Module, method: PsiMethod, ownerClass: PsiClass? = null): DebugTarget? {
+        val psiClass = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return null
         val className = psiClass.qualifiedName ?: return null
         val collector = DebugParameterCollector()
-        val parameters = collector.collect(method)
-        val signature = "${method.name}(${parameters.joinToString(", ") { it.typeName }})"
+        // 继承方法的参数/返回值按组件类的类型实参展开，避免调试页退化为 Object
+        val parameters = collector.collect(method, psiClass)
+        // 签名是展示文本，用组件视角；协议里的 parameterTypes 保持声明视角
+        val signature = "${method.name}(${parameters.joinToString(", ") { it.displayTypeName }})"
         val project = module.project
         val entry = StdHttpClientIndex.getInstance(project).entryOf(psiClass)
         val apiId = LuckyRequestInfo.apiIdOf(entry, method)
@@ -70,7 +87,7 @@ object DebugTargetFactory {
             httpMethod = httpMethod,
             baseUrl = LuckyRequestInfo.baseUrlPresentationOf(project, psiClass)?.text,
             requestPath = LuckyRequestInfo.pathPresentationOf(method, entry, apiId, httpMethod)?.text,
-            returnType = collector.collectReturnType(method)
+            returnType = collector.collectReturnType(method, psiClass)
         )
     }
 }

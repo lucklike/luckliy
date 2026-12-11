@@ -13,6 +13,7 @@ import com.intellij.psi.PsiMethod
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.search.searches.AnnotatedElementsSearch
 import com.intellij.util.Alarm
+import com.luckyframework.idea.LuckyApiMethods
 import com.luckyframework.idea.LuckyModificationTrackers
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.util.concurrent.atomic.AtomicBoolean
@@ -215,8 +216,9 @@ class StdHttpClientIndex(private val project: Project) {
         val configId = StdAnnotationValues.stdClientConfigId(psiClass)
             ?.takeIf { it.isNotEmpty() }
             ?: name
-        val methods = psiClass.methods
-            .filterNot { it.isConstructor }
+        // 继承方法同样会被代理，也要进入 apiId 映射，否则子接口上的
+        // method-configs 解析不到父接口声明的方法
+        val methods = LuckyApiMethods.of(psiClass)
             .map { method -> StdMethodEntry(method, StdAnnotationValues.apiId(method) ?: method.name) }
         return StdClientEntry(psiClass, configId, methods, configNodes[configId].orEmpty())
     }

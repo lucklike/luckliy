@@ -190,6 +190,36 @@ class StdHttpClientIndexTest : StdFixtureTestCase() {
         assertEquals("getUserInfo", nodes.single().text.substringBefore(':'))
     }
 
+    /** 子接口的 apiId 映射包含父接口声明的方法，YAML 方法级配置才能命中。 */
+    fun testInheritedMethodsAreIndexed() {
+        myFixture.addFileToProject(
+            "BaseApi.java",
+            """
+            import com.luckyframework.httpclient.proxy.configapi.Api;
+
+            public interface BaseApi {
+
+                @Api("base-call")
+                void baseCall();
+            }
+            """.trimIndent()
+        )
+        val psiClass = configureClass(
+            """
+            import io.github.lucklike.httpclient.std.StdHttpClient;
+
+            @StdHttpClient(configId = "BaseApi")
+            public interface ChildApi extends BaseApi {
+            }
+            """
+        )
+
+        val entry = StdHttpClientIndex.getInstance(project).entryOf(psiClass)!!
+
+        assertEquals(listOf("base-call"), entry.methods.map { it.apiId })
+        assertEquals("BaseApi", entry.methods.single().method.containingClass?.qualifiedName)
+    }
+
     private fun addYaml(text: String, name: String = "config.yml") {
         myFixture.addFileToProject(name, text.trimIndent())
     }

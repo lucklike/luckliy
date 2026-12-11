@@ -131,7 +131,7 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
                 jsonArguments = """{"id":"7"}""",
                 scriptSource = "return result;",
                 parameterTypes = listOf("java.lang.String")
-            )
+            ).copy(parameterDisplayTypes = listOf("p.User"))
         )
 
         val restored = DebugCallHistoryService(project)
@@ -143,6 +143,8 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
         assertEquals("""{"id":"7"}""", record.jsonArguments)
         assertEquals("return result;", record.scriptSource)
         assertEquals(listOf("java.lang.String"), record.parameterTypes)
+        // 展示类型随记录持久化，重启后历史详情仍显示组件类展开后的类型
+        assertEquals(listOf("p.User"), record.parameterDisplayTypes)
     }
 
     fun testStateRoundTripKeepsFormAndLabelInputs() {

@@ -56,7 +56,9 @@ internal object DebugCallHistoryArguments {
                 name = record.parameterNames.getOrNull(input.index)
                     ?: header?.first
                     ?: "arg${input.index}",
-                typeName = record.parameterTypes.getOrNull(input.index)
+                // 优先用组件视角的展示类型；旧记录没有该字段时回退擦除签名
+                typeName = record.parameterDisplayTypes.getOrNull(input.index)
+                    ?: record.parameterTypes.getOrNull(input.index)
                     ?: header?.second,
                 mode = input.mode,
                 text = input.text.ifBlank { EMPTY_TEXT }

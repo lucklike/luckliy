@@ -630,7 +630,7 @@ object DebugArgumentCodec {
     /** 类型没有 Jackson 创建入口时的统一提示：引导用户改用 Java 模式。 */
     private fun jsonNotCreatable(parameter: DebugParameter): CodecException =
         CodecException(
-            "参数 ${parameter.name}（${parameter.typeName}）无法由 JSON 构造：" +
+            "参数 ${parameter.name}（${parameter.displayTypeName}）无法由 JSON 构造：" +
                 "缺少无参构造方法或 @JsonCreator，请在 Label 模式中使用 Java 代码"
         )
 
@@ -758,7 +758,7 @@ object DebugArgumentCodec {
     private fun enumNode(value: String, parameter: DebugParameter): JsonObject {
         val name = value.trim()
         if (parameter.enumConstants.isNotEmpty() && name !in parameter.enumConstants) {
-            throw CodecException("枚举值不存在：${parameter.typeName}.$name")
+            throw CodecException("枚举值不存在：${parameter.displayTypeName}.$name")
         }
         return JsonObject().apply {
             addProperty("type", "enum")

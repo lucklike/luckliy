@@ -29,6 +29,7 @@ import com.intellij.psi.PsiWildcardType
 import com.intellij.psi.javadoc.PsiDocComment
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.TypeConversionUtil
+import com.luckyframework.idea.navigator.LuckyGenericTypes
 import com.luckyframework.idea.spel.metadata.ParamNameResolver
 import java.beans.Introspector
 
@@ -36,7 +37,8 @@ import java.beans.Introspector
  * 把 PsiMethod 的参数转换成调试侧的类型模型。
  *
  * 参数名与运行期对齐：优先 @Param 合并值，缺失时回退到编译期参数名。
- * typeName 使用擦除泛型后的全限定名，供 launcher 定位重载方法；
+ * typeName 使用方法声明视角的擦除类型名，供 launcher 匹配运行期签名定位重载；
+ * displayTypeName 是组件视角的擦除类型名（继承方法按组件类实参展开），供 UI 展示；
  * genericTypeName 保留泛型实参，供 Label 模式的 Java 代码骨架使用。
  *
  * 对象参数会递归展开非静态字段（record 用 record component），列表记录元素结构，
@@ -52,7 +54,10 @@ class DebugParameterCollector(
     /** class 类 → sources 源码类的缓存；同一个类的多个字段只查一次。 */
     private val sourceClassCache = HashMap<PsiClass, PsiClass?>()
 
-    fun collect(method: PsiMethod): List<DebugParameter> {
+    fun collect(method: PsiMethod, ownerClass: PsiClass? = null): List<DebugParameter> {
+        // 继承方法引用的是父接口/父类的类型变量，按组件类的祖先链换成实际实参，
+        // 否则参数类型在调试页会退化为擦除后的 Object
+        val substitutor = LuckyGenericTypes.substitutorFor(method, ownerClass)
         // 依赖库里的接口方法只有 class PSI，Javadoc 要从 sources 取
         val docMethod = javadocOwnerOf(method) as? PsiMethod
         val methodDoc = docMethod?.docComment ?: method.docComment
@@ -61,7 +66,9 @@ class DebugParameterCollector(
             buildParameter(
                 index = index,
                 name = names.resolve(parameter) ?: parameter.name,
-                type = parameter.type,
+                type = LuckyGenericTypes.substitute(parameter.type, substitutor),
+                // 协议用声明视角的擦除签名：继承方法在运行期就是父接口类型变量擦除后的类型
+                declaredType = parameter.type,
                 // @param 按源码参数名匹配；class PSI 里的参数名可能是 arg0
                 description = paramDescription(
                     methodDoc,
@@ -86,8 +93,9 @@ class DebugParameterCollector(
      * 返回值不参与表单与协议编码，[index] 固定为 0、名称固定为 `result`；
      * void 与无法解析的返回值返回 null，调用方按「没有字段文档」处理。
      */
-    fun collectReturnType(method: PsiMethod): DebugParameter? {
-        val type = method.returnType ?: return null
+    fun collectReturnType(method: PsiMethod, ownerClass: PsiClass? = null): DebugParameter? {
+        val substitutor = LuckyGenericTypes.substitutorFor(method, ownerClass)
+        val type = LuckyGenericTypes.substitute(method.returnType ?: return null, substitutor)
         if (type.canonicalText == "void") {
             return null
         }
@@ -114,7 +122,9 @@ class DebugParameterCollector(
         required: Boolean,
         includeGetters: Boolean,
         allowCode: Boolean = false,
-        owner: PsiModifierListOwner? = null
+        owner: PsiModifierListOwner? = null,
+        // 方法声明的原始类型；继承方法的参数类型变量在这里保持未替换状态
+        declaredType: PsiType = type
     ): DebugParameter {
         val enumClass = enumClassOf(type)
         val unsupported = unsupportedReasonOf(type)
@@ -137,7 +147,8 @@ class DebugParameterCollector(
         return DebugParameter(
             index = index,
             name = name,
-            typeName = erasedName(type),
+            typeName = LuckyGenericTypes.erasedTypeName(declaredType),
+            displayTypeName = LuckyGenericTypes.erasedTypeName(type),
             genericTypeName = genericNameOf(type),
             kind = kind,
             enumConstants = enumConstantsOf(enumClass),
@@ -292,7 +303,7 @@ class DebugParameterCollector(
         return Introspector.decapitalize(raw)
     }
 
-    private fun isBooleanType(type: PsiType): Boolean = when (erasedName(type)) {
+    private fun isBooleanType(type: PsiType): Boolean = when (LuckyGenericTypes.erasedTypeName(type)) {
         "boolean", "java.lang.Boolean" -> true
         else -> false
     }
@@ -619,7 +630,7 @@ class DebugParameterCollector(
                 DebugParameterKind.LIST
             }
         }
-        val basic = when (erasedName(type)) {
+        val basic = when (LuckyGenericTypes.erasedTypeName(type)) {
             "java.lang.String" -> DebugParameterKind.STRING
             "boolean", "java.lang.Boolean" -> DebugParameterKind.BOOLEAN
             "byte", "short", "int",
@@ -670,60 +681,10 @@ class DebugParameterCollector(
             ?.mapNotNull { it.name }
             ?: emptyList()
 
-    private fun unsupportedReasonOf(type: PsiType): String? = when (erasedName(type)) {
+    private fun unsupportedReasonOf(type: PsiType): String? = when (LuckyGenericTypes.erasedTypeName(type)) {
         "org.springframework.web.multipart.MultipartFile" -> "P1 不支持文件上传参数"
         "org.springframework.beans.factory.ObjectProvider" -> "P1 不支持 ObjectProvider 参数"
         else -> null
-    }
-
-    /**
-     * 擦除泛型后的运行期类型名。
-     *
-     * 嵌套类输出 binary name（`p.Outer$Inner`），与 launcher 侧
-     * `Class#getTypeName()` 的比对规则对齐；源码骨架使用 [genericNameOf]
-     * 的规范名（`p.Outer.Inner`），两者不能混用。
-     * 数组保留 `[]` 后缀，可变参数与数组同样处理；
-     * 类型变量与通配符一律退化为 Object，由 launcher 按 JSON 转换。
-     */
-    private fun erasedName(type: PsiType): String = when (type) {
-        is PsiPrimitiveType -> type.canonicalText
-        is PsiEllipsisType -> erasedName(type.componentType) + "[]"
-        is PsiArrayType -> erasedName(type.componentType) + "[]"
-        is PsiClassType -> when (val resolved = type.resolve()) {
-            // 类型变量在 PSI 中是解析到 PsiTypeParameter 的 PsiClassType，
-            // qualifiedName 为 null，必须在这里优先擦除为 Object
-            is PsiTypeParameter -> "java.lang.Object"
-            else -> resolved?.let { binaryNameOf(it) } ?: type.canonicalText.substringBefore('<')
-        }
-        is PsiWildcardType -> type.extendsBound?.let { erasedName(it) } ?: "java.lang.Object"
-        is PsiTypeParameter -> "java.lang.Object"
-        else -> type.canonicalText.substringBefore('<')
-    }
-
-    /**
-     * PSI 规范名（`p.Outer.Inner`）→ 运行期 binary name（`p.Outer$Inner`）。
-     *
-     * launcher 用 `Class#getTypeName()` 比对参数类型，嵌套类在 class 文件里
-     * 以 `$` 连接外部类；Java 源码的 import 仍用规范名，两者不能混用。
-     * 匿名类/局部类没有稳定的 binary name，返回 null 让调用方退回 canonicalText。
-     */
-    private fun binaryNameOf(psiClass: PsiClass): String? {
-        val names = ArrayList<String>()
-        var root: PsiClass? = null
-        var current: PsiClass? = psiClass
-        while (current != null) {
-            names.add(0, current.name ?: return null)
-            root = current
-            current = current.containingClass
-        }
-        val rootQualifiedName = root?.qualifiedName ?: return null
-        val rootName = root.name ?: return null
-        // 默认包没有包名前缀；顶层类名与 qualifiedName 相同时无法 removeSuffix
-        val packageName = rootQualifiedName.removeSuffix(".$rootName")
-            .takeIf { it != rootQualifiedName }
-            .orEmpty()
-        val binaryName = names.joinToString("$")
-        return if (packageName.isEmpty()) binaryName else "$packageName.$binaryName"
     }
 
     /**

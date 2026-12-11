@@ -4,7 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Type;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -51,7 +54,9 @@ final class DebugInvoker {
 
         Object factory = container.factory();
         Object proxy = proxyOf(factory, apiClass);
-        Object[] arguments = binder.bind(request.path("arguments"), method.getGenericParameterTypes());
+        // 继承方法的参数是父接口类型变量，先按组件类展开，避免 JSON 参数退化成 Map
+        Type[] parameterTypes = DebugGenericTypes.parameterTypesOf(method, apiClass);
+        Object[] arguments = binder.bind(request.path("arguments"), parameterTypes);
 
         // 结果处理脚本：有脚本时先执行脚本，脚本返回值才是 Result 展示的结果；
         // 没有脚本时等价于恒等脚本，launcher 不再做 Future/Optional 等自动解包。
@@ -93,31 +98,71 @@ final class DebugInvoker {
     /**
      * 按名称、参数个数和参数类型定位重载。
      *
-     * parameterTypes 缺失时退回「第一个同名同参数的 public 方法」，
-     * 用于方法没有重载的常见场景。
+     * parameterTypes 缺失时退回第一个同名同参数的 public 方法，
+     * 用于方法没有重载的常见场景；存在多个重载且类型都不匹配时直接报错，
+     * 避免静默调用到错误的重载（例如把实体参数当成 Lambda 构建器）。
      */
     private Method findMethod(Class<?> apiClass, String name, JsonNode types) throws DebugException {
         int expectedCount = types != null && types.isArray() ? types.size() : -1;
-        Method fallback = null;
+        List<Method> candidates = new ArrayList<Method>();
         for (Method method : apiClass.getMethods()) {
+            // 协变重写会生成桥接方法（参数是擦除后的 Object），
+            // 声明视角的 Object 会误命中它，参数退化成 Map 后在 bridge 内 ClassCastException
+            if (method.isBridge() || method.isSynthetic()) {
+                continue;
+            }
             if (!method.getName().equals(name)) {
                 continue;
             }
             if (expectedCount >= 0 && method.getParameterCount() != expectedCount) {
                 continue;
             }
-            if (fallback == null) {
-                fallback = method;
-            }
+            candidates.add(method);
             if (matches(method.getParameterTypes(), types)) {
                 return accessible(method);
             }
         }
-        if (fallback != null) {
-            return accessible(fallback);
+        if (candidates.size() == 1) {
+            return accessible(candidates.get(0));
+        }
+        if (candidates.isEmpty()) {
+            throw new DebugException(DebugProtocol.ERROR_METHOD_NOT_FOUND,
+                    "方法不存在: " + apiClass.getName() + "#" + name, null);
         }
         throw new DebugException(DebugProtocol.ERROR_METHOD_NOT_FOUND,
-                "方法不存在: " + apiClass.getName() + "#" + name, null);
+                "无法定位方法: " + describe(name, types) + "，候选项: " + describe(candidates), null);
+    }
+
+    private String describe(String name, JsonNode types) {
+        StringBuilder text = new StringBuilder(name).append('(');
+        if (types != null && types.isArray()) {
+            for (int i = 0; i < types.size(); i++) {
+                if (i > 0) {
+                    text.append(", ");
+                }
+                text.append(types.get(i).asText());
+            }
+        }
+        return text.append(')').toString();
+    }
+
+    private String describe(List<Method> methods) {
+        StringBuilder text = new StringBuilder();
+        for (Method method : methods) {
+            if (text.length() > 0) {
+                text.append("; ");
+            }
+            text.append(method.getName()).append('(');
+            Class<?>[] parameters = method.getParameterTypes();
+            for (int i = 0; i < parameters.length; i++) {
+                if (i > 0) {
+                    text.append(", ");
+                }
+                text.append(parameters[i].getTypeName());
+            }
+            text.append(')');
+        }
+        return text.toString();
     }
 
     /**
