@@ -376,6 +376,14 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
 
         private const val MAX_DEPTH = 8
         private const val MAX_FIELDS = 200
+
+        /**
+         * 数组补全结构最多合并的元素数量。
+         *
+         * 补全只需要知道元素形状；大结果数组动辄数万项，全量合并会产生
+         * 数万次节点分配与字段归并，是表达式结果上屏时的主要 EDT 开销之一。
+         */
+        private const val MAX_ARRAY_ELEMENTS = 100
         private val ELEMENT_MARKERS = setOf('?', '!', '^', '$')
         private val EMPTY_METHODS = emptyList<MethodMember>()
 
@@ -571,8 +579,16 @@ class ResultJsonModel private constructor(private val rootNode: Node) {
                     ObjectNode(fields)
                 }
 
-                element.isJsonArray ->
-                    ArrayNode(merge(element.asJsonArray.map { nodeOf(it, depth + 1) }))
+                element.isJsonArray -> {
+                    val array = element.asJsonArray
+                    val sampled = ArrayList<Node>(minOf(array.size(), MAX_ARRAY_ELEMENTS))
+                    var index = 0
+                    while (index < array.size() && index < MAX_ARRAY_ELEMENTS) {
+                        sampled += nodeOf(array[index], depth + 1)
+                        index++
+                    }
+                    ArrayNode(merge(sampled))
+                }
 
                 element.isJsonPrimitive -> ScalarNode(setOf(kindOf(element.asJsonPrimitive)))
                 else -> ScalarNode(setOf(ScalarKind.NULL))

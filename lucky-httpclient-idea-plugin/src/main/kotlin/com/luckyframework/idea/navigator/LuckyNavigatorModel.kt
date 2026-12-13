@@ -1,7 +1,9 @@
 package com.luckyframework.idea.navigator
 
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.module.ModuleUtilCore
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.LibraryOrderEntry
@@ -231,6 +233,15 @@ sealed class LuckyItemNode {
  * 扫描必须在 read action 中执行；dumb 模式或插件关闭时返回空模型。
  */
 class LuckyNavigatorModelBuilder {
+
+    /**
+     * 单个库类读取失败不能影响整棵导航树。
+     *
+     * 附件 sources 后，库方法访问 `navigationElement` 会触发 IDE 读取
+     * sources.jar 中的源码内容；持久化 VFS 的个别记录损坏时会抛
+     * `InvalidRecordIdException`。这里按组件隔离异常，只跳过坏节点。
+     */
+    private val logger = Logger.getInstance(LuckyNavigatorModelBuilder::class.java)
 
     /** 三路来源合并后的一项：同一全限定名只保留首次出现的分组与类实例。 */
     private class LuckySource(
@@ -501,7 +512,21 @@ class LuckyNavigatorModelBuilder {
                     packages = byPackage.map { (pkg, sources) ->
                         LuckyPackageNode(
                             pkg,
-                            sources.map { componentNode(project, it.psiClass, it.type) }
+                            sources.mapNotNull { source ->
+                                // 单个组件的 PSI/VFS 读取失败只丢掉这一个节点，
+                                // 不能把异常抛到 build() 导致整个导航树变空
+                                runCatching { componentNode(project, source.psiClass, source.type) }
+                                    .onFailure {
+                                        // 取消信号必须继续向上传播，不能当成坏节点吞掉
+                                        if (it is ProcessCanceledException) throw it
+                                        logger.warn(
+                                            "Cannot build the Lucky component node " +
+                                                source.psiClass.qualifiedName,
+                                            it
+                                        )
+                                    }
+                                    .getOrNull()
+                            }
                         )
                     },
                     title = title,
@@ -608,15 +633,21 @@ class LuckyNavigatorModelBuilder {
      * 指向的源码声明；依赖 jar 没有 sources、但同名源码就在当前项目里时，
      * 按全限定名与签名回退到项目源码。
      */
-    private fun commentTextOf(project: Project, owner: PsiDocCommentOwner): String? {
-        directCommentOf(owner)?.let { return it }
+    private fun commentTextOf(project: Project, owner: PsiDocCommentOwner): String? = runCatching {
+        directCommentOf(owner)?.let { return@runCatching it }
+        // navigationElement 会触发 sources.jar 源码镜像加载；VFS 内容损坏时
+        // 只放弃这条注释，不能中断整个组件/模型构建
         val navigated = owner.navigationElement as? PsiDocCommentOwner
         if (navigated != null && navigated !== owner && navigated.isValid) {
-            directCommentOf(navigated)?.let { return it }
+            directCommentOf(navigated)?.let { return@runCatching it }
         }
-        val source = sourceDeclarationOf(project, owner) ?: return null
-        return directCommentOf(source)
-    }
+        val source = sourceDeclarationOf(project, owner) ?: return@runCatching null
+        directCommentOf(source)
+    }.onFailure {
+        if (it is ProcessCanceledException) throw it
+        // 注释读取失败只影响当前声明，按 debug 记录，避免损坏的源码记录刷屏
+        logger.debug("Cannot read the declaration comment of ${owner.name}", it)
+    }.getOrNull()
 
     /** 声明自身的注释：Javadoc 优先，其次收集紧邻的 `//` / `/* */` 注释。 */
     private fun directCommentOf(owner: PsiDocCommentOwner): String? {

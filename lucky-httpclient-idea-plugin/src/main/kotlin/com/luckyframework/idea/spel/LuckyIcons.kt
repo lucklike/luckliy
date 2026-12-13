@@ -49,6 +49,10 @@ object LuckyIcons {
     @JvmField
     val History: Icon = loadIcon("/icons/lucky-history.svg")
 
+    /** 顶层收藏页签：品牌绿色书签 + 镂空五角星，与 Navigator 主题色一致。 */
+    @JvmField
+    val Favorites: Icon = loadIcon("/icons/lucky-favorites.svg")
+
     /** 执行按钮右键菜单「重启容器并运行方法」：循环箭头 + 播放三角组合图标。 */
     @JvmField
     val RestartRun: Icon = loadIcon("/icons/lucky-restart-run.svg")

@@ -1,0 +1,10 @@
+<svg width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+    <!--
+        Lucky HttpClient 收藏页签图标（Dark 主题）。
+        与 lucky-favorites.svg 同形，使用提亮后的品牌绿色，由 IconLoader
+        按主题自动选择。
+    -->
+    <path fill-rule="evenodd" fill="#3FCB6B"
+          d="M3.2 1.2h9.6a1 1 0 0 1 1 1v12.05a.62.62 0 0 1-.96.53L8 12.1l-4.84 2.68a.62.62 0 0 1-.96-.53V2.2a1 1 0 0 1 1-1Z
+             M8 3.15l1.28 2.6 2.87.42-2.08 2.02.49 2.86L8 9.7l-2.56 1.35.49-2.86L3.85 6.17l2.87-.42L8 3.15Z"/>
+</svg>

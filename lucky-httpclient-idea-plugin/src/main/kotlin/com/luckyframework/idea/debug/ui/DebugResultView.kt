@@ -19,6 +19,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
@@ -27,11 +28,13 @@ import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.fileChooser.FileChooserFactory
 import com.intellij.openapi.fileChooser.FileSaverDescriptor
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -121,6 +124,8 @@ import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
+
+private val LOG = Logger.getInstance(DebugResultView::class.java)
 
 /**
  * Result 页的只读结果视图。
@@ -661,6 +666,10 @@ internal class DebugResultView(
 
     /** 求值/结果切换的代次：异步返回时丢弃过期结果。 */
     private var expressionGeneration = 0
+
+    /** 补全模型解析的代次：后台解析完成时只回填最新一次结果。 */
+    @Volatile
+    private var expressionModelGeneration = 0
 
     /** 视图已释放：异步求值返回后不再触碰 Swing 组件。 */
     private var disposed = false
@@ -1816,15 +1825,24 @@ internal class DebugResultView(
                 // 上屏即最终形态，落定扫光结束后不再整篇替换。
                 // 只有美化失败（非法 JSON）才退回旧路径：紧凑 JSON 上屏，动画后补格式化
                 val formatNow = json.length <= SYNC_FORMAT_CHARS
+                // 先只做胶囊落定（260ms 扫光），结果正文的文档替换、折叠/注释
+                // 与补全模型都推迟到扫光结束后：这些工作必须在 EDT 上执行，
+                // 与动画同帧进行时会把扫光和面板内其它 Swing 动画一起冻住。
                 expressionBar.setApplied(
                     appliedExpressions.map { it.expression },
-                    onSettled = if (preformatted == null) {
-                        { scheduleExpressionBeautify(generation, json) }
-                    } else {
-                        null
+                    onSettled = {
+                        if (!disposed && !project.isDisposed && generation == expressionGeneration) {
+                            showExpressionResult(
+                                json,
+                                formatNow = formatNow,
+                                preformattedJson = preformatted
+                            )
+                            if (preformatted == null) {
+                                scheduleExpressionBeautify(generation, json)
+                            }
+                        }
                     }
                 )
-                showExpressionResult(json, formatNow = formatNow, preformattedJson = preformatted)
             }
         }
         try {
@@ -1922,6 +1940,7 @@ internal class DebugResultView(
         formatNow: Boolean = true,
         preformattedJson: String? = null
     ) {
+        val renderStartNs = System.nanoTime()
         val targetLanguage = displayLanguage
         val targetFormat = dataFormatOf(targetLanguage)
         val display = if (targetFormat == null || targetFormat == DebugDataFormat.JSON) {
@@ -1963,6 +1982,11 @@ internal class DebugResultView(
         refreshComments()
         updateExpressionModels()
         refreshMeta()
+        // 超过 200ms 说明 EDT 上仍有与结果规模相关的重活；记录规模便于定位
+        val elapsedMs = (System.nanoTime() - renderStartNs) / 1_000_000
+        if (elapsedMs > 200) {
+            LOG.info("Lucky result render: chars=${json.length}, elapsed=${elapsedMs}ms")
+        }
     }
 
     /** 记住本次结果的格式化正文；紧凑 JSON 不变时下次回退直接复用。 */
@@ -2018,19 +2042,39 @@ internal class DebugResultView(
     private fun updateExpressionModels() {
         val original = originalJsonBody
         if (original == null) {
+            expressionModelGeneration++
             expressionBar.updateModels(null, null)
             return
         }
         // 纯文本渲染的大正文默认不解析 JSON 模型；展开表达式栏时再构建
         if (rawDisplay && !expressionBar.isVisible) {
+            expressionModelGeneration++
             expressionBar.updateModels(null, null)
             return
         }
         val current = appliedExpressions.lastOrNull()?.json ?: original
-        expressionBar.updateModels(
-            ResultJsonModel.parse(current),
-            ResultExpressionRegistry.declaredModel(originalReturnFields)
-        )
+        val declared = ResultExpressionRegistry.declaredModel(originalReturnFields)
+        val generation = ++expressionModelGeneration
+        if (current.length <= MODEL_PARSE_ON_EDT_MAX_CHARS) {
+            expressionBar.updateModels(ResultJsonModel.parse(current), declared)
+            return
+        }
+        // 大结果不在 EDT 上解析补全模型：解析耗时从数百毫秒到数秒，
+        // 会冻住表达式胶囊扫光与其它 Swing 动画。先清空运行时模型
+        // （补全回退到返回值静态结构），后台解析完成后按代次回填。
+        expressionBar.updateModels(null, declared)
+        AppExecutorUtil.getAppExecutorService().execute {
+            val runtime = if (current.length <= MODEL_PARSE_MAX_CHARS) {
+                ResultJsonModel.parse(current)
+            } else {
+                null
+            }
+            ApplicationManager.getApplication().invokeLater {
+                if (!disposed && !project.isDisposed && generation == expressionModelGeneration) {
+                    expressionBar.updateModels(runtime, declared)
+                }
+            }
+        }
     }
 
     /**
@@ -2719,10 +2763,19 @@ internal class DebugResultView(
         }
         ReadAction.nonBlocking<Navigatable?> {
             val psiClass = resolveTypeClass(qualifiedName) ?: return@nonBlocking null
-            PsiNavigationSupport.getInstance().getDescriptor(psiClass.navigationElement)
+            // 库类解析 source mirror 会读取 sources.jar；VFS 记录损坏时
+            // 描述符创建会抛异常并冒泡成 IDE 内部错误。失败时退回打开类文件。
+            runCatching {
+                PsiNavigationSupport.getInstance().getDescriptor(psiClass.navigationElement)
+            }.onFailure {
+                if (it is ProcessCanceledException) throw it
+                LOG.warn("Cannot resolve source navigation for $qualifiedName", it)
+            }.getOrNull()
+                ?: psiClass.containingFile?.virtualFile?.let { OpenFileDescriptor(project, it) }
         }.finishOnUiThread(ModalityState.nonModal()) { descriptor ->
             if (!project.isDisposed) {
-                descriptor?.navigate(true)
+                runCatching { descriptor?.navigate(true) }
+                    .onFailure { LOG.warn("Cannot navigate to the type source $qualifiedName", it) }
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -2774,6 +2827,18 @@ internal class DebugResultView(
             if (language == ResultLanguage.JSON) {
                 JsonPropertyKeyHighlighter.clear(editor)
                 refreshComments(editor)
+            }
+            return
+        }
+        // 折叠、属性名高亮与行尾注释都要在 EDT 上提交 PSI 并遍历整篇 JSON。
+        // 大正文上这一步会冻结所有 Swing 动画（扫光、加载圈），只保留语法高亮；
+        // 用户主动点 Format Result 时 fullRenderOverride 为 true，仍允许完整后处理。
+        if (!fullRenderOverride && document.textLength > PSI_FEATURES_MAX_CHARS) {
+            if (language == ResultLanguage.JSON) {
+                JsonPropertyKeyHighlighter.clear(editor)
+            }
+            commentStyleOf(language)?.let { style ->
+                JsonFieldComments.refresh(editor, emptyMap(), show = false, style = style)
             }
             return
         }
@@ -2908,6 +2973,12 @@ internal class DebugResultView(
         val current = editor ?: return
         val field = fieldOfEditor(current) ?: return
         val style = commentStyleOf(languageOfField(field)) ?: return
+        // 注释刷新要遍历 PSI 定位字段：大正文上会长时间占用 EDT，
+        // 与折叠一致按尺寸跳过（保留已有内容时不闪动，清掉旧注释避免错位）
+        if (!fullRenderOverride && current.document.textLength > PSI_FEATURES_MAX_CHARS) {
+            JsonFieldComments.refresh(current, emptyMap(), show = false, style = style)
+            return
+        }
         // 表达式结果与返回类型字段不再对应：应用期间不画原字段注释
         val comments = if (appliedExpressions.isEmpty()) fieldComments else emptyMap()
         JsonFieldComments.refresh(current, comments, showComments && !singleLine, style)
@@ -3874,6 +3945,21 @@ internal class DebugResultView(
          * 美化（[PRETTY_JSON]），上屏即最终形态，EDT 不再二次替换正文。
          */
         private const val SYNC_FORMAT_CHARS = 20_000
+
+        /**
+         * 补全模型允许在 EDT 同步解析的正文上限（字符）。
+         * 超过后改为后台解析，避免结果上屏时冻住表达式胶囊动画。
+         */
+        private const val MODEL_PARSE_ON_EDT_MAX_CHARS = 200_000
+
+        /** 补全模型的最大解析正文；更大的结果只保留返回值静态结构。 */
+        private const val MODEL_PARSE_MAX_CHARS = DebugRenderLimits.MAX_RENDERED_CHARS
+
+        /**
+         * 基于 PSI 的 EDT 后处理（折叠、属性名高亮、行尾注释）的正文上限。
+         * 超过后跳过这些装饰，避免大结果上屏时冻结界面；正文仍可滚动、复制与搜索。
+         */
+        private const val PSI_FEATURES_MAX_CHARS = 500_000
 
         /** 纯文本渲染下 JSON 格式化：不建 PSI，直接输出带缩进的 JSON。 */
         private val PRETTY_JSON = GsonBuilder()
