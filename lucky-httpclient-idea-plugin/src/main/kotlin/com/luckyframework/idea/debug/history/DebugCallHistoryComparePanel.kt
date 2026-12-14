@@ -218,10 +218,10 @@ internal class DebugCallHistoryComparePanel(
         )
     }
 
-    /** 原生 diff 的左右标题：#序号 · 时间 · 状态 · 耗时。 */
+    /** 原生 diff 的左右标题：#序号 · 时间 · 状态 · 耗时（准备阶段明显时带方法执行耗时）。 */
     private fun sideTitle(index: Int, record: DebugCallRecord): String =
         "#${index + 1} · ${DebugCallHistorySearch.formatTimeOfDay(record.timestampMillis)}" +
-            " · ${record.status} · ${record.elapsedMs} ms"
+            " · ${record.status} · ${DebugCallHistorySearch.formatDuration(record)}"
 
     /** 切换对比方式；未变化时不重新布局，避免每次选择都闪烁。 */
     private fun showCard(card: String) {

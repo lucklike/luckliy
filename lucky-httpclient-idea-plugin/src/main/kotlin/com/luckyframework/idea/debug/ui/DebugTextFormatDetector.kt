@@ -96,6 +96,7 @@ internal object DebugTextFormatDetector {
         "properties", "props" -> DebugTextFormat.PROPERTIES
         "java" -> DebugTextFormat.JAVA
         "sql" -> DebugTextFormat.SQL
+        "txt", "text" -> DebugTextFormat.TEXT
         else -> null
     }
 

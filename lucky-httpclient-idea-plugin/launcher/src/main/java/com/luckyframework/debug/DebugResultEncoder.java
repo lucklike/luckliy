@@ -1,18 +1,23 @@
 package com.luckyframework.debug;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.Path;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalAmount;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -25,11 +30,15 @@ import java.util.UUID;
  *     <li>scalar：常见标量直接转文本</li>
  *     <li>binary：byte[]/InputStream/InputStreamSource 读取后放进帧体</li>
  *     <li>file：File/Path 只传路径与元信息，内容由 IDE 端同机读取</li>
+ *     <li>bundle：元素全是 binary/file 资源的集合，条目按 offset/length 分段放进同一帧体</li>
  *     <li>json/text：其他对象优先 JSON，序列化失败降级为 toString</li>
  * </ul>
  *
- * 二进制内容不再经过 Base64，直接作为帧体传输；大小上限交给用户通过
- * Script 自行裁剪，launcher 不做任何截断。
+ * 二进制内容不再经过 Base64，直接作为帧体传输；单值结果的大小上限交给
+ * 用户通过 Script 自行裁剪，launcher 不做任何截断；集合结果额外受
+ * 条目数与可配置字节预算保护，预算耗尽的条目不再读取，只以 skipped
+ * 回传元信息与未加载原因。尚未触碰流的 skipped 条目保留在
+ * [EncodedResult#lazyItems] 里，由结果会话通过 OP_BUNDLE_ITEM 按需加载。
  */
 final class DebugResultEncoder {
 
@@ -37,10 +46,93 @@ final class DebugResultEncoder {
     static final class EncodedResult {
         final ObjectNode payload;
         final byte[] body;
+        /**
+         * 可懒加载的未传输条目（按条目 index 索引）；没有这类条目时为 null。
+         * 这些条目要么是尚未读取的流，要么是已在内存但超出当前预算的 byte[]。
+         */
+        final List<BundleItem> lazyItems;
 
         EncodedResult(ObjectNode payload, byte[] body) {
+            this(payload, body, null);
+        }
+
+        EncodedResult(ObjectNode payload, byte[] body, List<BundleItem> lazyItems) {
             this.payload = payload;
             this.body = body;
+            this.lazyItems = lazyItems;
+        }
+    }
+
+    /** 集合结果二进制帧体总预算（字节）：超出预算的条目标记为未加载，避免无界读取。 */
+    private final long maxBundleBytes;
+
+    /** 集合结果最多读取的资源条目数：超出后只回传元信息，不再读取内容。 */
+    private final int maxBundleItems;
+
+    DebugResultEncoder() {
+        this(DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES, DebugProtocol.DEFAULT_BUNDLE_MAX_ITEMS);
+    }
+
+    DebugResultEncoder(long maxBundleBytes, int maxBundleItems) {
+        this.maxBundleBytes = maxBundleBytes > 0L
+                ? maxBundleBytes : DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES;
+        this.maxBundleItems = maxBundleItems > 0
+                ? maxBundleItems : DebugProtocol.DEFAULT_BUNDLE_MAX_ITEMS;
+    }
+
+    /** 集合结果中的一个条目：二进制（bytes 或 stream）、本地文件或未传输的占位项。 */
+    static final class BundleItem {
+        static final int BINARY = 0;
+        static final int FILE = 1;
+        static final int SKIPPED = 2;
+
+        final int index;
+        final String name;
+        final int kind;
+        final long size;
+        final byte[] bytes;
+        /** 未读取的流；结果会话加载或释放后置空，避免重复读取一次性流。 */
+        InputStream stream;
+        final File file;
+        final String reason;
+
+        private BundleItem(int index, String name, int kind, long size,
+                           byte[] bytes, InputStream stream, File file, String reason) {
+            this.index = index;
+            this.name = name;
+            this.kind = kind;
+            this.size = size;
+            this.bytes = bytes;
+            this.stream = stream;
+            this.file = file;
+            this.reason = reason;
+        }
+
+        static BundleItem ofBytes(int index, String name, byte[] bytes) {
+            return new BundleItem(index, name, BINARY, (long) bytes.length, bytes, null, null, null);
+        }
+
+        static BundleItem ofStream(int index, String name, InputStream stream) {
+            return new BundleItem(index, name, BINARY, -1L, null, stream, null, null);
+        }
+
+        static BundleItem ofFile(int index, String name, File file) {
+            return new BundleItem(index, name, FILE, file.length(), null, null, file, null);
+        }
+
+        static BundleItem ofSkipped(int index, String name, String reason) {
+            return new BundleItem(index, name, SKIPPED, -1L, null, null, null, reason);
+        }
+    }
+
+    /** 按剩余预算读取流的结果：bytes 与 error 二选一。 */
+    private static final class ReadOutcome {
+        final byte[] bytes;
+        final String error;
+
+        ReadOutcome(byte[] bytes, String error) {
+            this.bytes = bytes;
+            this.error = error;
         }
     }
 
@@ -79,6 +171,10 @@ final class DebugResultEncoder {
         }
         if (result instanceof Path) {
             return encodeFile(((Path) result).toFile(), payload);
+        }
+        List<BundleItem> bundleItems = bundleItemsOf(result);
+        if (bundleItems != null) {
+            return encodeBundle(bundleItems, payload);
         }
         if (isScalar(result)) {
             payload.put("resultKind", "scalar");
@@ -151,6 +247,220 @@ final class DebugResultEncoder {
         payload.put("size", file.length());
         payload.put("exists", file.exists());
         return new EncodedResult(payload, null);
+    }
+
+    /**
+     * 集合结果探测：Iterable、Map 或非基本类型数组，且元素全部是文件/二进制资源
+     * （允许 null 元素）时返回条目列表。
+     *
+     * 空集合、含普通对象元素或本身不是容器时返回 null，继续走原有 JSON/text 分支，
+     * 避免把 List<String> 这类普通集合误当资源清单。
+     */
+    private List<BundleItem> bundleItemsOf(Object result) {
+        List<Object> values = new ArrayList<Object>();
+        List<String> keys = new ArrayList<String>();
+        if (result instanceof Iterable) {
+            for (Object value : (Iterable<?>) result) {
+                values.add(value);
+                keys.add(null);
+            }
+        } else if (result instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) result).entrySet()) {
+                values.add(entry.getValue());
+                keys.add(entry.getKey() == null ? null : String.valueOf(entry.getKey()));
+            }
+        } else if (result.getClass().isArray() && !result.getClass().getComponentType().isPrimitive()) {
+            int length = Array.getLength(result);
+            for (int i = 0; i < length; i++) {
+                values.add(Array.get(result, i));
+                keys.add(null);
+            }
+        } else {
+            return null;
+        }
+        if (values.isEmpty()) {
+            return null;
+        }
+        List<BundleItem> items = new ArrayList<BundleItem>(values.size());
+        for (int i = 0; i < values.size(); i++) {
+            BundleItem item = bundleItemOf(values.get(i), i, keys.get(i));
+            if (item == null) {
+                return null;
+            }
+            items.add(item);
+        }
+        return items;
+    }
+
+    /** 单个集合元素的资源分类；返回 null 表示不是资源，整组回落 JSON。 */
+    private BundleItem bundleItemOf(Object value, int index, String keyName) {
+        if (value == null) {
+            return BundleItem.ofSkipped(index, nameFor(keyName, null, index), "null element");
+        }
+        if (isInputStreamSource(value)) {
+            Object opened = call(value, "getInputStream");
+            if (opened instanceof InputStream) {
+                return BundleItem.ofStream(index, nameFor(keyName, value, index), (InputStream) opened);
+            }
+            return BundleItem.ofSkipped(index, nameFor(keyName, value, index), "cannot open stream");
+        }
+        if (value instanceof InputStream) {
+            return BundleItem.ofStream(index, nameFor(keyName, null, index), (InputStream) value);
+        }
+        if (value instanceof byte[]) {
+            return BundleItem.ofBytes(index, nameFor(keyName, null, index), (byte[]) value);
+        }
+        if (value instanceof File) {
+            return fileItem(index, keyName, (File) value);
+        }
+        if (value instanceof Path) {
+            return fileItem(index, keyName, ((Path) value).toFile());
+        }
+        return null;
+    }
+
+    /** Map 的 key 优先，其次资源自带文件名（如 Resource#getFilename），最后是 "[i]"。 */
+    private String nameFor(String keyName, Object resource, int index) {
+        if (keyName != null && !keyName.trim().isEmpty()) {
+            return keyName;
+        }
+        if (resource != null) {
+            Object filename = call(resource, "getFilename");
+            if (filename instanceof String && !((String) filename).trim().isEmpty()) {
+                return (String) filename;
+            }
+        }
+        return "[" + index + "]";
+    }
+
+    private BundleItem fileItem(int index, String keyName, File file) {
+        String name = keyName;
+        if (name == null || name.trim().isEmpty()) {
+            name = file.getName();
+        }
+        if (name == null || name.trim().isEmpty()) {
+            name = "[" + index + "]";
+        }
+        return BundleItem.ofFile(index, name, file);
+    }
+
+    /**
+     * 集合结果编码：每个 binary 条目用 offset/length 指向帧体片段，
+     * file 条目只回传路径与元信息。预算耗尽后不再读取流，
+     * 直接记为未加载；读取异常的条目单独标记失败原因。
+     */
+    private EncodedResult encodeBundle(List<BundleItem> items, ObjectNode payload) {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        ArrayNode itemNodes = DebugJson.array();
+        List<BundleItem> lazyItems = new ArrayList<BundleItem>();
+        long offset = 0L;
+        int omitted = 0;
+
+        for (BundleItem item : items) {
+            ObjectNode node = itemNodes.addObject();
+            node.put("index", item.index);
+            node.put("name", item.name);
+            if (item.kind == BundleItem.FILE) {
+                node.put("kind", "file");
+                node.put("path", item.file.getAbsolutePath());
+                node.put("size", item.file.length());
+                node.put("exists", item.file.exists());
+                continue;
+            }
+            if (item.kind == BundleItem.SKIPPED) {
+                node.put("kind", "skipped");
+                node.put("reason", item.reason);
+                node.put("size", item.size);
+                omitted++;
+                continue;
+            }
+            if (item.index >= maxBundleItems) {
+                node.put("kind", "skipped");
+                node.put("reason", "item limit");
+                node.put("size", item.size);
+                node.put("loadable", true);
+                omitted++;
+                // 流/字节尚未触碰，保留给结果会话按需加载
+                lazyItems.add(item);
+                continue;
+            }
+            long remaining = maxBundleBytes - offset;
+            if (remaining <= 0L) {
+                // 预算已耗尽：不再触碰流，避免无意义的读取与句柄占用
+                node.put("kind", "skipped");
+                node.put("reason", "budget exhausted");
+                node.put("size", item.size);
+                node.put("loadable", true);
+                omitted++;
+                lazyItems.add(item);
+                continue;
+            }
+            byte[] bytes = item.bytes;
+            String failure = null;
+            if (bytes != null) {
+                if ((long) bytes.length > remaining) {
+                    failure = "budget exhausted";
+                }
+            } else {
+                ReadOutcome read = readWithin(item.stream, remaining);
+                bytes = read.bytes;
+                failure = read.error;
+            }
+            // 已在内存中的 byte[] 超剩余预算时也不能写入帧体，否则预算形同虚设
+            if (bytes == null || failure != null) {
+                node.put("kind", "skipped");
+                node.put("reason", failure);
+                node.put("size", item.size);
+                omitted++;
+                // 只有“未读取”的条目还能懒加载：byte[] 仍在内存，流未被触碰。
+                // readWithin 超限（read exceeded budget）或读取失败已消费/损坏流，不再保留。
+                if ("budget exhausted".equals(failure)) {
+                    node.put("loadable", true);
+                    lazyItems.add(item);
+                }
+                continue;
+            }
+            node.put("kind", "binary");
+            node.put("size", (long) bytes.length);
+            node.put("offset", offset);
+            node.put("length", (long) bytes.length);
+            body.write(bytes, 0, bytes.length);
+            offset += bytes.length;
+        }
+
+        payload.put("resultKind", "bundle");
+        payload.put("count", items.size());
+        payload.put("omittedCount", omitted);
+        payload.put("bodyBytes", offset);
+        payload.put("items", itemNodes);
+        return new EncodedResult(
+                payload,
+                offset == 0L ? null : body.toByteArray(),
+                lazyItems.isEmpty() ? null : lazyItems);
+    }
+
+    /**
+     * 按剩余预算读取流：读取量超过 maxBytes 时立即放弃并返回
+     * "read exceeded budget"（流已被消费，不可懒加载）；
+     * 读取异常返回 "read failed: ..."。
+     */
+    private ReadOutcome readWithin(InputStream stream, long maxBytes) {
+        try {
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            long total = 0L;
+            int read;
+            while ((read = stream.read(chunk)) > 0) {
+                total += read;
+                if (total > maxBytes) {
+                    return new ReadOutcome(null, "read exceeded budget");
+                }
+                buffer.write(chunk, 0, read);
+            }
+            return new ReadOutcome(buffer.toByteArray(), null);
+        } catch (Exception e) {
+            return new ReadOutcome(null, "read failed: " + DebugJson.messageOf(e));
+        }
     }
 
     /**

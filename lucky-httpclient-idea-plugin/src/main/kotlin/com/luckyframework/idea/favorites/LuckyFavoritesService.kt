@@ -12,30 +12,59 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 一条被收藏的接口。
+ * 一条收藏项：接口方法或整个 Lucky 组件。
  *
  * 只保存重新定位所需的声明信息：模块名、组件类全限定名、方法名与声明视角的
  * 参数类型；展示用字段（HTTP 方法、请求路径、签名、组件简称）一并持久化，
- * 避免打开收藏页时为了显示而扫描索引。方法被重命名/删除后由收藏页在跳转时
- * 提示不可用。[tag] 复用历史记录的标记模型（文案 + 纯色/渐变），只用于分类展示。
+ * 避免打开收藏页时为了显示而扫描索引。组件收藏的 [methodName] 为空、
+ * [parameterTypes] 为空列表，展示与跳转都只需组件类。方法/组件被重命名或
+ * 删除后由收藏页在跳转时提示不可用。[tag] 复用历史记录的标记模型（文案 +
+ * 纯色/渐变），只用于分类展示。
  */
 data class LuckyFavoriteItem(
     val className: String,
+    /** 接口方法名；组件收藏为空串。 */
     val methodName: String,
+    /** 声明视角的参数类型；组件收藏为空列表。 */
     val parameterTypes: List<String>,
     val moduleName: String? = null,
     val componentTitle: String? = null,
     val httpMethod: String? = null,
     val path: String? = null,
     val signature: String? = null,
+    /** 收藏类型：接口方法或整个组件，见 [KIND_API]/[KIND_COMPONENT]。 */
+    val kind: String = KIND_API,
     val tag: DebugCallTag? = null,
     val addedAt: Long = 0
 ) {
 
-    /** 收藏项在同一个收藏夹内的去重键。 */
+    /** 是否为组件收藏：没有方法名与参数，收藏页双击直接跳转组件源码。 */
+    val isComponent: Boolean get() = kind == KIND_COMPONENT
+
+    /** 收藏项在同一个收藏夹内的去重键；组件与方法各自一个命名空间。 */
     val key: String
-        get() = "$className#$methodName(${parameterTypes.joinToString(", ")})"
+        get() = if (isComponent) {
+            "$KIND_COMPONENT:$className"
+        } else {
+            "$className#$methodName(${parameterTypes.joinToString(", ")})"
+        }
+
+    companion object {
+        /** 接口方法收藏。 */
+        const val KIND_API = "api"
+
+        /** 整个 Lucky 组件收藏。 */
+        const val KIND_COMPONENT = "component"
+    }
 }
+
+/**
+ * 字体颜色显式使用主题默认前景色的标记值。
+ *
+ * 字体颜色为空表示“跟随图标颜色”；主题默认前景色需要一个非空标记值，
+ * 以便与跟随图标颜色区分并持久化。
+ */
+internal const val FONT_COLOR_DEFAULT = "default"
 
 /**
  * 一个收藏夹：名称、颜色标记、图标、展开状态、子收藏夹与收藏项。
@@ -49,7 +78,7 @@ data class LuckyFavoriteFolder(
     val color: String? = null,
     /** 图标标识，见 `FavoriteFolderIcons`；null 表示默认文件夹图标。 */
     val icon: String? = null,
-    /** 名称字体颜色；null 表示跟随 [color]（未设颜色时跟随主题）。 */
+    /** 名称字体颜色；null 表示跟随 [color]，[FONT_COLOR_DEFAULT] 表示主题默认前景色。 */
     val fontColor: String? = null,
     /** 名称字体样式 token，见 `FavoriteFontStyles`；null 表示默认加粗。 */
     val fontStyle: String? = null,
@@ -71,6 +100,12 @@ data class LuckyFavoriteFolder(
         return null
     }
 }
+
+/** 批量移动中的一个接口来源：所属收藏夹 id 与接口 key。 */
+data class FavoriteItemRef(
+    val folderId: String,
+    val itemKey: String
+)
 
 /**
  * 收藏夹的项目级存储。
@@ -113,6 +148,8 @@ class LuckyFavoritesService(private val project: Project) :
         var httpMethod: String? = null
         var path: String? = null
         var signature: String? = null
+        /** 收藏类型；旧版本没有该字段，读取后按接口方法处理。 */
+        var kind: String? = null
         /** 标记文案/颜色与渐变结束色；null 表示未标记。 */
         var tagText: String? = null
         var tagColor: String? = null
@@ -140,28 +177,24 @@ class LuckyFavoritesService(private val project: Project) :
         locationOf(folders, folderId)?.parentId
     }
 
-    /** 递归查找收藏夹的完整名称路径（`父 / 子`），用于移动菜单展示。 */
+    /** 递归查找收藏夹的完整名称路径（`父 / 子`），用于收藏夹详情展示。 */
     fun folderPath(id: String): String? = synchronized(lock) {
         pathOf(folders, id)?.joinToString(" / ") { it.name }
     }
 
-    /** 按树顺序展开全部收藏夹，附带 `父 / 子` 名称路径。 */
-    fun allFoldersWithPaths(): List<Pair<LuckyFavoriteFolder, String>> = synchronized(lock) {
-        fun collect(
-            list: List<LuckyFavoriteFolder>,
-            prefix: String?
-        ): List<Pair<LuckyFavoriteFolder, String>> = list.flatMap { folder ->
-            val label = if (prefix == null) folder.name else "$prefix / ${folder.name}"
-            listOf(folder to label) + collect(folder.folders, label)
-        }
-        collect(folders, null)
-    }
-
-    /** 新建收藏夹；[parentId] 为空时建在根级。名称为空或父收藏夹不存在时不创建。 */
+    /**
+     * 新建收藏夹；[parentId] 为空时建在根级。
+     *
+     * 颜色、图标、字体样式与字体颜色在创建时一并写入，避免创建后再多次
+     * 更新触发重复重建；名称为空或父收藏夹不存在时不创建。
+     */
     fun createFolder(
         name: String,
         color: String? = null,
-        parentId: String? = null
+        parentId: String? = null,
+        icon: String? = null,
+        fontStyle: String? = null,
+        fontColor: String? = null
     ): LuckyFavoriteFolder? {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) {
@@ -170,7 +203,10 @@ class LuckyFavoritesService(private val project: Project) :
         val folder = LuckyFavoriteFolder(
             id = UUID.randomUUID().toString(),
             name = trimmed,
-            color = color
+            color = color,
+            icon = icon,
+            fontColor = fontColor,
+            fontStyle = fontStyle
         )
         synchronized(lock) {
             if (parentId == null) {
@@ -220,6 +256,36 @@ class LuckyFavoritesService(private val project: Project) :
         updateFolder(id) { folder ->
             if (folder.fontStyle == style) null else folder.copy(fontStyle = style)
         }
+
+    /**
+     * 一次性写入收藏夹的名称、图标、图标颜色与字体设置。
+     *
+     * 编辑弹窗一次提交所有属性，这里合并成一次修改：只写盘一次、只通知一次，
+     * 收藏树不会因为分步更新而闪动。名称无效或没有变化时不写入。
+     */
+    fun updateFolderDetails(
+        id: String,
+        name: String,
+        color: String?,
+        icon: String?,
+        fontStyle: String?,
+        fontColor: String?
+    ): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            return false
+        }
+        return updateFolder(id) { folder ->
+            val next = folder.copy(
+                name = trimmed,
+                color = color,
+                icon = icon,
+                fontStyle = fontStyle,
+                fontColor = fontColor
+            )
+            if (next == folder) null else next
+        }
+    }
 
     /** 记录收藏夹展开状态；纯 UI 状态，不触发监听器重建。 */
     fun setFolderExpanded(id: String, expanded: Boolean) {
@@ -366,40 +432,140 @@ class LuckyFavoritesService(private val project: Project) :
     }
 
     /**
+     * 批量移动接口到同一收藏夹，或在同一收藏夹内批量调整顺序。
+     *
+     * [refs] 按拖动时的显示顺序排列，可来自不同收藏夹；接口已存在于目标收藏夹
+     * （且不在本次移动集合中）时跳过该项。[index] 是目标收藏夹中的插入位置
+     * （拖动前的旧下标，0 起），为空时追加到末尾。整批一次写回、只通知一次。
+     */
+    fun moveItems(
+        refs: List<FavoriteItemRef>,
+        toFolderId: String,
+        index: Int? = null
+    ): Boolean {
+        if (refs.isEmpty()) {
+            return false
+        }
+        val moved = synchronized(lock) {
+            val target = findFolder(folders, toFolderId) ?: return false
+            // 按拖动顺序快照接口；同一接口可能同时出现在多个收藏夹，按 key 去重。
+            // local 记录来自目标收藏夹本身的项，它们属于排序而不是跨收藏夹移动。
+            val moving = LinkedHashMap<String, LuckyFavoriteItem>()
+            val local = HashSet<String>()
+            refs.forEach { ref ->
+                val item = findFolder(folders, ref.folderId)?.items
+                    ?.firstOrNull { it.key == ref.itemKey } ?: return@forEach
+                if (moving.putIfAbsent(item.key, item) == null && ref.folderId == toFolderId) {
+                    local += item.key
+                }
+            }
+            if (moving.isEmpty()) {
+                return false
+            }
+            // 目标中已有同一接口（且不是本地排序项）：保持 moveItem 的语义，跳过它
+            val accepted = moving.values.filter { item ->
+                item.key in local || target.items.none { it.key == item.key }
+            }
+            if (accepted.isEmpty()) {
+                return false
+            }
+            val kept = target.items.filter { existing -> accepted.none { it.key == existing.key } }
+            // 同文件夹内排序：先删除移动项再插入，下标需要减去被删除的前序项数量
+            val insertIndex = if (index == null) {
+                null
+            } else {
+                var removedBefore = 0
+                accepted.forEach { item ->
+                    val current = target.items.indexOfFirst { it.key == item.key }
+                    if (current in 0 until index) {
+                        removedBefore++
+                    }
+                }
+                (index - removedBefore).coerceIn(0, kept.size)
+            }
+            var next = folders
+            accepted.forEach { item ->
+                next = removeItemEverywhere(next, item.key)
+            }
+            next = updateFolder(next, toFolderId) { folder ->
+                val items = folder.items.toMutableList()
+                items.addAll(insertIndex?.coerceIn(0, items.size) ?: items.size, accepted)
+                folder.copy(items = items)
+            } ?: return false
+            folders = next
+            true
+        }
+        if (moved) {
+            notifyListeners()
+        }
+        return moved
+    }
+
+    /**
+     * 批量移动收藏夹到同一父收藏夹，[folderIds] 保持原有顺序。
+     *
+     * [newParentId] 为空表示移动到根级；无效项（移到自身/后代）跳过。
+     * 整批一次写回、只通知一次。
+     */
+    fun moveFolders(folderIds: List<String>, newParentId: String?): Boolean {
+        if (folderIds.isEmpty()) {
+            return false
+        }
+        var moved = false
+        synchronized(lock) {
+            folderIds.forEach { folderId ->
+                if (moveFolderLocked(folderId, newParentId, null)) {
+                    moved = true
+                }
+            }
+        }
+        if (moved) {
+            notifyListeners()
+        }
+        return moved
+    }
+
+    /**
      * 移动收藏夹（含其全部子收藏夹与收藏项）。
      *
      * [newParentId] 为空表示移动到根级；[index] 是目标父收藏夹中的插入位置。
      * 不允许移动到自身或自己的后代，否则会产生环。
      */
     fun moveFolder(folderId: String, newParentId: String?, index: Int? = null): Boolean {
-        synchronized(lock) {
-            val location = locationOf(folders, folderId) ?: return false
-            if (newParentId != null) {
-                findFolder(folders, newParentId) ?: return false
-                // 不能移动到自身或自己的后代，否则会形成环
-                if (newParentId == folderId ||
-                    location.folder.findFolder(newParentId) != null
-                ) {
-                    return false
-                }
-            }
-            if (location.parentId == newParentId &&
-                (index == null || index == location.index)
+        val moved = synchronized(lock) { moveFolderLocked(folderId, newParentId, index) }
+        if (moved) {
+            notifyListeners()
+        }
+        return moved
+    }
+
+    /** [moveFolder] 的无通知版本；批量移动时在同一把锁内复用。 */
+    private fun moveFolderLocked(folderId: String, newParentId: String?, index: Int?): Boolean {
+        val location = locationOf(folders, folderId) ?: return false
+        if (newParentId != null) {
+            findFolder(folders, newParentId) ?: return false
+            // 不能移动到自身或自己的后代，否则会形成环
+            if (newParentId == folderId ||
+                location.folder.findFolder(newParentId) != null
             ) {
                 return false
             }
-            var insertIndex = index
-            if (location.parentId == newParentId &&
-                insertIndex != null && insertIndex > location.index
-            ) {
-                insertIndex -= 1
-            }
-            val removed = removeFolder(folders, folderId) ?: return false
-            val moved = removed.second ?: return false
-            folders = insertFolder(removed.first, newParentId, moved, insertIndex)
-                ?: return false
         }
-        notifyListeners()
+        if (location.parentId == newParentId &&
+            (index == null || index == location.index)
+        ) {
+            return false
+        }
+        var insertIndex = index
+        if (location.parentId == newParentId &&
+            insertIndex != null && insertIndex > location.index
+        ) {
+            insertIndex -= 1
+        }
+        val removed = removeFolder(folders, folderId) ?: return false
+        val moved = removed.second ?: return false
+        folders = insertFolder(removed.first, newParentId, moved, insertIndex)
+            ?: return false
         return true
     }
 
@@ -580,6 +746,25 @@ class LuckyFavoritesService(private val project: Project) :
         val index: Int
     )
 
+    /** 从全部收藏夹递归移除指定接口 key；不移除收藏夹。 */
+    private fun removeItemEverywhere(
+        list: List<LuckyFavoriteFolder>,
+        itemKey: String
+    ): List<LuckyFavoriteFolder> = list.map { folder ->
+        val items = folder.items.filterNot { it.key == itemKey }
+        val children = if (folder.folders.isEmpty()) {
+            folder.folders
+        } else {
+            removeItemEverywhere(folder.folders, itemKey)
+        }
+        // 子收藏夹长度可能不变但内容已变，需要深比较才能判断是否要写回
+        if (items.size == folder.items.size && children == folder.folders) {
+            folder
+        } else {
+            folder.copy(items = items, folders = children)
+        }
+    }
+
     private fun LuckyFavoriteFolder.toPersisted(): PersistedFolder = PersistedFolder().apply {
         id = this@toPersisted.id
         name = this@toPersisted.name
@@ -613,6 +798,7 @@ class LuckyFavoritesService(private val project: Project) :
         httpMethod = this@toPersisted.httpMethod
         path = this@toPersisted.path
         signature = this@toPersisted.signature
+        kind = this@toPersisted.kind
         tagText = this@toPersisted.tag?.text
         tagColor = this@toPersisted.tag?.color
         tagColorEnd = this@toPersisted.tag?.colorEnd
@@ -620,7 +806,13 @@ class LuckyFavoritesService(private val project: Project) :
     }
 
     private fun PersistedItem.toItem(): LuckyFavoriteItem? {
-        if (className.isBlank() || methodName.isBlank()) {
+        val itemKind = if (kind == LuckyFavoriteItem.KIND_COMPONENT) {
+            LuckyFavoriteItem.KIND_COMPONENT
+        } else {
+            LuckyFavoriteItem.KIND_API
+        }
+        // 组件收藏没有方法名；接口收藏要求方法名完整，否则视为失效记录
+        if (className.isBlank() || (itemKind != LuckyFavoriteItem.KIND_COMPONENT && methodName.isBlank())) {
             return null
         }
         val tag = tagText?.takeIf { it.isNotBlank() }?.let { text ->
@@ -639,6 +831,7 @@ class LuckyFavoritesService(private val project: Project) :
             httpMethod = httpMethod,
             path = path,
             signature = signature,
+            kind = itemKind,
             tag = tag,
             addedAt = addedAt
         )

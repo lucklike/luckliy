@@ -85,6 +85,18 @@ sourceSets {
     }
 }
 
+// launcher 的单元测试与其余调试测试同放在 src/test，由同一个 test 任务执行：
+// 只加入 launcher 的类输出（不带 resources，避免 IntelliJ 平台生成的 plugin.xml 进入测试 classpath），
+// 并补上 Jackson 运行期实现（launcher 自身对 Jackson 只是 compileOnly）。
+dependencies {
+    testImplementation(sourceSets["launcher"].output.classesDirs)
+    testImplementation("com.fasterxml.jackson.core:jackson-databind:2.13.5")
+}
+
+tasks.matching { it.name == "compileTestKotlin" || it.name == "compileTestJava" }.configureEach {
+    dependsOn("launcherClasses")
+}
+
 kotlin {
     jvmToolchain(21)
     compilerOptions {

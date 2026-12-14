@@ -41,6 +41,32 @@ class DebugFramesTest {
     }
 
     @Test
+    fun `response parses stage timings`() {
+        // 总耗时 = 准备（容器/代理初始化）+ 执行 + 编码；三者分开回传
+        val response = DebugResponse.parse(
+            """{"id":"r6","op":"invoke","ok":true,"elapsedMs":1738,
+                "prepareMs":1426,"executeMs":312,"encodeMs":4,"payload":{}}"""
+        )
+
+        assertEquals(1738L, response.elapsedMs)
+        assertEquals(1426L, response.prepareMs)
+        assertEquals(312L, response.executeMs)
+        assertEquals(4L, response.encodeMs)
+    }
+
+    @Test
+    fun `stage timings default to minus one when absent`() {
+        // 旧 launcher 不回传阶段耗时，也不能把它们当成 0 ms
+        val response = DebugResponse.parse(
+            """{"id":"r7","op":"invoke","ok":true,"elapsedMs":12,"payload":{}}"""
+        )
+
+        assertEquals(-1L, response.prepareMs)
+        assertEquals(-1L, response.executeMs)
+        assertEquals(-1L, response.encodeMs)
+    }
+
+    @Test
     fun `response parses error frame and maps error code`() {
         val line = """
             {"id":"r2","op":"invoke","ok":false,"errorCode":"BEAN_MISSING",
@@ -77,11 +103,16 @@ class DebugFramesTest {
     @Test
     fun `module constants stay aligned with launcher`() {
         // 这些值被 launcher 的 DebugProtocol 逐字复制，改动必须两端同步
-        assertEquals(3, DebugProtocol.VERSION)
+        assertEquals(4, DebugProtocol.VERSION)
         assertEquals("LUCKY_DEBUG_PORT=", DebugProtocol.PORT_PREFIX)
         assertEquals("__luckyHttpClientProxyFactory__", DebugProtocol.FACTORY_BEAN_NAME)
         assertEquals("hello", DebugProtocol.OP_HELLO)
+        assertEquals("bundleItem", DebugProtocol.OP_BUNDLE_ITEM)
         assertEquals("READY", DebugProtocol.STATE_READY)
         assertEquals("BEAN_MISSING", DebugErrorCode.BEAN_MISSING.code)
+        assertEquals("RESULT_EXPIRED", DebugErrorCode.RESULT_EXPIRED.code)
+        assertEquals("ITEM_NOT_LOADABLE", DebugErrorCode.ITEM_NOT_LOADABLE.code)
+        assertEquals("ITEM_TOO_LARGE", DebugErrorCode.ITEM_TOO_LARGE.code)
+        assertEquals("ITEM_READ_FAILED", DebugErrorCode.ITEM_READ_FAILED.code)
     }
 }

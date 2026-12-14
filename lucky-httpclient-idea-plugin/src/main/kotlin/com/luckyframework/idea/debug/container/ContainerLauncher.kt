@@ -56,7 +56,9 @@ class ContainerLauncher {
         val jdkVersion: String,
         val launcherVersion: String,
         val protocolVersion: Int,
-        val beanPresent: Boolean
+        val beanPresent: Boolean,
+        /** launcher 实际生效的集合结果预算（字节）；旧 launcher 回退到插件默认值。 */
+        val bundleMaxBytes: Long
     )
 
     class Started(
@@ -121,7 +123,9 @@ class ContainerLauncher {
                     jdkVersion = hello.payloadString("jdkVersion") ?: "unknown",
                     launcherVersion = hello.payloadString("launcherVersion") ?: "unknown",
                     protocolVersion = hello.payloadString("protocolVersion")?.toIntOrNull() ?: DebugProtocol.VERSION,
-                    beanPresent = hello.payloadBoolean("beanPresent") ?: false
+                    beanPresent = hello.payloadBoolean("beanPresent") ?: false,
+                    bundleMaxBytes = hello.payloadLong("bundleMaxBytes")
+                        .takeIf { it > 0L } ?: DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES
                 )
             )
         } catch (e: ContainerStartException) {

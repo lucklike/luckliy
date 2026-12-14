@@ -157,10 +157,10 @@ internal object FavoriteIcons {
     }
 
     /**
-     * 颜色选择菜单里的色块。
+     * 颜色选择用的圆形色块，与历史记录「添加标签」色板保持一致。
      *
-     * [selected] 为 true 时在色块上叠加对勾：平台菜单不会为 ToggleAction
-     * 同时显示图标与勾选列，只能把选中态画进色块本身。
+     * [selected] 为 true 时在外圈绘制前景色描边；[colorHex] 为空时画空心圆
+     * 表示“默认”。
      */
     fun swatch(colorHex: String?, selected: Boolean = false): Icon =
         SwatchIcon(FavoriteColors.parse(colorHex), selected)
@@ -2158,10 +2158,15 @@ private class FolderGlyphIcon(
     }
 }
 
-/** 菜单里的圆形色块；空颜色画一个空心圆表示“默认”。 */
+/**
+ * 颜色选择色块：与历史记录标签色板一致的 22px 圆形色块。
+ *
+ * 选中态用外圈前景色描边表示（不再叠加对勾），空颜色画空心圆表示“默认”；
+ * 尺寸、间距与选中态样式都与历史记录「添加标签」对话框的色板保持一致。
+ */
 private class SwatchIcon(private val color: Color?, private val selected: Boolean) : Icon {
 
-    private val size: Int get() = JBUIScale.scale(14)
+    private val size: Int get() = JBUIScale.scale(22)
 
     override fun getIconWidth(): Int = size
 
@@ -2171,53 +2176,26 @@ private class SwatchIcon(private val color: Color?, private val selected: Boolea
         val g2 = g.create() as Graphics2D
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            val d = size - JBUI.scale(3)
-            val left = x + JBUIScale.scale(1.5f)
-            val top = y + JBUIScale.scale(1.5f)
+            val diameter = size
+            if (selected) {
+                g2.color = JBColor.foreground()
+                g2.stroke = BasicStroke(2f)
+                g2.drawOval(x + 1, y + 1, diameter - 3, diameter - 3)
+            }
+            // 选中时实心圆缩小，留出底色间隙，形成“外环 + 实心圆”的标记
+            val inset = JBUIScale.scale(if (selected) 5 else 3)
+            val fillDiameter = diameter - inset * 2
             if (color == null) {
                 g2.color = UIUtil.getLabelDisabledForeground()
                 g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
-                g2.drawOval(left.toInt(), top.toInt(), d, d)
+                g2.drawOval(x + inset, y + inset, fillDiameter, fillDiameter)
             } else {
                 g2.color = color
-                g2.fillOval(left.toInt(), top.toInt(), d, d)
-                g2.color = Color(255, 255, 255, 60)
-                g2.fillOval(left.toInt() + 1, top.toInt() + 1, d / 2, d / 2)
-            }
-            if (selected) {
-                paintCheck(g2, left, top, d.toFloat(), color)
+                g2.fillOval(x + inset, y + inset, fillDiameter, fillDiameter)
             }
         } finally {
             g2.dispose()
         }
-    }
-
-    /** 对勾颜色按色块亮度取黑/白，浅色（琥珀、粉）上也能看清。 */
-    private fun paintCheck(g: Graphics2D, left: Float, top: Float, d: Float, fill: Color?) {
-        val checkColor = if (fill == null) {
-            UIUtil.getLabelForeground()
-        } else {
-            val luminance = 0.299 * fill.red + 0.587 * fill.green + 0.114 * fill.blue
-            if (luminance > 160) Color(0x1F2328) else Color.WHITE
-        }
-        g.color = checkColor
-        g.stroke = BasicStroke(JBUIScale.scale(1.5f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-        val cx = left + d / 2
-        val cy = top + d / 2
-        val one = d * 0.18f
-        g.drawPolyline(
-            intArrayOf(
-                (cx - one * 1.6f).toInt(),
-                (cx - one * 0.2f).toInt(),
-                (cx + one * 1.5f).toInt()
-            ),
-            intArrayOf(
-                (cy + one * 0.1f).toInt(),
-                (cy + one * 1.1f).toInt(),
-                (cy - one * 1.0f).toInt()
-            ),
-            3
-        )
     }
 }
 

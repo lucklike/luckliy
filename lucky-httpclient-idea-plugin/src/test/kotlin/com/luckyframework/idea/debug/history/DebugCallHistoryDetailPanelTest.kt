@@ -1,15 +1,20 @@
 package com.luckyframework.idea.debug.history
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.TestActionEvent
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.luckyframework.idea.debug.invoke.DebugLabelInput
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.awt.datatransfer.DataFlavor
+import java.awt.datatransfer.StringSelection
 
 /**
  * 详情代码页：Arguments/Result/Script 使用只读编辑器，带高亮文件类型与折叠。
@@ -269,6 +274,232 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun testBundleResultShowsStructuredItemsAndFileActions() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundleRecord())
+
+            // bundle 清单可还原时 Result 页切换到结构化条目视图
+            assertTrue(panel.resultShowsBundleForTest())
+            assertEquals("Bundle · 4 items (1 skipped) · 3 B", panel.bundleSummaryForTest())
+            assertEquals(
+                listOf(
+                    "#0  [0] · Binary · 3 B",
+                    "#1  report.pdf · File · 9 B",
+                    "#2  missing.txt · File · 4 B · missing",
+                    "#3  [3] · Skipped · item limit"
+                ),
+                panel.bundleItemLabelsForTest()
+            )
+            assertTrue(panel.bundleComboEnabledForTest())
+            assertEquals(0, panel.selectedBundleItemIndexForTest())
+
+            // Binary 条目只展示元信息并提示内容未入历史，没有可执行动作
+            val binary = panel.bundleDetailForTest().orEmpty()
+            assertTrue(binary.contains("#0  [0]"))
+            assertTrue(binary.contains("Type: Binary · Size: 3 B"))
+            assertTrue(binary.contains("Binary content is not stored in call history"))
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+
+            // 存在的 File 条目保留路径，可打开或定位
+            panel.selectBundleItemForTest(1)
+            assertEquals(1, panel.selectedBundleItemIndexForTest())
+            val existing = panel.bundleDetailForTest().orEmpty()
+            assertTrue(existing.contains("#1  report.pdf"))
+            assertTrue(existing.contains("Type: File · Size: 9 B · Exists"))
+            assertTrue(existing.contains("Path: /tmp/lucky/report.pdf"))
+            assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
+            assertEquals(listOf(true, true), panel.bundleItemActionEnabledForTest())
+
+            // 记录时已缺失的 File 条目：保留路径与缺失状态，动作置灰
+            panel.selectBundleItemForTest(2)
+            val missing = panel.bundleDetailForTest().orEmpty()
+            assertTrue(missing.contains("#2  missing.txt"))
+            assertTrue(missing.contains("Type: File · Size: 4 B · Missing"))
+            assertTrue(missing.contains("Path: /tmp/lucky/missing.txt"))
+            assertTrue(missing.contains("The file was missing when this call was recorded."))
+            assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
+            assertEquals(listOf(false, false), panel.bundleItemActionEnabledForTest())
+
+            // Skipped 条目展示跳过原因，没有动作；历史回放不可懒加载，引导重跑
+            panel.selectBundleItemForTest(3)
+            val skipped = panel.bundleDetailForTest().orEmpty()
+            assertTrue(skipped.contains("#3  [3]"))
+            assertTrue(skipped.contains("Type: Skipped · Reason: item limit"))
+            assertTrue(skipped.contains("Lazy loading is not available for history records"))
+            assertTrue(skipped.contains("Re-run the call to load it."))
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+        }
+    }
+
+    fun testEmptyBundleShowsEmptyState() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundleRecord().copy(resultText = "Bundle result: <empty>"))
+
+            assertTrue(panel.resultShowsBundleForTest())
+            assertEquals("Bundle · 0 items", panel.bundleSummaryForTest())
+            assertTrue(panel.bundleItemLabelsForTest().isEmpty())
+            assertEquals(-1, panel.selectedBundleItemIndexForTest())
+            assertFalse(panel.bundleComboEnabledForTest())
+            assertEquals("This bundle is empty.", panel.bundleDetailForTest())
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+        }
+    }
+
+    fun testUnrecognizedBundleDescriptionFallsBackToCodeEditor() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            // 旧格式或无法识别的 bundle 文本：不丢内容，退回只读代码页
+            panel.show(bundleRecord().copy(resultText = "legacy bundle output"))
+
+            assertFalse(panel.resultShowsBundleForTest())
+            assertNull(panel.bundleSummaryForTest())
+            assertTrue(panel.bundleItemLabelsForTest().isEmpty())
+            assertNull(panel.bundleDetailForTest())
+            assertEquals("PLAIN_TEXT", panel.fileTypeNameForTest("Result"))
+            assertEquals("legacy bundle output", panel.editorTextForTest("Result"))
+        }
+    }
+
+    fun testRegularResultAfterBundleShowsCodeEditorAgain() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundleRecord())
+            assertTrue(panel.resultShowsBundleForTest())
+
+            panel.show(record())
+            assertFalse(panel.resultShowsBundleForTest())
+            assertNull(panel.bundleSummaryForTest())
+            assertNull(panel.bundleDetailForTest())
+            assertEquals(-1, panel.selectedBundleItemIndexForTest())
+            assertFalse(panel.bundleHasRetainedStateForTest())
+            assertEquals("JSON", panel.fileTypeNameForTest("Result"))
+            assertTrue(panel.editorTextForTest("Result")!!.contains("\"data\""))
+        }
+    }
+
+    fun testRepeatedShowOfSameBundleRecordKeepsSelectedItem() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val record = bundleRecord()
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(record)
+            panel.selectBundleItemForTest(1)
+
+            // 同一条记录重复展示（服务刷新、主题切换）时保留选中条目
+            panel.show(record)
+            assertEquals(1, panel.selectedBundleItemIndexForTest())
+            assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
+            assertTrue(panel.bundleDetailForTest().orEmpty().contains("Path: /tmp/lucky/report.pdf"))
+        }
+    }
+
+    fun testBundleCopyCopiesRawSnapshot() {
+        val clipboard = CopyPasteManager.getInstance()
+        val previous = runCatching {
+            clipboard.getContents(DataFlavor.stringFlavor) as? String
+        }.getOrNull()
+        try {
+            val panel = DebugCallHistoryDetailPanel(project) {}
+            val record = bundleRecord()
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.show(record)
+                val action = panel.bundleCopyActionForTest()
+                assertNotNull(action)
+                val event = TestActionEvent.createTestEvent(action!!)
+                // 工具栏动作在 bundle 视图下应可用，触发后复制历史快照原文
+                action.update(event)
+                assertTrue(event.presentation.isEnabled)
+                action.actionPerformed(event)
+                assertEquals(
+                    record.resultText,
+                    clipboard.getContents(DataFlavor.stringFlavor) as? String
+                )
+            }
+        } finally {
+            // 平台 2024.1 的 setContents 不接受 null：原本有文本时恢复，避免污染后续用例
+            if (previous != null) {
+                clipboard.setContents(StringSelection(previous))
+            }
+        }
+    }
+
+    fun testSwitchingToAnotherBundleRecordResetsSelection() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundleRecord(id = 1))
+            panel.selectBundleItemForTest(1)
+            assertEquals(1, panel.selectedBundleItemIndexForTest())
+
+            // 不同 bundle 记录不复用上一条的选中项，回到第一项并重建动作
+            panel.show(bundleRecord(id = 2))
+            assertEquals(0, panel.selectedBundleItemIndexForTest())
+            assertTrue(panel.bundleDetailForTest().orEmpty().contains("#0  [0]"))
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+        }
+    }
+
+    fun testNonEmptyBundleToEmptyClearsActionsAndDetail() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundleRecord(id = 1))
+            panel.selectBundleItemForTest(1)
+            assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
+
+            panel.show(bundleRecord(id = 2, resultText = "Bundle result: <empty>"))
+            assertTrue(panel.resultShowsBundleForTest())
+            assertEquals("Bundle · 0 items", panel.bundleSummaryForTest())
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+            assertEquals("This bundle is empty.", panel.bundleDetailForTest())
+            assertEquals(-1, panel.selectedBundleItemIndexForTest())
+            assertFalse(panel.bundleComboEnabledForTest())
+        }
+    }
+
+    fun testTruncatedBundleSnapshotFallsBackToCodeEditor() {
+        val truncated = "Bundle result: 4 items (1 skipped)\n#0 binary [0] (3 bytes)"
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        ApplicationManager.getApplication().invokeAndWait {
+            // 截断快照无法完整还原：回退只读代码页，原文不丢
+            panel.show(bundleRecord(resultText = truncated))
+
+            assertFalse(panel.resultShowsBundleForTest())
+            assertNull(panel.bundleSummaryForTest())
+            assertFalse(panel.bundleHasRetainedStateForTest())
+            assertEquals("PLAIN_TEXT", panel.fileTypeNameForTest("Result"))
+            assertEquals(truncated, panel.editorTextForTest("Result"))
+        }
+    }
+
+    fun testLeavingBundleViewClearsBundleState() {
+        val panel = DebugCallHistoryDetailPanel(project) {}
+        val bundle = bundleRecord()
+        ApplicationManager.getApplication().invokeAndWait {
+            panel.show(bundle)
+            panel.selectBundleItemForTest(1)
+
+            // 切到普通记录：bundle 视图状态清空
+            panel.show(record())
+            assertFalse(panel.resultShowsBundleForTest())
+            assertFalse(panel.bundleHasRetainedStateForTest())
+            assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
+
+            // 回到原 bundle 记录：不再沿用离开前的选中项
+            panel.show(bundle)
+            assertTrue(panel.resultShowsBundleForTest())
+            assertEquals(0, panel.selectedBundleItemIndexForTest())
+
+            // 清空选中记录同样复位 bundle 形态与内部状态
+            panel.selectBundleItemForTest(2)
+            panel.show(null)
+            assertFalse(panel.resultShowsBundleForTest())
+            assertNull(panel.bundleSummaryForTest())
+            assertNull(panel.bundleDetailForTest())
+            assertEquals(-1, panel.selectedBundleItemIndexForTest())
+            assertFalse(panel.bundleHasRetainedStateForTest())
+        }
+    }
+
     private fun labelRecord(): DebugCallRecord = record().copy(
         argumentMode = DebugCallArgumentMode.LABEL,
         parameterTypes = listOf(
@@ -287,6 +518,16 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
             handler (com.luckyframework.httpclient.proxy.handle.ResultHandler) [JAVA]
             public class LuckyDebugArg1 { ... }
         """.trimIndent()
+    )
+
+    private fun bundleRecord(
+        id: Long = 1,
+        resultText: String = BUNDLE_TEXT
+    ): DebugCallRecord = record().copy(
+        id = id,
+        returnType = "java.util.List<byte[]>",
+        resultKind = "bundle",
+        resultText = resultText
     )
 
     private fun record(script: String? = "return result;"): DebugCallRecord = DebugCallRecord(
@@ -319,6 +560,15 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     )
 
     private companion object {
+        /** 典型 bundle 清单：Binary + 存在 File + 缺失 File + Skipped。 */
+        val BUNDLE_TEXT = """
+            Bundle result: 4 items (1 skipped)
+            #0 binary [0] (3 bytes)
+            #1 file /tmp/lucky/report.pdf (9 bytes)
+            #2 file /tmp/lucky/missing.txt (4 bytes, missing)
+            #3 skipped [3]: item limit
+        """.trimIndent()
+
         /** 紧凑 JSON：用于验证 Format 会重排成多行。 */
         const val COMPACT_JSON = """{"ok":true,"data":{"id":1}}"""
 

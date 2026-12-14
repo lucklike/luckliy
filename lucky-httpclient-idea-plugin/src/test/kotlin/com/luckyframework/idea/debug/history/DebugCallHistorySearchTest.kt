@@ -2,6 +2,7 @@ package com.luckyframework.idea.debug.history
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,6 +39,104 @@ class DebugCallHistorySearchTest {
         assertTrue(DebugCallHistorySearch.matches(record, "dbuserapi#getusers"))
         assertTrue(DebugCallHistorySearch.matches(record, "success"))
         assertTrue(DebugCallHistorySearch.matches(record, "140 ms"))
+    }
+
+    @Test
+    fun `duration shows method execution when prepare stage is significant`() {
+        val record = record().copy(elapsedMs = 1738, prepareMs = 1426, executeMs = 312)
+        val cell = DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
+
+        // 总耗时包含首次容器初始化；括号注明方法本身只花了 312 ms
+        assertEquals("1.7 s (exec 312 ms)", cell)
+        assertTrue(DebugCallHistorySearch.hasStageSplit(record))
+        // 阶段耗时文本同样参与过滤
+        assertTrue(DebugCallHistorySearch.matches(record, "exec 312"))
+        assertTrue(DebugCallHistorySearch.matches(record, "1738 ms"))
+    }
+
+    @Test
+    fun `duration stays single value when prepare stage is negligible or unknown`() {
+        // 普通调用：准备只有几毫秒，展开括号反而干扰阅读
+        val cheap = record().copy(elapsedMs = 140, prepareMs = 3, executeMs = 132)
+        assertEquals(
+            "140 ms",
+            DebugCallHistorySearch.cellText(cheap, DebugCallHistorySearch.COLUMN_DURATION)
+        )
+        assertFalse(DebugCallHistorySearch.hasStageSplit(cheap))
+
+        // 旧记录/旧 launcher 没有阶段数据
+        val legacy = record()
+        assertEquals(
+            "140 ms",
+            DebugCallHistorySearch.cellText(legacy, DebugCallHistorySearch.COLUMN_DURATION)
+        )
+        assertFalse(DebugCallHistorySearch.hasStageSplit(legacy))
+    }
+
+    @Test
+    fun `duration tooltip splits stages in occurrence order`() {
+        val split = record().copy(elapsedMs = 1738, prepareMs = 1426, executeMs = 312)
+        assertEquals(
+            "Prepare 1.4 s · Execute 312 ms · Total 1.7 s",
+            DebugCallHistorySearch.durationTooltip(split)
+        )
+
+        // 旧记录没有任何阶段数据时不给 tooltip 行，避免显示 -1
+        assertNull(DebugCallHistorySearch.durationTooltip(record()))
+        // 准备阶段失败时 executeMs 为 -1，只展示已测部分
+        assertEquals(
+            "Prepare 500 ms · Total 500 ms",
+            DebugCallHistorySearch.durationTooltip(
+                record().copy(elapsedMs = 500, prepareMs = 500, executeMs = -1)
+            )
+        )
+    }
+
+    @Test
+    fun `duration shows container startup before the call`() {
+        // 启动后自动执行的首次调用：1730ms 是方法执行，启动耗时单独列出
+        val record = record().copy(elapsedMs = 1730, startupMs = 12_400, prepareMs = 0, executeMs = 1717)
+        val cell = DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
+
+        assertEquals("1.7 s (startup 12.4 s)", cell)
+        assertTrue(DebugCallHistorySearch.hasStartup(record))
+        assertFalse(DebugCallHistorySearch.hasStageSplit(record))
+        assertTrue(DebugCallHistorySearch.matches(record, "startup 12.4"))
+    }
+
+    @Test
+    fun `duration combines startup and execution split`() {
+        val record = record().copy(elapsedMs = 1738, startupMs = 12_400, prepareMs = 1426, executeMs = 312)
+
+        assertEquals(
+            "1.7 s (startup 12.4 s · exec 312 ms)",
+            DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
+        )
+        assertEquals(
+            "Container startup 12.4 s · Prepare 1.4 s · Execute 312 ms · Total 1.7 s",
+            DebugCallHistorySearch.durationTooltip(record)
+        )
+    }
+
+    @Test
+    fun `startup under one second stays hidden`() {
+        val record = record().copy(elapsedMs = 140, startupMs = 900, prepareMs = 0, executeMs = 132)
+        assertEquals(
+            "140 ms",
+            DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
+        )
+    }
+
+    @Test
+    fun `duration still searchable by raw milliseconds after unit switch`() {
+        val record = record().copy(elapsedMs = 3395)
+        val cell = DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
+
+        assertEquals("3.4 s", cell)
+        // 列表显示 3.4 s 后，仍可按原始毫秒值或原始文本检索
+        assertTrue(DebugCallHistorySearch.matches(record, "3395"))
+        assertTrue(DebugCallHistorySearch.matches(record, "3395 ms"))
+        assertTrue(DebugCallHistorySearch.matches(record, "3.4 s"))
     }
 
     @Test

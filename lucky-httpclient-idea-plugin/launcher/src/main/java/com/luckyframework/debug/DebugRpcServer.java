@@ -13,7 +13,9 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,6 +42,9 @@ final class DebugRpcServer {
     private final DebugInvoker invoker;
     private final ExecutorService workers;
     private final Map<String, Future<?>> running = new ConcurrentHashMap<String, Future<?>>();
+    /** 结果会话：invoke 中未加载的集合条目按 resultId 保留，供 OP_BUNDLE_ITEM 懒加载。 */
+    private final Map<String, DebugResultSession> resultSessions =
+            new ConcurrentHashMap<String, DebugResultSession>();
 
     private ServerSocket serverSocket;
     private volatile Socket client;
@@ -97,6 +102,10 @@ final class DebugRpcServer {
             } catch (IOException ignored) {
             }
         }
+        for (DebugResultSession session : resultSessions.values()) {
+            session.close();
+        }
+        resultSessions.clear();
         workers.shutdownNow();
     }
 
@@ -188,9 +197,16 @@ final class DebugRpcServer {
             if (DebugProtocol.OP_INVOKE.equals(op)) {
                 return invoke(id, request);
             }
+            if (DebugProtocol.OP_BUNDLE_ITEM.equals(op)) {
+                return bundleItem(id, request);
+            }
             return frame(error(id, op, DebugProtocol.ERROR_INTERNAL, "未知操作: " + op, null));
         } catch (DebugException e) {
-            return frame(error(id, op, e.getCode(), e.getMessage(), e.getStack()));
+            ResponseFrame response = frame(error(id, op, e.getCode(), e.getMessage(), e.getStack()));
+            // 失败响应同样带上阶段耗时：准备阶段失败时只有 prepareMs，
+            // 执行阶段失败时两者都有，历史记录据此区分耗时构成
+            putTiming(response.header, e.getPrepareMs(), e.getExecuteMs(), -1L);
+            return response;
         } catch (Throwable e) {
             return frame(error(id, op, DebugProtocol.ERROR_INTERNAL,
                     DebugJson.messageOf(e), DebugJson.stackOf(e)));
@@ -205,6 +221,7 @@ final class DebugRpcServer {
         payload.put("mainClass", container.mainClass());
         payload.put("beanPresent", container.beanPresent());
         payload.put("jdkVersion", System.getProperty("java.version"));
+        payload.put("bundleMaxBytes", DebugProtocol.bundleMaxBytes());
         return ok(id, DebugProtocol.OP_HELLO, payload);
     }
 
@@ -227,8 +244,101 @@ final class DebugRpcServer {
                     : container.failureMessage();
             return frame(error(id, DebugProtocol.OP_INVOKE, code, message, container.failureStack()));
         }
-        DebugResultEncoder.EncodedResult result = invoker.invoke(request);
-        return new ResponseFrame(ok(id, DebugProtocol.OP_INVOKE, result.payload), result.body);
+        DebugInvoker.InvocationResult result = invoker.invoke(request);
+        List<DebugResultEncoder.BundleItem> lazyItems = result.encoded.lazyItems;
+        if (lazyItems != null && !lazyItems.isEmpty()) {
+            result.encoded.payload.put("resultId", registerResultSession(lazyItems));
+        }
+        ObjectNode header = ok(id, DebugProtocol.OP_INVOKE, result.encoded.payload);
+        putTiming(header, result.prepareMs, result.executeMs, result.encodeMs);
+        return new ResponseFrame(header, result.encoded.body);
+    }
+
+    /** 注册结果会话并返回 resultId；注册前清理过期会话与超出数量上限的旧会话。 */
+    private String registerResultSession(List<DebugResultEncoder.BundleItem> lazyItems) {
+        cleanupResultSessions();
+        String resultId = UUID.randomUUID().toString();
+        resultSessions.put(resultId, new DebugResultSession(lazyItems));
+        return resultId;
+    }
+
+    /** 清理过期会话；仍达到数量上限时从最旧的会话开始淘汰并释放未读流。 */
+    private void cleanupResultSessions() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, DebugResultSession> entry : resultSessions.entrySet()) {
+            DebugResultSession session = entry.getValue();
+            if (session.isExpired(now, DebugProtocol.RESULT_SESSION_TTL_MILLIS)
+                    && resultSessions.remove(entry.getKey(), session)) {
+                session.close();
+            }
+        }
+        while (resultSessions.size() >= DebugProtocol.MAX_RESULT_SESSIONS) {
+            String oldestId = null;
+            long oldestCreatedAt = Long.MAX_VALUE;
+            for (Map.Entry<String, DebugResultSession> entry : resultSessions.entrySet()) {
+                long createdAt = entry.getValue().createdAt();
+                if (createdAt < oldestCreatedAt) {
+                    oldestCreatedAt = createdAt;
+                    oldestId = entry.getKey();
+                }
+            }
+            if (oldestId == null) {
+                break;
+            }
+            DebugResultSession removed = resultSessions.remove(oldestId);
+            if (removed != null) {
+                removed.close();
+            }
+        }
+    }
+
+    /**
+     * OP_BUNDLE_ITEM：按 resultId + index 加载结果会话中保留的未传输条目。
+     * 成功时二进制内容放在帧体，payload 回传 index/name/size。
+     */
+    private ResponseFrame bundleItem(String id, JsonNode request) throws DebugException {
+        String resultId = DebugJson.text(request, "resultId", "");
+        int index = request.path("index").asInt(-1);
+        if (resultId.isEmpty() || index < 0) {
+            throw new DebugException(DebugProtocol.ERROR_ITEM_NOT_LOADABLE,
+                    "resultId/index 无效", null);
+        }
+        DebugResultSession session = resultSessions.get(resultId);
+        if (session == null) {
+            throw new DebugException(DebugProtocol.ERROR_RESULT_EXPIRED,
+                    "结果会话不存在或已过期", null);
+        }
+        if (session.isExpired(System.currentTimeMillis(), DebugProtocol.RESULT_SESSION_TTL_MILLIS)) {
+            if (resultSessions.remove(resultId, session)) {
+                session.close();
+            }
+            throw new DebugException(DebugProtocol.ERROR_RESULT_EXPIRED,
+                    "结果会话已过期", null);
+        }
+        String name = session.nameOf(index);
+        byte[] bytes = session.load(index, DebugProtocol.MAX_LAZY_ITEM_BYTES);
+        ObjectNode payload = DebugJson.object();
+        payload.put("index", index);
+        payload.put("name", name == null ? "[" + index + "]" : name);
+        payload.put("size", (long) bytes.length);
+        ObjectNode header = ok(id, DebugProtocol.OP_BUNDLE_ITEM, payload);
+        return new ResponseFrame(header, bytes.length == 0 ? null : bytes);
+    }
+
+    /**
+     * 写入阶段耗时；-1 表示该阶段未知（旧路径或未开始），不写字段，
+     * IDE 端缺省不展示拆分。
+     */
+    private void putTiming(ObjectNode header, long prepareMs, long executeMs, long encodeMs) {
+        if (prepareMs >= 0L) {
+            header.put("prepareMs", prepareMs);
+        }
+        if (executeMs >= 0L) {
+            header.put("executeMs", executeMs);
+        }
+        if (encodeMs >= 0L) {
+            header.put("encodeMs", encodeMs);
+        }
     }
 
     private ObjectNode cancel(String id, JsonNode request) {

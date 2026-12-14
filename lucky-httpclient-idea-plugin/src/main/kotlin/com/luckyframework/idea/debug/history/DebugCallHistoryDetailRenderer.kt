@@ -38,11 +38,12 @@ internal object DebugCallHistoryDetailRenderer {
             }
             append(escapeHtml(record.displayName))
                 .append("</div>")
-            // 状态胶囊 + 耗时 + 时间
+            // 状态胶囊 + 耗时 + 时间；准备阶段明显时耗时括号注明方法执行耗时
             append("<div style='margin-top:4px;'>")
             append(badge(record.status, statusBackground))
             append("<span style='color:$secondary;font-size:$META_SIZE;'>")
-                .append("&nbsp;&nbsp;").append(record.elapsedMs).append(" ms")
+                .append("&nbsp;&nbsp;")
+                .append(escapeHtml(DebugCallHistorySearch.formatDuration(record)))
                 .append("&nbsp;&nbsp;·&nbsp;&nbsp;")
                 .append(escapeHtml(DebugCallHistorySearch.formatTimestamp(record.timestampMillis)))
                 .append("</span></div>")
@@ -89,8 +90,9 @@ internal object DebugCallHistoryDetailRenderer {
             "</span></div>" +
             "<div style='font-size:$META_SIZE;'>" +
             "<span style='color:$statusColor;font-weight:bold;'>" + escapeHtml(record.status) +
-            "</span><span style='color:$secondary;'>&nbsp;&nbsp;" + record.elapsedMs +
-            " ms</span></div></html>"
+            "</span><span style='color:$secondary;'>&nbsp;&nbsp;" +
+            escapeHtml(DebugCallHistorySearch.formatDuration(record)) +
+            "</span></div></html>"
     }
 
     /**
@@ -143,7 +145,12 @@ internal object DebugCallHistoryDetailRenderer {
                 diff
             )
             appendCompareRow("Status", shown.map { it.status }, secondary, diff)
-            appendCompareRow("Duration", shown.map { "${it.elapsedMs} ms" }, secondary, diff)
+            appendCompareRow(
+                "Duration",
+                shown.map { DebugCallHistorySearch.formatDuration(it) },
+                secondary,
+                diff
+            )
             appendCompareRow("Request", shown.map { it.requestLabel }, secondary, diff)
             appendCompareRow("Module", shown.map { it.moduleName }, secondary, diff)
             appendCompareRow("Return type", shown.map { it.returnType.orEmpty() }, secondary, diff)

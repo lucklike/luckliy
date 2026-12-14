@@ -8,38 +8,50 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
-import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.ui.Messages
-import com.intellij.openapi.ui.popup.JBPopup
-import com.intellij.openapi.ui.popup.JBPopupFactory
-import com.intellij.ui.ColorChooser
-import com.intellij.ui.ColoredTreeCellRenderer
+import com.intellij.psi.PsiMethod
 import com.intellij.ui.JBColor
+import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleTextAttributes
-import com.intellij.ui.awt.RelativePoint
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.treeStructure.Tree
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.history.DebugCallHistoryTagDialog
+import com.luckyframework.idea.debug.history.DebugCallTag
 import com.luckyframework.idea.debug.history.DebugCallTagColors
+import com.luckyframework.idea.navigator.LuckyComment
+import com.luckyframework.idea.navigator.LuckyComponentNode
+import com.luckyframework.idea.navigator.LuckyItemNode
+import com.luckyframework.idea.navigator.LuckyNavigatorModelBuilder
+import com.luckyframework.idea.navigator.LuckyNavigatorPath
+import com.luckyframework.idea.navigator.LuckyRichLineRenderer
 import com.luckyframework.idea.spel.LuckyIcons
+import com.luckyframework.idea.spel.component.ComponentIconResolver
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
 import java.awt.Component
-import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.FontMetrics
+import java.awt.GradientPaint
 import java.awt.Graphics
 import java.awt.Graphics2D
-import java.awt.MouseInfo
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.awt.Point
 import java.awt.RenderingHints
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.Transferable
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
@@ -54,11 +66,15 @@ import javax.swing.JTree
 import javax.swing.ListCellRenderer
 import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
+import javax.swing.TransferHandler.TransferSupport
+import javax.swing.event.DocumentEvent
+import javax.swing.event.DocumentListener
 import javax.swing.event.TreeExpansionEvent
 import javax.swing.event.TreeExpansionListener
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
+import javax.swing.tree.TreeSelectionModel
 
 /** 收藏树右键菜单的动作位置；平台要求唯一，避免日志输出来源告警。 */
 private const val FAVORITES_POPUP_PLACE = "LuckyFavoritesTreePopup"
@@ -75,12 +91,13 @@ private val FAVORITE_DRAG_FLAVOR = DataFlavor(
     "Lucky favorite drag"
 )
 
-/** 一次收藏树内拖动的来源；收藏夹与接口二选一。 */
+/** 一次收藏树内拖动的来源；收藏夹与接口二选一，多选时携带全部选中项。 */
 private data class FavoriteDragPayload(
-    val folderId: String? = null,
-    val itemFolderId: String? = null,
-    val itemKey: String? = null
-)
+    val folderIds: List<String> = emptyList(),
+    val items: List<FavoriteItemRef> = emptyList()
+) {
+    val isEmpty: Boolean get() = folderIds.isEmpty() && items.isEmpty()
+}
 
 /**
  * 收藏页：把常用接口按自定义收藏夹分组。
@@ -134,6 +151,9 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /** 行渲染器；点击命中 path/注释热区时复用同一实例。 */
+    private val renderer = Renderer()
+
     /** 重建树期间抑制展开状态回写，避免恢复展开时覆盖持久化值。 */
     private var rebuilding = false
 
@@ -145,6 +165,39 @@ internal class LuckyFavoritesPanel(
     /** 拖动悬停的目标行；用于自绘落点描边。 */
     private var dropHighlightNode: DefaultMutableTreeNode? = null
 
+    /** 已展开的组件收藏（folderId:itemKey）；重建树后恢复展开并重新加载方法。 */
+    private val expandedComponents = HashSet<String>()
+
+    /** 已展开的 `${...}` 折叠组；与导航栏同一套交互，点击地址中的配置片段切换。 */
+    private val expandedFolds = HashSet<String>()
+
+    /** 已折叠的注释 key；重建树或订阅刷新后保持折叠状态。 */
+    private val collapsedComments = HashSet<String>()
+
+    /** 后台解析出的组件类（className → 导航详情）；组件行与接口行共用。 */
+    private val resolvedClasses = HashMap<String, FavoriteComponentDetails?>()
+
+    /** 正在后台解析的类；同一类只读取一次索引。 */
+    private val loadingClasses = HashSet<String>()
+
+    /** 接口行图标槽宽缓存；收藏数据变化时置空重算。 */
+    private var itemRowSlotsCache: ItemRowSlots? = null
+
+    private var itemRowSlotsFont: Font? = null
+
+    /**
+     * 带标签接口行的行首槽宽：[chipWidth] 是最长标记胶囊的宽度（含左右内边距），
+     * [iconWidth] 是带标签收藏项的最宽图标；两者共同决定标签行的文字起点，
+     * 无标签行不参与。
+     */
+    private data class ItemRowSlots(val chipWidth: Int, val iconWidth: Int)
+
+    /** 顶部搜索框：默认收起，点击放大镜图标后才展开并参与过滤。 */
+    private val searchField = SearchTextField().apply { isVisible = false }
+
+    /** 当前搜索词（已去首尾空白）；空串表示展示全部收藏。 */
+    private var query = ""
+
     /**
      * 服务可能在平台加载状态时从后台线程通知；重建树统一回到 EDT。
      *
@@ -152,16 +205,82 @@ internal class LuckyFavoritesPanel(
      */
     private val serviceListener: () -> Unit = { reloadFromService() }
 
-    private val newFolderButton = JButton("New Folder", AllIcons.General.Add).apply {
-        putClientProperty("JButton.buttonType", "toolbar")
-        toolTipText = "Create a favorite folder"
-        addActionListener { createFolder() }
+    // 只显示图标：名称改由 tooltip 说明；不绘制按钮边框与背景，按钮宽度收紧到图标本身
+    // 加号落在当前选中的收藏夹内，没有选中收藏夹时建在根级
+    private val newFolderButton = JButton(AllIcons.General.Add).apply {
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(16, 16)
+        toolTipText = "New Folder"
+        addActionListener { createFolder(parent = selectedFolder()) }
     }
 
-    private val toolbar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2))).apply {
+    /** 删除选中的收藏夹/移除收藏项；没有可删除的选中行时保持禁用。 */
+    private val deleteButton = JButton(AllIcons.General.Remove).apply {
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(16, 16)
+        isEnabled = false
+        toolTipText = "Delete Folder or Remove Favorite"
+        addActionListener { deleteSelection() }
+    }
+
+    /** 放大镜：点击后才展开搜索框，默认不占用工具栏宽度。 */
+    private val searchButton = JButton(AllIcons.Actions.Search).apply {
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(16, 16)
+        toolTipText = "Search Favorites"
+        addActionListener { expandSearch() }
+    }
+
+    /**
+     * 工具栏图标组：+、-、搜索。
+     *
+     * 用 GridBagLayout 让按钮在工具栏高度内垂直居中：搜索框展开后工具栏
+     * 会被输入框撑高，FlowLayout 会把图标留在顶部，导致与输入框错位。
+     * 按钮间距保持平台工具窗的图标间隙。
+     */
+    private val iconBar = JPanel(GridBagLayout()).apply {
+        isOpaque = false
+        // 与平台工具栏一致：左侧留出 8px 边距，加号不再贴边
+        border = JBUI.Borders.emptyLeft(JBUI.scale(8))
+        val constraints = GridBagConstraints().apply {
+            gridx = GridBagConstraints.RELATIVE
+            gridy = 0
+            anchor = GridBagConstraints.WEST
+            weighty = 1.0
+            insets = JBUI.insets(0, 0, 0, JBUI.scale(6))
+        }
+        add(newFolderButton, constraints)
+        add(deleteButton, constraints)
+        add(searchButton, constraints)
+    }
+
+    /** 搜索框容器：展开后占满图标组右侧的剩余宽度。 */
+    private val searchArea = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        border = JBUI.Borders.emptyRight(4)
+        add(searchField, BorderLayout.CENTER)
+    }
+
+    private val toolbar = JPanel(BorderLayout()).apply {
         isOpaque = false
         border = JBUI.Borders.emptyBottom(2)
-        add(newFolderButton)
+        add(iconBar, BorderLayout.WEST)
+        add(searchArea, BorderLayout.CENTER)
     }
 
     val component: JComponent = JPanel(BorderLayout()).apply {
@@ -174,9 +293,46 @@ internal class LuckyFavoritesPanel(
         tree.showsRootHandles = true
         // 双击语义由面板自己处理：接口打开调试页，收藏夹展开/折叠
         tree.toggleClickCount = 0
-        tree.cellRenderer = Renderer()
+        tree.cellRenderer = renderer
         tree.background = UIUtil.getPanelBackground()
+        searchField.textEditor.emptyText.text =
+            "Search favorites by name, comment, tag, or folder color/icon"
+        searchField.toolTipText =
+            "Filter favorites by API/component/folder name, comment, tag, folder color, or icon"
+        // Esc 直接收回放大镜图标并清空过滤
+        searchField.textEditor.addKeyListener(
+            object : KeyAdapter() {
+                override fun keyPressed(event: KeyEvent) {
+                    if (event.keyCode == KeyEvent.VK_ESCAPE) {
+                        collapseSearch()
+                    }
+                }
+            }
+        )
+        // 空搜索框失焦时收回成图标；输入了搜索词则保持展开，过滤结果继续可见
+        searchField.textEditor.addFocusListener(
+            object : FocusAdapter() {
+                override fun focusLost(event: FocusEvent) {
+                    if (query.isEmpty()) {
+                        collapseSearch()
+                    }
+                }
+            }
+        )
+        searchField.addDocumentListener(
+            object : DocumentListener {
+                override fun insertUpdate(event: DocumentEvent) = updateQuery()
+
+                override fun removeUpdate(event: DocumentEvent) = updateQuery()
+
+                override fun changedUpdate(event: DocumentEvent) = Unit
+            }
+        )
         // 拖动只做移动：收藏夹可拖入其它收藏夹，接口可拖入收藏夹/调整位置
+        // 支持 Ctrl/Shift 多选，选中多项后一次拖动整组移动
+        tree.selectionModel.selectionMode = TreeSelectionModel.DISCONTIGUOUS_TREE_SELECTION
+        // 选中行变化时同步工具栏按钮的可用状态与提示
+        tree.addTreeSelectionListener { syncToolbarState() }
         tree.dragEnabled = true
         tree.dropMode = DropMode.ON
         tree.transferHandler = FavoriteTransferHandler()
@@ -184,9 +340,16 @@ internal class LuckyFavoritesPanel(
         installKeyboardHandler()
         tree.addTreeExpansionListener(
             object : TreeExpansionListener {
-                override fun treeExpanded(event: TreeExpansionEvent) = persistExpanded(event, true)
+                override fun treeExpanded(event: TreeExpansionEvent) {
+                    persistExpanded(event, true)
+                    trackComponentExpanded(event, true)
+                    loadComponentMethods(event.path)
+                }
 
-                override fun treeCollapsed(event: TreeExpansionEvent) = persistExpanded(event, false)
+                override fun treeCollapsed(event: TreeExpansionEvent) {
+                    persistExpanded(event, false)
+                    trackComponentExpanded(event, false)
+                }
             }
         )
         service.addListener(serviceListener)
@@ -200,7 +363,12 @@ internal class LuckyFavoritesPanel(
     }
 
     /** 当前选中的接口；选中的是收藏夹或空提示时返回 null。 */
-    fun selectedFavorite(): LuckyFavoriteItem? = (selectedData() as? ItemNode)?.item
+    fun selectedFavorite(): LuckyFavoriteItem? = when (val data = selectedData()) {
+        is ItemNode -> data.item
+        // 组件展开后的方法行同样响应标题栏 Jump to Source
+        is ComponentMethodNode -> data.favorite
+        else -> null
+    }
 
     /** 标题栏 Jump to Source：跳转到当前选中接口的源码。 */
     fun jumpToSourceSelected() {
@@ -209,6 +377,11 @@ internal class LuckyFavoritesPanel(
 
     /** 新增收藏后定位到对应收藏夹/接口，给用户明确的落点。 */
     fun revealItem(folderId: String, itemKey: String?) {
+        // 先清搜索词再整体刷新：新增/移动的目标行不能被当前过滤隐藏
+        if (query.isNotEmpty()) {
+            query = ""
+            searchField.text = ""
+        }
         reload()
         val folderNode = allFolderNodes().firstOrNull {
             (it.userObject as? FolderNode)?.folder?.id == folderId
@@ -259,6 +432,51 @@ internal class LuckyFavoritesPanel(
         if (disposed) {
             return
         }
+        // 收藏数据变化会影响行首槽宽（最长标签、最宽方法图标），需要重算
+        itemRowSlotsCache = null
+        // 类声明可能已变化（重命名、注解修改）：重建后重新解析导航详情
+        resolvedClasses.clear()
+        refreshTree()
+    }
+
+    /** 搜索词变化：按当前查询重建树；已解析的组件详情直接复用。 */
+    private fun updateQuery() {
+        if (disposed) {
+            return
+        }
+        val next = searchField.text.trim()
+        if (next == query) {
+            return
+        }
+        query = next
+        refreshTree()
+    }
+
+    /**
+     * 重建收藏树并补齐导航详情。
+     *
+     * 数据变化（[reload]）会先清空解析结果；搜索词变化保留已解析结果，
+     * 只对尚未解析的类发起解析：搜索态解析整个收藏夹（注释匹配需要），
+     * 无搜索时解析当前可见行。
+     */
+    private fun refreshTree() {
+        rebuildTree()
+        applyResolvedRows()
+        restoreComponentExpansion()
+        resolveFavoriteRows()
+        // 重建会恢复选中态，工具栏按钮跟随恢复后的选中行
+        syncToolbarState()
+    }
+
+    /**
+     * 按当前搜索词重建树。
+     *
+     * 文件夹自身命中（名称、颜色、图标）时展示整个文件夹；接口命中（名称、
+     * 组件名、路径、签名、标签或注释）时只保留命中的接口，并保留其祖先收藏夹。
+     * 搜索态展开全部收藏夹，命中的接口立即可见；命中组件内部方法的组件
+     * 收藏行也自动展开，与导航栏一致。
+     */
+    private fun rebuildTree() {
         val selected = selectedKey()
         rebuilding = true
         try {
@@ -267,19 +485,75 @@ internal class LuckyFavoritesPanel(
             if (folders.isEmpty()) {
                 root.add(DefaultMutableTreeNode(EmptyNode))
             } else {
-                folders.forEach { addFolderNode(root, it) }
+                var matched = false
+                folders.forEach { folder ->
+                    if (addFilteredFolderNode(root, folder)) {
+                        matched = true
+                    }
+                }
+                if (!matched) {
+                    root.add(DefaultMutableTreeNode(MessageNode("No favorites match \"$query\"")))
+                }
             }
             model.reload()
             allFolderNodes().forEach { node ->
                 val folder = (node.userObject as? FolderNode)?.folder ?: return@forEach
-                if (folder.expanded && node.childCount > 0) {
+                // 搜索时展开全部收藏夹；重建期间的展开不写回持久化状态
+                if ((query.isNotEmpty() || folder.expanded) && node.childCount > 0) {
                     tree.expandPath(TreePath(node.path))
+                }
+            }
+            // 组件内部方法命中时自动展开组件行；命中原因（方法名/注释）因此可见。
+            // 展开发生在重建期间，不会记录为用户手动展开状态
+            if (query.isNotEmpty()) {
+                forEachItemNode { node, data ->
+                    val details = resolvedClasses[data.item.className] ?: return@forEachItemNode
+                    if (data.item.isComponent && FavoriteSearch.matchesComponentMethod(details, query)) {
+                        tree.expandPath(TreePath(node.path))
+                    }
                 }
             }
             restoreSelection(selected)
         } finally {
             rebuilding = false
         }
+    }
+
+    /**
+     * 添加一个收藏夹节点，返回该收藏夹是否有可见内容。
+     *
+     * 文件夹自身命中后整棵子树原样展示；否则只保留命中的子收藏夹与接口。
+     */
+    private fun addFilteredFolderNode(
+        parent: DefaultMutableTreeNode,
+        folder: LuckyFavoriteFolder,
+        includeAll: Boolean = false
+    ): Boolean {
+        val selfMatched = includeAll || FavoriteSearch.matchesFolder(folder, query)
+        val folderNode = DefaultMutableTreeNode(FolderNode(folder))
+        folder.folders.forEach { child ->
+            addFilteredFolderNode(folderNode, child, selfMatched)
+        }
+        folder.items.forEach { item ->
+            if (selfMatched || FavoriteSearch.matchesItem(item, resolvedClasses[item.className], query)) {
+                folderNode.add(newItemNode(folder.id, item))
+            }
+        }
+        // 文件夹自身命中时即使为空也保留，便于直接看到并编辑该收藏夹
+        if (selfMatched || folderNode.childCount > 0) {
+            parent.add(folderNode)
+            return true
+        }
+        return false
+    }
+
+    /** 收藏项节点；组件收藏先放方法加载占位，展开时再填充。 */
+    private fun newItemNode(folderId: String, item: LuckyFavoriteItem): DefaultMutableTreeNode {
+        val itemNode = DefaultMutableTreeNode(ItemNode(folderId, item))
+        if (item.isComponent) {
+            itemNode.add(DefaultMutableTreeNode(MethodsLoadingNode))
+        }
+        return itemNode
     }
 
     /** 根级收藏夹节点；测试与“没有收藏夹”判断使用。 */
@@ -302,20 +576,13 @@ internal class LuckyFavoritesPanel(
         return result
     }
 
-    /** 按“子收藏夹在前、接口在后”的固定顺序填充节点。 */
-    private fun addFolderNode(parent: DefaultMutableTreeNode, folder: LuckyFavoriteFolder) {
-        val folderNode = DefaultMutableTreeNode(FolderNode(folder))
-        folder.folders.forEach { addFolderNode(folderNode, it) }
-        folder.items.forEach { item ->
-            folderNode.add(DefaultMutableTreeNode(ItemNode(folder.id, item)))
-        }
-        parent.add(folderNode)
-    }
-
     private fun selectedNode(): DefaultMutableTreeNode? =
         tree.selectionPath?.lastPathComponent as? DefaultMutableTreeNode
 
     private fun selectedData(): FavoriteNode? = selectedNode()?.userObject as? FavoriteNode
+
+    /** 当前选中的收藏夹；选中接口或提示行时返回 null（新建落回根级）。 */
+    private fun selectedFolder(): LuckyFavoriteFolder? = (selectedData() as? FolderNode)?.folder
 
     private fun selectedKey(): String? = selectedNode()?.let(::keyOf)
 
@@ -324,6 +591,22 @@ internal class LuckyFavoritesPanel(
         is ItemNode -> "item:${data.folderId}:${data.item.key}"
         else -> null
     }
+
+    /** 收藏项行首图标：组件用组件图标，接口用 HTTP 方法图标。 */
+    private fun itemIconOf(item: LuckyFavoriteItem): Icon =
+        if (item.isComponent) {
+            ComponentIconResolver.icon() ?: AllIcons.Nodes.Class
+        } else {
+            LuckyIcons.httpMethod(item.httpMethod) ?: AllIcons.Nodes.Method
+        }
+
+    /** 方法行图标：非 HTTP 方法用平台方法图标，HTTP 方法用请求方法图标（与导航栏一致）。 */
+    private fun methodIconOf(api: LuckyItemNode.Api): Icon =
+        if (api.signature != null) {
+            AllIcons.Nodes.Method
+        } else {
+            LuckyIcons.httpMethod(api.httpMethod) ?: AllIcons.Nodes.Method
+        }
 
     private fun restoreSelection(key: String?) {
         if (key == null) {
@@ -359,6 +642,228 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /**
+     * 组件收藏展开：把后台解析出的接口方法填充为子行。
+     *
+     * 导航节点来自 [resolveFavoriteRows] 的统一后台解析，这里只做 EDT 上的
+     * 节点填充；解析尚未完成时直接返回，完成后 [applyResolvedRows] 会回填
+     * 已展开的行。
+     */
+    private fun loadComponentMethods(path: TreePath) {
+        if (disposed || rebuilding) {
+            return
+        }
+        val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return
+        val data = node.userObject as? ItemNode ?: return
+        if (!data.item.isComponent) {
+            return
+        }
+        // 只有占位行需要填充；已加载的方法列表在折叠后保留，再次展开不再读取 PSI
+        val placeholder = node.getChildAt(0) as? DefaultMutableTreeNode ?: return
+        if (placeholder.userObject !== MethodsLoadingNode) {
+            return
+        }
+        if (!resolvedClasses.containsKey(data.item.className)) {
+            return
+        }
+        populateComponentMethods(node, data)
+    }
+
+    /** 用解析结果填充组件收藏的方法子行；类无法解析时显示提示行。 */
+    private fun populateComponentMethods(node: DefaultMutableTreeNode, data: ItemNode) {
+        val component = data.component
+        if (component == null) {
+            val expanded = tree.isExpanded(TreePath(node.path))
+            node.removeAllChildren()
+            node.add(DefaultMutableTreeNode(MessageNode("Cannot load this component.")))
+            model.nodeStructureChanged(node)
+            if (expanded) {
+                tree.expandPath(TreePath(node.path))
+            }
+            return
+        }
+        val methods = resolvedClasses[data.item.className]?.methods.orEmpty()
+        val expanded = tree.isExpanded(TreePath(node.path))
+        node.removeAllChildren()
+        if (methods.isEmpty()) {
+            node.add(DefaultMutableTreeNode(MessageNode("No APIs found")))
+        } else {
+            methods.forEach { method ->
+                node.add(
+                    DefaultMutableTreeNode(
+                        ComponentMethodNode(method.api, methodFavorite(method, data.item))
+                    )
+                )
+            }
+        }
+        model.nodeStructureChanged(node)
+        // 填充期间用户折叠了行时不强行重新展开
+        if (expanded) {
+            tree.expandPath(TreePath(node.path))
+        }
+    }
+
+    /**
+     * 重建树后统一解析收藏项对应的导航详情。
+     *
+     * 组件收藏需要 baseUrl 与类注释、接口收藏需要富文本 path 与方法注释，
+     * 这些信息只能从导航建模取；解析在后台 ReadAction 中按类去重执行，
+     * 结果回到 EDT 后按 className 回填当前树中的行。
+     */
+    private fun resolveFavoriteRows() {
+        if (disposed) {
+            return
+        }
+        val pending = LinkedHashSet<String>()
+        // 搜索需要匹配注释：解析收藏夹里的全部类，而不只是过滤后可见的行；
+        // 无搜索时按当前树解析，被隐藏的类等真正展示时再解析
+        val items = if (query.isEmpty()) {
+            val visible = ArrayList<LuckyFavoriteItem>()
+            forEachItemNode { _, data -> visible += data.item }
+            visible
+        } else {
+            allFavoriteItems(service.folders())
+        }
+        items.forEach { item ->
+            val className = item.className
+            if (className.isNotBlank() &&
+                !resolvedClasses.containsKey(className) &&
+                loadingClasses.add(className)
+            ) {
+                pending += className
+            }
+        }
+        if (pending.isEmpty()) {
+            applyResolvedRows()
+            return
+        }
+        ReadAction.nonBlocking<Map<String, FavoriteComponentDetails?>> {
+            pending.associateWith { className ->
+                runCatching { resolveFavoriteComponent(project, className) }
+                    .onFailure {
+                        // 取消信号必须继续向上传播，不能当成解析失败吞掉
+                        if (it is ProcessCanceledException) {
+                            throw it
+                        }
+                    }
+                    .getOrNull()
+            }
+        }.finishOnUiThread(ModalityState.nonModal()) { details ->
+            loadingClasses.removeAll(pending)
+            details.forEach { (className, detail) -> resolvedClasses[className] = detail }
+            // 注释只能从导航详情里读到：搜索态下解析完成要重新过滤一次，
+            // 只有注释命中的收藏项才会出现（此时候选集已全部解析过，不会循环）
+            if (query.isNotEmpty() && !disposed) {
+                refreshTree()
+            } else {
+                applyResolvedRows()
+            }
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 把解析结果回填到当前树中的组件行、接口行与展开中的方法子行。 */
+    private fun applyResolvedRows() {
+        if (disposed) {
+            return
+        }
+        forEachItemNode { node, data ->
+            val details = resolvedClasses[data.item.className]
+            if (data.item.isComponent) {
+                if (details == null) {
+                    return@forEachItemNode
+                }
+                data.component = details.component
+                model.nodeChanged(node)
+                // 已展开的行直接填充方法；未展开的行保留占位，展开时再填充
+                val path = TreePath(node.path)
+                if (tree.isExpanded(path)) {
+                    val placeholder = node.getChildAt(0) as? DefaultMutableTreeNode
+                    if (placeholder?.userObject === MethodsLoadingNode) {
+                        populateComponentMethods(node, data)
+                    }
+                }
+            } else {
+                val method = details?.methodOf(data.item)
+                if (method != null && data.method !== method) {
+                    data.method = method
+                    model.nodeChanged(node)
+                }
+            }
+        }
+    }
+
+    /** 遍历所有收藏项节点（含子收藏夹下的收藏项）。 */
+    private fun forEachItemNode(action: (DefaultMutableTreeNode, ItemNode) -> Unit) {
+        fun collect(parent: DefaultMutableTreeNode) {
+            for (index in 0 until parent.childCount) {
+                val child = parent.getChildAt(index) as? DefaultMutableTreeNode ?: continue
+                val data = child.userObject
+                if (data is ItemNode) {
+                    action(child, data)
+                } else {
+                    collect(child)
+                }
+            }
+        }
+        collect(root)
+    }
+
+    /** 方法子行的收藏项：与普通接口收藏完全同构，双击与跳转复用同一套反查。 */
+    private fun methodFavorite(
+        method: FavoriteComponentMethod,
+        component: LuckyFavoriteItem
+    ): LuckyFavoriteItem = LuckyFavoriteItem(
+        className = component.className,
+        methodName = method.api.name,
+        parameterTypes = method.parameterTypes,
+        moduleName = component.moduleName,
+        componentTitle = component.componentTitle,
+        httpMethod = method.api.httpMethod,
+        path = method.api.subtitle,
+        signature = method.api.signature,
+        addedAt = component.addedAt
+    )
+
+    /** 方法子行：HTTP 方法打开调试页，非 HTTP 方法直接跳转源码。 */
+    private fun openMethodNode(node: ComponentMethodNode) {
+        if (node.favorite.httpMethod != null) {
+            onOpenItem(node.favorite)
+        } else {
+            onJumpToSource(node.favorite)
+        }
+    }
+
+    /** 记录组件收藏行的展开状态；重建树期间的事件不代表用户操作，忽略。 */
+    private fun trackComponentExpanded(event: TreeExpansionEvent, expanded: Boolean) {
+        if (rebuilding || disposed) {
+            return
+        }
+        val data = (event.path.lastPathComponent as? DefaultMutableTreeNode)?.userObject
+        val item = (data as? ItemNode)?.takeIf { it.item.isComponent } ?: return
+        val key = "${item.folderId}:${item.item.key}"
+        if (expanded) {
+            expandedComponents += key
+        } else {
+            expandedComponents -= key
+        }
+    }
+
+    /** 重建后恢复组件收藏的展开状态；不存在的收藏夹/收藏项自动丢弃。 */
+    private fun restoreComponentExpansion() {
+        if (disposed || expandedComponents.isEmpty()) {
+            return
+        }
+        val keys = expandedComponents.toList()
+        for (key in keys) {
+            val node = findNode("item:$key")
+            if (node == null) {
+                expandedComponents -= key
+                continue
+            }
+            tree.expandPath(TreePath(node.path))
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // 交互
     // ---------------------------------------------------------------------------------------------
@@ -371,12 +876,26 @@ internal class LuckyFavoritesPanel(
                 override fun mouseReleased(event: MouseEvent) = maybeShowPopup(event)
 
                 override fun mouseClicked(event: MouseEvent) {
-                    if (!SwingUtilities.isLeftMouseButton(event) || event.clickCount != 2) {
+                    if (!SwingUtilities.isLeftMouseButton(event)) {
                         return
                     }
                     val node = nodeAt(event.point) ?: return
+                    // 行内富文本热区优先：注释预览与 `${...}` 折叠片段单击切换
+                    if (handleRichTextClick(node, event)) {
+                        return
+                    }
+                    if (event.clickCount != 2) {
+                        return
+                    }
                     when (val data = node.userObject) {
-                        is ItemNode -> onOpenItem(data.item)
+                        // 组件收藏没有调试页，双击直接跳转组件源码
+                        is ItemNode -> if (data.item.isComponent) {
+                            onJumpToSource(data.item)
+                        } else {
+                            onOpenItem(data.item)
+                        }
+
+                        is ComponentMethodNode -> openMethodNode(data)
                         is FolderNode -> toggleExpanded(node)
                         else -> Unit
                     }
@@ -400,12 +919,60 @@ internal class LuckyFavoritesPanel(
         )
     }
 
+    /**
+     * 工具栏按钮跟随选中行：
+     *
+     * - 加号：选中收藏夹时在该文件夹内新建子收藏夹，否则建在根级；
+     * - 减号：选中收藏夹可删除，选中接口/组件收藏可移除，其它行不可用。
+     */
+    private fun syncToolbarState() {
+        val data = selectedData()
+        newFolderButton.toolTipText = if (data is FolderNode) {
+            "New Subfolder in \"${data.folder.name}\""
+        } else {
+            "New Folder"
+        }
+        deleteButton.isEnabled = data is FolderNode || data is ItemNode
+        deleteButton.toolTipText = when (data) {
+            is FolderNode -> "Delete Folder"
+            is ItemNode -> if (data.item.isComponent) "Remove Component" else "Remove API"
+            else -> "Delete Folder or Remove Favorite"
+        }
+    }
+
+    /** 点击放大镜：隐藏图标、展开输入框并聚焦。 */
+    private fun expandSearch() {
+        if (searchField.isVisible) {
+            return
+        }
+        searchButton.isVisible = false
+        searchField.isVisible = true
+        iconBar.revalidate()
+        searchArea.revalidate()
+        searchArea.repaint()
+        // 展开发生在按钮点击中，等布局完成后再聚焦输入框
+        SwingUtilities.invokeLater { if (!disposed) searchField.requestFocusInWindow() }
+    }
+
+    /** 收起搜索：清空搜索词并恢复成放大镜图标。 */
+    private fun collapseSearch() {
+        if (!searchField.isVisible) {
+            return
+        }
+        searchField.text = ""
+        searchField.isVisible = false
+        searchButton.isVisible = true
+        iconBar.revalidate()
+        searchArea.revalidate()
+        searchArea.repaint()
+    }
+
     // ---------------------------------------------------------------------------------------------
     // 拖动移动
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * 树内拖动：按住收藏夹/接口拖到目标行。
+     * 树内拖动：按住收藏夹/接口拖到目标行，支持 Ctrl/Shift 多选后整组移动。
      *
      * - 收藏夹 → 收藏夹内容（成为子收藏夹）；拖到空白处移回根级；
      * - 接口 → 收藏夹内容；拖到接口上时插入到该接口的位置，可跨收藏夹或排序。
@@ -417,16 +984,7 @@ internal class LuckyFavoritesPanel(
         override fun getSourceActions(component: JComponent?): Int = MOVE
 
         override fun createTransferable(component: JComponent?): Transferable? {
-            val node = selectedNode() ?: return null
-            val payload = when (val data = node.userObject) {
-                is FolderNode -> FavoriteDragPayload(folderId = data.folder.id)
-                is ItemNode -> FavoriteDragPayload(
-                    itemFolderId = data.folderId,
-                    itemKey = data.item.key
-                )
-
-                else -> return null
-            }
+            val payload = buildDragPayload() ?: return null
             dragPayload = payload
             return object : Transferable {
                 override fun getTransferDataFlavors(): Array<DataFlavor> =
@@ -444,14 +1002,20 @@ internal class LuckyFavoritesPanel(
                 return false
             }
             val payload = dragPayload ?: return false
-            val target = (support.dropLocation as? JTree.DropLocation)
-                ?.path?.lastPathComponent as? DefaultMutableTreeNode
-            val folderId = payload.folderId
-            val valid = if (folderId != null) {
-                // 收藏夹不能拖进自身或后代
-                target == null || !isSameOrDescendant(target, folderId)
-            } else {
-                target?.userObject is FolderNode || target?.userObject is ItemNode
+            val target = dropTarget(support)
+            val valid = when {
+                // 收藏夹不能拖进自身或后代；多选时只要有一个可移动就允许；
+                // 拖到空白处视为移回根级，组件展开出的方法行不能作为落点
+                payload.folderIds.isNotEmpty() ->
+                    (target == null || target.userObject is FolderNode || target.userObject is ItemNode) &&
+                        payload.folderIds.any { folderId ->
+                            target == null || !isSameOrDescendant(target, folderId)
+                        }
+
+                payload.items.isNotEmpty() ->
+                    target?.userObject is FolderNode || target?.userObject is ItemNode
+
+                else -> false
             }
             updateDropHighlight(if (valid) target else null)
             return valid
@@ -459,13 +1023,11 @@ internal class LuckyFavoritesPanel(
 
         override fun importData(support: TransferSupport): Boolean {
             val payload = dragPayload ?: return false
-            val target = (support.dropLocation as? JTree.DropLocation)
-                ?.path?.lastPathComponent as? DefaultMutableTreeNode
-            val folderId = payload.folderId
-            val moved = if (folderId != null) {
-                dropFolder(folderId, target)
+            val target = dropTarget(support)
+            val moved = if (payload.folderIds.isNotEmpty()) {
+                dropFolders(payload.folderIds, target)
             } else {
-                dropItem(payload, target)
+                dropItems(payload.items, target)
             }
             dragPayload = null
             updateDropHighlight(null)
@@ -478,6 +1040,49 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /** 从当前选中项构建拖动载荷；以主选中项的类型为准，只移动同类型节点。 */
+    private fun buildDragPayload(): FavoriteDragPayload? {
+        val lead = selectedNode() ?: return null
+        val nodes = tree.selectionPaths.orEmpty()
+            .mapNotNull { it.lastPathComponent as? DefaultMutableTreeNode }
+        val payload = when (lead.userObject) {
+            is FolderNode -> FavoriteDragPayload(folderIds = outerFolderIds(nodes))
+            is ItemNode -> FavoriteDragPayload(
+                items = nodes.mapNotNull { node ->
+                    (node.userObject as? ItemNode)?.let {
+                        FavoriteItemRef(it.folderId, it.item.key)
+                    }
+                }.distinctBy { it.folderId to it.itemKey }
+            )
+
+            else -> return null
+        }
+        return payload.takeUnless { it.isEmpty }
+    }
+
+    /** 多选收藏夹时去掉被另一个选中收藏夹包含的后代，父收藏夹移动时会带着它们。 */
+    private fun outerFolderIds(nodes: List<DefaultMutableTreeNode>): List<String> {
+        val folderNodes = nodes.filter { it.userObject is FolderNode }
+        val selectedIds = folderNodes
+            .mapNotNull { (it.userObject as? FolderNode)?.folder?.id }
+            .toSet()
+        return folderNodes.mapNotNull { node ->
+            var parent = node.parent as? DefaultMutableTreeNode
+            while (parent != null) {
+                val data = parent.userObject
+                if (data is FolderNode && data.folder.id in selectedIds) {
+                    return@mapNotNull null
+                }
+                parent = parent.parent as? DefaultMutableTreeNode
+            }
+            (node.userObject as? FolderNode)?.folder?.id
+        }
+    }
+
+    private fun dropTarget(support: TransferSupport): DefaultMutableTreeNode? =
+        (support.dropLocation as? JTree.DropLocation)
+            ?.path?.lastPathComponent as? DefaultMutableTreeNode
+
     private fun updateDropHighlight(target: DefaultMutableTreeNode?) {
         if (dropHighlightNode === target) {
             return
@@ -486,61 +1091,47 @@ internal class LuckyFavoritesPanel(
         tree.repaint()
     }
 
-    private fun dropFolder(folderId: String, target: DefaultMutableTreeNode?): Boolean {
-        if (target == null) {
-            val moved = service.moveFolder(folderId, null)
-            if (moved) {
-                revealItem(folderId, null)
-            }
-            return moved
-        }
-        if (isSameOrDescendant(target, folderId)) {
-            return false
-        }
-        val parentId = when (val data = target.userObject) {
+    /** 批量移动收藏夹；拖进自身/后代的无效项跳过。 */
+    private fun dropFolders(folderIds: List<String>, target: DefaultMutableTreeNode?): Boolean {
+        val parentId = when (val data = target?.userObject) {
+            null -> null
             is FolderNode -> data.folder.id
             is ItemNode -> data.folderId
             else -> return false
         }
-        service.setFolderExpanded(parentId, true)
-        val moved = service.moveFolder(folderId, parentId)
+        val movable = folderIds.filter { folderId ->
+            target == null || !isSameOrDescendant(target, folderId)
+        }
+        if (movable.isEmpty()) {
+            return false
+        }
+        if (parentId != null) {
+            service.setFolderExpanded(parentId, true)
+        }
+        val moved = service.moveFolders(movable, parentId)
         if (moved) {
-            revealItem(folderId, null)
+            revealItem(movable.last(), null)
         }
         return moved
     }
 
-    private fun dropItem(
-        payload: FavoriteDragPayload,
-        target: DefaultMutableTreeNode?
-    ): Boolean {
-        val fromFolderId = payload.itemFolderId ?: return false
-        val itemKey = payload.itemKey ?: return false
-        return when (val data = target?.userObject) {
-            is FolderNode -> {
-                service.setFolderExpanded(data.folder.id, true)
-                val moved = service.moveItem(fromFolderId, data.folder.id, itemKey)
-                if (moved) {
-                    revealItem(data.folder.id, itemKey)
-                }
-                moved
-            }
-
-            is ItemNode -> {
-                val moved = service.moveItem(
-                    fromFolderId,
-                    data.folderId,
-                    itemKey,
-                    itemIndexInFolder(target)
-                )
-                if (moved) {
-                    revealItem(data.folderId, itemKey)
-                }
-                moved
-            }
-
-            else -> false
+    /** 批量移动接口；拖到收藏夹追加到末尾，拖到接口则插入到该接口位置。 */
+    private fun dropItems(items: List<FavoriteItemRef>, target: DefaultMutableTreeNode?): Boolean {
+        if (items.isEmpty()) {
+            return false
         }
+        val node = target ?: return false
+        val (folderId, index) = when (val data = node.userObject) {
+            is FolderNode -> data.folder.id to null
+            is ItemNode -> data.folderId to itemIndexInFolder(node)
+            else -> return false
+        }
+        service.setFolderExpanded(folderId, true)
+        val moved = service.moveItems(items, folderId, index)
+        if (moved) {
+            revealItem(folderId, items.last().itemKey)
+        }
+        return moved
     }
 
     /** 节点在所属收藏夹 items 中的下标（子收藏夹排在前面）。 */
@@ -582,9 +1173,73 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /**
+     * 行内富文本的单击处理：注释预览/`#` 与 `${...}` 折叠片段的切换。
+     *
+     * 渲染器不公开片段坐标，这里按被点击行配置一次渲染器，再用片段 tag
+     * 命中判断；返回 true 表示点击已被行内元素消费。
+     */
+    private fun handleRichTextClick(node: DefaultMutableTreeNode, event: MouseEvent): Boolean {
+        val path = TreePath(node.path)
+        val bounds = tree.getPathBounds(path) ?: return false
+        if (event.y < bounds.y || event.y >= bounds.y + bounds.height) {
+            return false
+        }
+        val row = tree.getRowForPath(path)
+        if (row < 0) {
+            return false
+        }
+        renderer.getTreeCellRendererComponent(
+            tree,
+            node,
+            tree.isRowSelected(row),
+            tree.isExpanded(path),
+            node.isLeaf,
+            row,
+            true
+        )
+        val xInRow = event.x - bounds.x
+        if (renderer.isCommentAt(xInRow)) {
+            // 注释热区没有其它点击语义：每次点击都切换
+            toggleComment(node)
+            return true
+        }
+        val fold = renderer.segmentAt(xInRow)?.fold ?: return false
+        if (event.clickCount == 1) {
+            if (!expandedFolds.remove(fold.id)) {
+                expandedFolds += fold.id
+            }
+            model.nodeChanged(node)
+        }
+        return true
+    }
+
+    /** 行关联的注释；组件行用类注释，方法行用方法注释。 */
+    private fun commentOf(node: DefaultMutableTreeNode): LuckyComment? =
+        when (val data = node.userObject) {
+            is ItemNode -> data.component?.comment ?: data.method?.api?.comment
+            is ComponentMethodNode -> data.api.comment
+            else -> null
+        }
+
+    /** 单击注释开关：默认展开显示定长预览，折叠后只显示 `#`。 */
+    private fun toggleComment(node: DefaultMutableTreeNode) {
+        val comment = commentOf(node) ?: return
+        if (!collapsedComments.remove(comment.key)) {
+            collapsedComments += comment.key
+        }
+        model.nodeChanged(node)
+    }
+
     private fun activateSelection() {
         when (val data = selectedData()) {
-            is ItemNode -> onOpenItem(data.item)
+            is ItemNode -> if (data.item.isComponent) {
+                onJumpToSource(data.item)
+            } else {
+                onOpenItem(data.item)
+            }
+
+            is ComponentMethodNode -> openMethodNode(data)
             is FolderNode -> selectedNode()?.let(::toggleExpanded)
             else -> Unit
         }
@@ -613,6 +1268,7 @@ internal class LuckyFavoritesPanel(
         when (val data = node.userObject) {
             is FolderNode -> showFolderMenu(data.folder, event.x, event.y)
             is ItemNode -> showItemMenu(data, event.x, event.y)
+            is ComponentMethodNode -> showComponentMethodMenu(data, event.x, event.y)
             EmptyNode -> showEmptyMenu(event.x, event.y)
             else -> Unit
         }
@@ -630,18 +1286,9 @@ internal class LuckyFavoritesPanel(
                 createFolder(parent = folder)
             }
         )
-        group.add(platformAction("Rename...", AllIcons.Actions.Edit) { renameFolder(folder) })
         group.add(
-            platformAction("Folder Icon...", FavoriteIcons.folder(folder.color, folder.icon)) {
-                showIconPopup(folder)
-            }
+            platformAction("Edit Folder...", AllIcons.Actions.Edit) { editFolder(folder) }
         )
-        group.add(
-            platformAction("Folder Color...", FavoriteIcons.swatch(folder.color)) {
-                showFolderColorPopup(folder)
-            }
-        )
-        group.add(platformAction("Folder Font...") { showFontPopup(folder) })
         group.add(Separator.getInstance())
         group.add(folderMoveGroup(folder))
         group.add(Separator.getInstance())
@@ -654,7 +1301,10 @@ internal class LuckyFavoritesPanel(
         val tagLabel = if (node.item.tag == null) "Add Tag..." else "Edit Tag..."
         group.add(platformAction(tagLabel, AllIcons.Nodes.Tag) { editItemTag(node) })
         group.add(Separator.getInstance())
-        group.add(platformAction("Open Debug", LuckyIcons.Send) { onOpenItem(node.item) })
+        // 组件收藏没有调试页，只提供跳转组件源码
+        if (!node.item.isComponent) {
+            group.add(platformAction("Open Debug", LuckyIcons.Send) { onOpenItem(node.item) })
+        }
         group.add(platformAction("Jump to Source", AllIcons.General.Locate) { onJumpToSource(node.item) })
         group.add(Separator.getInstance())
         group.add(moveGroup(node))
@@ -672,6 +1322,18 @@ internal class LuckyFavoritesPanel(
         showPopup(group, x, y)
     }
 
+    /** 组件展开后的方法行菜单：打开调试页与跳转源码，不提供移动/移除。 */
+    private fun showComponentMethodMenu(node: ComponentMethodNode, x: Int, y: Int) {
+        val group = DefaultActionGroup()
+        if (node.api.httpMethod != null) {
+            group.add(platformAction("Open Debug", LuckyIcons.Send) { onOpenItem(node.favorite) })
+        }
+        group.add(
+            platformAction("Jump to Source", AllIcons.General.Locate) { onJumpToSource(node.favorite) }
+        )
+        showPopup(group, x, y)
+    }
+
     private fun showPopup(group: DefaultActionGroup, x: Int, y: Int) {
         ActionManager.getInstance()
             .createActionPopupMenu(FAVORITES_POPUP_PLACE, group)
@@ -679,52 +1341,26 @@ internal class LuckyFavoritesPanel(
             .show(tree, x, y)
     }
 
-    /**
-     * 在鼠标位置弹出平台动作菜单。
-     *
-     * 从右键菜单项打开第二个菜单时延迟到当前事件处理结束，避免前一个菜单
-     * 尚未关闭就显示新菜单导致立刻失焦。
-     */
-    private fun showPopupAtPointer(group: DefaultActionGroup) {
-        val pointer = MouseInfo.getPointerInfo()?.location
-        val local = if (pointer == null) {
-            Point(tree.width / 2, tree.height / 2)
-        } else {
-            Point(pointer).also { SwingUtilities.convertPointFromScreen(it, tree) }
-        }
-        ApplicationManager.getApplication().invokeLater({
-            if (project.isDisposed || !tree.isShowing) {
-                return@invokeLater
-            }
-            val popup = ActionManager.getInstance()
-                .createActionPopupMenu(FAVORITES_POPUP_PLACE, group)
-            popup.setTargetComponent(tree)
-            popup.component.show(tree, local.x, local.y)
-        }, ModalityState.any())
-    }
-
+    /** 收藏项移动菜单：当前收藏夹置灰，其余收藏夹按真实层级级联。 */
     private fun moveGroup(node: ItemNode): DefaultActionGroup {
         val group = DefaultActionGroup("Move to Folder", true)
-        val targets = service.allFoldersWithPaths()
-            .filter { (folder, _) -> folder.id != node.folderId }
-        if (targets.isEmpty()) {
-            group.add(platformAction("No Other Folders", enabled = false) {})
-            return group
+        val choices = addFolderChooser(
+            parent = group,
+            folders = service.folders(),
+            selectable = { target -> target.id != node.folderId }
+        ) { target ->
+            service.setFolderExpanded(target.id, true)
+            if (service.moveItem(node.folderId, target.id, node.item.key)) {
+                revealItem(target.id, node.item.key)
+            }
         }
-        targets.forEach { (target, label) ->
-            group.add(
-                platformAction(label, FavoriteIcons.folder(target.color, target.icon)) {
-                    service.setFolderExpanded(target.id, true)
-                    if (service.moveItem(node.folderId, target.id, node.item.key)) {
-                        revealItem(target.id, node.item.key)
-                    }
-                }
-            )
+        if (choices == 0) {
+            group.add(platformAction("No Other Folders", enabled = false) {})
         }
         return group
     }
 
-    /** 收藏夹移动菜单：排除自身与后代，嵌套时可移回根级。 */
+    /** 收藏夹移动菜单：排除自身、当前父级与后代，嵌套时可移回根级。 */
     private fun folderMoveGroup(folder: LuckyFavoriteFolder): DefaultActionGroup {
         val group = DefaultActionGroup("Move to Folder", true)
         val currentParent = service.parentIdOf(folder.id)
@@ -739,24 +1375,20 @@ internal class LuckyFavoritesPanel(
             )
             added = true
         }
-        service.allFoldersWithPaths()
-            .filter { (candidate, _) ->
-                candidate.id != folder.id &&
-                    folder.findFolder(candidate.id) == null &&
-                    candidate.id != currentParent
+        val choices = addFolderChooser(
+            parent = group,
+            folders = service.folders(),
+            selectable = { true },
+            excluded = { candidate ->
+                candidate.id == currentParent || folder.findFolder(candidate.id) != null
             }
-            .forEach { (target, label) ->
-                group.add(
-                    platformAction(label, FavoriteIcons.folder(target.color, target.icon)) {
-                        service.setFolderExpanded(target.id, true)
-                        if (service.moveFolder(folder.id, target.id)) {
-                            revealItem(folder.id, null)
-                        }
-                    }
-                )
-                added = true
+        ) { target ->
+            service.setFolderExpanded(target.id, true)
+            if (service.moveFolder(folder.id, target.id)) {
+                revealItem(folder.id, null)
             }
-        if (!added) {
+        }
+        if (!added && choices == 0) {
             group.add(platformAction("No Other Folders", enabled = false) {})
         }
         return group
@@ -775,180 +1407,21 @@ internal class LuckyFavoritesPanel(
         )
     }
 
-    /** 收藏夹图标选择：与颜色选择相同的平台列表弹窗。 */
-    private fun showIconPopup(folder: LuckyFavoriteFolder) {
-        val current = FavoriteFolderIcons.normalize(folder.icon)
-        val choices = FavoriteFolderIcons.options.map { (id, name) ->
-            IconChoice(id, name, FavoriteIcons.folder(folder.color, id), id == current)
-        }
-        val popup = JBPopupFactory.getInstance()
-            .createPopupChooserBuilder(choices)
-            .setRenderer(IconChoiceRenderer())
-            .setTitle("Folder Icon")
-            .setItemChosenCallback { choice ->
-                service.updateFolderIcon(
-                    folder.id,
-                    choice.id.takeIf { it != FavoriteFolderIcons.DEFAULT }
-                )
-            }
-            .createPopup()
-        showAtPointer(popup)
-    }
-
-    /**
-     * 字体设置：与收藏树右键菜单一致，使用平台 [ActionPopupMenu] 渲染。
-     *
-     * 四个样式选项用 [ToggleAction] 呈现，勾选状态由平台菜单的勾选列绘制；
-     * 每次打开都读取服务中的最新状态，勾选/取消后立即写回。
-     */
-    private fun showFontPopup(folder: LuckyFavoriteFolder) {
-        val folderId = folder.id
-        val group = DefaultActionGroup()
-
-        fun addStyle(style: FavoriteFontStyles.Style) {
-            group.add(
-                object : ToggleAction(style.label) {
-                    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
-
-                    override fun isSelected(event: AnActionEvent): Boolean =
-                        style in FavoriteFontStyles.parse(service.folder(folderId)?.fontStyle)
-
-                    override fun setSelected(event: AnActionEvent, state: Boolean) {
-                        val current = service.folder(folderId) ?: return
-                        val styles = FavoriteFontStyles.parse(current.fontStyle).toMutableSet()
-                        if (state) {
-                            styles += style
-                        } else {
-                            styles -= style
-                        }
-                        service.updateFolderFontStyle(
-                            folderId,
-                            FavoriteFontStyles.serialize(styles)
-                        )
-                    }
-                }
-            )
-        }
-
-        FavoriteFontStyles.Style.entries.forEach(::addStyle)
-        group.add(Separator.getInstance())
-
-        val current = service.folder(folderId) ?: folder
-        group.add(
-            platformAction(
-                "Font Color...",
-                FavoriteIcons.swatch(current.fontColor ?: current.color)
-            ) {
-                service.folder(folderId)?.let(::showFontColorPopup)
-            }
-        )
-        group.add(
-            platformAction("Reset Font") {
-                service.updateFolderFontStyle(folderId, null)
-                service.updateFolderFontColor(folderId, null)
-            }
-        )
-        showPopupAtPointer(group)
-    }
-
-    private fun showFolderColorPopup(folder: LuckyFavoriteFolder) = showColorPopup(
-        title = "Folder Color",
-        value = folder.color,
-        fallback = null,
-        defaultLabel = "Default",
-        onChosen = { service.updateFolderColor(folder.id, it) }
-    )
-
-    private fun showFontColorPopup(folder: LuckyFavoriteFolder) = showColorPopup(
-        title = "Folder Font Color",
-        value = folder.fontColor,
-        fallback = folder.color,
-        defaultLabel = "Follow Folder Color",
-        onChosen = { service.updateFolderFontColor(folder.id, it) }
-    )
-
-    /**
-     * 颜色选择使用平台 [JBPopupFactory.createPopupChooserBuilder] 列表弹窗。
-     *
-     * 平台 ActionPopupMenu 的文本不支持自定义颜色（HTML 会被原样显示），
-     * 列表渲染器则可以逐项绘制色块与对应颜色的文字。最后一项打开内置调色盘。
-     *
-     * [fallback] 用于“继承”选项的色块预览：字体颜色未单独设置时显示收藏夹颜色。
-     */
-    private fun showColorPopup(
-        title: String,
-        value: String?,
-        fallback: String?,
-        defaultLabel: String,
-        onChosen: (String?) -> Unit
-    ) {
-        val choices = ArrayList<ColorChoice>()
-        choices += ColorChoice(defaultLabel, null, value == null, displayHex = fallback)
-        FavoriteColors.palette.forEach { (name, hex) ->
-            choices += ColorChoice(
-                name,
-                hex,
-                value.equals(hex, ignoreCase = true),
-                displayHex = hex
-            )
-        }
-        // 调色盘选出的颜色不在预设列表里：单独展示一条带对勾的自定义色
-        val custom = value?.takeIf { current ->
-            FavoriteColors.palette.none { it.second.equals(current, ignoreCase = true) }
-        }
-        if (custom != null) {
-            choices += ColorChoice(
-                "Custom (${custom.uppercase()})",
-                custom,
-                true,
-                displayHex = custom
-            )
-        }
-        choices += ColorChoice("Choose Color...", null, false, picker = true)
-
-        val popup = JBPopupFactory.getInstance()
-            .createPopupChooserBuilder(choices)
-            .setRenderer(ColorChoiceRenderer())
-            .setTitle(title)
-            .setItemChosenCallback { choice ->
-                if (choice.picker) {
-                    chooseCustomColor(title, value ?: fallback, onChosen)
-                } else {
-                    onChosen(choice.hex)
-                }
-            }
-            .createPopup()
-        showAtPointer(popup)
-    }
-
-    /** 在鼠标位置弹出列表；拿不到指针时回退到树中心。 */
-    private fun showAtPointer(popup: JBPopup) {
-        val pointer = MouseInfo.getPointerInfo()?.location
-        if (pointer == null) {
-            popup.showInCenterOf(tree)
+    /** 编辑收藏夹：名称、图标、颜色与字体在同一个弹窗里修改，一次写回。 */
+    private fun editFolder(folder: LuckyFavoriteFolder) {
+        val dialog = FavoriteFolderDialog(project, folder)
+        if (!dialog.showAndGet()) {
             return
         }
-        val local = Point(pointer)
-        SwingUtilities.convertPointFromScreen(local, tree)
-        popup.show(RelativePoint(tree, local))
+        service.updateFolderDetails(
+            id = folder.id,
+            name = dialog.folderName,
+            color = dialog.iconColorValue,
+            icon = dialog.iconValue,
+            fontStyle = dialog.fontStyleValue,
+            fontColor = dialog.fontColorValue
+        )
     }
-
-    /** 打开 IDEA 内置调色盘；取消时保持原颜色。 */
-    private fun chooseCustomColor(
-        title: String,
-        initialHex: String?,
-        onChosen: (String) -> Unit
-    ) {
-        val initial = FavoriteColors.parse(initialHex) ?: UIUtil.getLabelForeground()
-        // 平台内置调色盘；该静态入口在 241 API 中标记为 deprecated，但仍是
-        // 各版本都能直接使用的稳定入口，内部委托给 ColorChooserService
-        @Suppress("DEPRECATION")
-        val chosen = ColorChooser.chooseColor(project, tree, title, initial) ?: return
-        onChosen(colorHexOf(chosen))
-    }
-
-    private fun colorHexOf(color: Color): String =
-        String.format(java.util.Locale.ROOT, "#%02X%02X%02X", color.red, color.green, color.blue)
 
     /** 平台动作：状态在 update 中设置，避免直接修改 templatePresentation。 */
     private fun platformAction(
@@ -971,14 +1444,24 @@ internal class LuckyFavoritesPanel(
     // 收藏夹增删改
     // ---------------------------------------------------------------------------------------------
 
-    /** 新建收藏夹；[parent] 为空时建在根级。 */
+    /** 新建收藏夹；[parent] 为空时建在根级。名称、颜色、图标与字体在弹窗里一次选好。 */
     private fun createFolder(parent: LuckyFavoriteFolder? = null) {
-        val name = promptFolderName("New Favorite Folder", null) ?: return
+        val dialog = FavoriteFolderDialog(project)
+        if (!dialog.showAndGet()) {
+            return
+        }
         // 先展开父收藏夹，服务通知触发的重建就能直接看到新子收藏夹
         if (parent != null) {
             service.setFolderExpanded(parent.id, true)
         }
-        service.createFolder(name, parentId = parent?.id)
+        service.createFolder(
+            name = dialog.folderName,
+            color = dialog.iconColorValue,
+            parentId = parent?.id,
+            icon = dialog.iconValue,
+            fontStyle = dialog.fontStyleValue,
+            fontColor = dialog.fontColorValue
+        )
     }
 
     private fun renameFolder(folder: LuckyFavoriteFolder) {
@@ -1038,7 +1521,15 @@ internal class LuckyFavoritesPanel(
     // 渲染与测试辅助
     // ---------------------------------------------------------------------------------------------
 
-    private inner class Renderer : ColoredTreeCellRenderer() {
+    private inner class Renderer : LuckyRichLineRenderer() {
+
+        override val expandedFolds: Set<String> get() = this@LuckyFavoritesPanel.expandedFolds
+
+        override val collapsedComments: Set<String> get() = this@LuckyFavoritesPanel.collapsedComments
+
+        // 搜索态下名称、路径与注释中的命中片段统一高亮，与导航栏一致
+        override val searchText: String get() = query
+
         override fun customizeCellRenderer(
             tree: JTree,
             value: Any?,
@@ -1048,19 +1539,25 @@ internal class LuckyFavoritesPanel(
             row: Int,
             hasFocus: Boolean
         ) {
+            resetRichLine()
             val node = value as? DefaultMutableTreeNode ?: return
             when (val data = node.userObject) {
                 is FolderNode -> {
                     icon = FavoriteIcons.folder(data.folder.color, data.folder.icon)
-                    // 字体颜色单独设置时优先；否则仍跟随收藏夹颜色（最后回退主题色）。
+                    // 字体颜色单独设置时优先（"default" 表示显式使用主题前景色，
+                    // 不与图标颜色联动）；否则跟随收藏夹颜色（最后回退主题色）。
                     // 深色主题下统一提亮，保证彩色文字可读。
-                    val color = FavoriteColors.parse(data.folder.fontColor)
-                        ?: FavoriteColors.parse(data.folder.color)
+                    val fontColor = data.folder.fontColor
+                    val color = if (fontColor == FONT_COLOR_DEFAULT) {
+                        null
+                    } else {
+                        FavoriteColors.parse(fontColor) ?: FavoriteColors.parse(data.folder.color)
+                    }
                     val displayColor = color?.let {
                         if (JBColor.isBright()) it else brightenForDarkTheme(it)
                     }
                     val styles = FavoriteFontStyles.parse(data.folder.fontStyle)
-                    append(
+                    appendHighlighted(
                         data.folder.name,
                         SimpleTextAttributes(
                             FavoriteFontStyles.styleMask(styles),
@@ -1073,34 +1570,167 @@ internal class LuckyFavoritesPanel(
                 }
 
                 is ItemNode -> {
-                    icon = LuckyIcons.httpMethod(data.item.httpMethod) ?: AllIcons.Nodes.Method
-                    append(data.item.methodName, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                    data.item.tag?.let { tag ->
-                        val base = DebugCallTagColors.parse(tag.color)
-                        val color = if (JBColor.isBright()) base else brightenForDarkTheme(base)
-                        append(
-                            "  ● ${tag.text}",
-                            SimpleTextAttributes(SimpleTextAttributes.STYLE_SMALLER, color)
+                    // 图标与文字均按导航栏展示：接口行解析后改用方法图标
+                    val itemIcon = data.method?.api?.let(::methodIconOf) ?: itemIconOf(data.item)
+                    val tag = data.item.tag
+                    if (tag == null) {
+                        // 没有标签的行不预留胶囊槽：加标签只影响标签行自身
+                        icon = itemIcon
+                    } else {
+                        // 标签胶囊占最左槽位，槽宽按所有标签行的最长文本计算；
+                        // 无标签行保持原图标位置，不被别的行的标签挤动
+                        val slots = itemRowSlots(tree)
+                        val baseFont = tree.font ?: UIUtil.getLabelFont()
+                        val pillFont = chipFont(baseFont)
+                        icon = FavoriteItemIcon(
+                            tag,
+                            itemIcon,
+                            slots.chipWidth,
+                            maxOf(slots.iconWidth, itemIcon.iconWidth),
+                            pillFont,
+                            getFontMetrics(pillFont)
                         )
                     }
-                    val detail = data.item.path ?: data.item.signature
-                    if (!detail.isNullOrBlank()) {
-                        append("  $detail", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    }
-                    data.item.componentTitle?.takeIf { it.isNotBlank() }?.let {
-                        append("  $it", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+                    when {
+                        data.item.isComponent -> appendComponentRow(data)
+                        data.method != null -> appendMethodRow(data.method!!.api)
+                        else -> appendStoredApiRow(data.item)
                     }
                 }
 
                 EmptyNode -> {
                     icon = null
                     append(
-                        "No favorite folders yet. Create one, then right-click an API in Navigator.",
+                        "No favorite folders yet. Create one, then right-click an API or component in Navigator.",
                         SimpleTextAttributes.GRAYED_ATTRIBUTES
                     )
                 }
 
+                // 组件展开出的方法行：与导航栏方法行完全同源
+                is ComponentMethodNode -> {
+                    icon = methodIconOf(data.api)
+                    appendMethodRow(data.api)
+                }
+
+                // 方法加载失败/无接口的提示行
+                is MessageNode -> {
+                    icon = null
+                    append(data.text, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                }
+
                 else -> Unit
+            }
+        }
+
+        /** 组件行与导航栏一致：加粗名称 + 富文本 baseUrl（缺省时包名）+ 注释预览。 */
+        private fun appendComponentRow(data: ItemNode) {
+            val component = data.component
+            val title = component?.title?.takeIf { it.isNotBlank() }
+                ?: data.item.componentTitle?.takeIf { it.isNotBlank() }
+                ?: data.item.className.substringAfterLast('.')
+            appendHighlighted(title, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+            val baseUrl = component?.baseUrl
+                ?: data.item.path?.takeIf { it.isNotBlank() }?.let(LuckyNavigatorPath::plainOf)
+            if (baseUrl != null) {
+                append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                appendRichPath(baseUrl)
+            } else {
+                val subtitle = component?.subtitle ?: packageNameOf(data.item.className)
+                if (!subtitle.isNullOrBlank()) {
+                    append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    appendHighlighted(subtitle, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                }
+            }
+            toolTipText = component?.qualifiedName ?: data.item.className
+            appendRichComment(component?.comment)
+        }
+
+        /**
+         * 方法行与导航栏一致：非 HTTP 方法整行显示签名；HTTP 方法显示名称
+         * 与富文本 path，继承方法再标注声明类与行尾注释。
+         */
+        private fun appendMethodRow(api: LuckyItemNode.Api) {
+            val signature = api.signature
+            if (signature != null) {
+                appendHighlighted(signature, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                toolTipText = signature
+            } else {
+                appendHighlighted(api.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                val path = api.path
+                if (path != null) {
+                    append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    appendRichPath(path)
+                } else {
+                    api.subtitle?.let {
+                        append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        appendHighlighted(it, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    }
+                }
+                toolTipText = listOfNotNull(api.httpMethod, api.subtitle).joinToString(" ")
+            }
+            // 继承方法标注声明类，与自身声明的方法区分
+            val declaredIn = api.declaredIn
+            if (declaredIn != null) {
+                append("  ← ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                appendHighlighted(declaredIn, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                toolTipText = listOfNotNull(
+                    toolTipText?.takeIf { it.isNotEmpty() },
+                    "Inherited from $declaredIn"
+                ).joinToString("\n")
+            }
+            appendRichComment(api.comment)
+        }
+
+        /** 解析完成前的接口行：沿用持久化数据做纯文本展示。 */
+        private fun appendStoredApiRow(item: LuckyFavoriteItem) {
+            appendHighlighted(item.methodName, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+            val detail = item.path ?: item.signature
+            if (!detail.isNullOrBlank()) {
+                append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                appendHighlighted(detail, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            }
+            item.componentTitle?.takeIf { it.isNotBlank() }?.let {
+                append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                appendHighlighted(it, SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+            }
+        }
+
+        /**
+         * 计算并缓存标签胶囊槽宽；字体或收藏数据变化时重算。
+         *
+         * 只有带标签的接口行才使用胶囊槽，统计范围也只包含这些行：
+         * 给一个接口加标签不会挤动没有标签的接口。
+         */
+        private fun itemRowSlots(tree: JTree): ItemRowSlots {
+            val font = tree.font ?: UIUtil.getLabelFont()
+            itemRowSlotsCache?.let { if (itemRowSlotsFont == font) return it }
+            val metrics = tree.getFontMetrics(chipFont(font))
+            var chipWidth = 0
+            var iconWidth = 0
+            fun collect(parent: DefaultMutableTreeNode) {
+                for (index in 0 until parent.childCount) {
+                    val child = parent.getChildAt(index) as? DefaultMutableTreeNode ?: continue
+                    val item = (child.userObject as? ItemNode)?.item
+                    if (item == null) {
+                        collect(child)
+                        continue
+                    }
+                    val text = item.tag?.text
+                    if (text == null) {
+                        // 无标签行不参与槽宽，也不含嵌套收藏项
+                        continue
+                    }
+                    iconWidth = maxOf(iconWidth, itemIconOf(item).iconWidth)
+                    chipWidth = maxOf(
+                        chipWidth,
+                        metrics.stringWidth(text) + 2 * chipPadding()
+                    )
+                }
+            }
+            collect(root)
+            return ItemRowSlots(chipWidth, iconWidth).also {
+                itemRowSlotsCache = it
+                itemRowSlotsFont = font
             }
         }
     }
@@ -1108,13 +1738,40 @@ internal class LuckyFavoritesPanel(
     internal fun folderNamesForTest(): List<String> =
         folderNodes().mapNotNull { (it.userObject as? FolderNode)?.folder?.name }
 
+    /** 测试用：展开搜索框并模拟输入，走与用户输入相同的过滤与高亮流程。 */
+    internal fun searchForTest(text: String) {
+        expandSearch()
+        searchField.text = text
+    }
+
+    /** 测试用：当前是否展示搜索输入框（false 表示工具栏上是放大镜图标）。 */
+    internal fun searchExpandedForTest(): Boolean = searchField.isVisible
+
+    /** 测试用：模拟点击放大镜展开搜索框。 */
+    internal fun expandSearchForTest() = expandSearch()
+
+    /** 测试用：- 按钮当前是否可用。 */
+    internal fun deleteEnabledForTest(): Boolean = deleteButton.isEnabled
+
+    /** 测试用：+ 按钮将要创建子收藏夹的父收藏夹名；null 表示落回根级。 */
+    internal fun newFolderParentNameForTest(): String? = selectedFolder()?.name
+
+    /** 测试用：当前搜索词；空串表示未搜索。 */
+    internal fun queryForTest(): String = query
+
     internal fun itemNamesForTest(folderName: String): List<String> {
         val folderNode = allFolderNodes().firstOrNull {
             (it.userObject as? FolderNode)?.folder?.name == folderName
         } ?: return emptyList()
         return (0 until folderNode.childCount).mapNotNull { index ->
             ((folderNode.getChildAt(index) as? DefaultMutableTreeNode)?.userObject as? ItemNode)
-                ?.item?.methodName
+                ?.item?.let { item ->
+                    if (item.isComponent) {
+                        item.componentTitle ?: item.className
+                    } else {
+                        item.methodName
+                    }
+                }
         }
     }
 
@@ -1128,72 +1785,209 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /** 组件收藏行是否可展开（存在方法加载占位子节点）。 */
+    internal fun componentRowIsExpandableForTest(folderName: String): Boolean {
+        val folderNode = allFolderNodes().firstOrNull {
+            (it.userObject as? FolderNode)?.folder?.name == folderName
+        } ?: return false
+        for (index in 0 until folderNode.childCount) {
+            val child = folderNode.getChildAt(index) as? DefaultMutableTreeNode ?: continue
+            if ((child.userObject as? ItemNode)?.item?.isComponent != true) {
+                continue
+            }
+            val placeholder = child.getChildAt(0) as? DefaultMutableTreeNode ?: return false
+            return placeholder.userObject === MethodsLoadingNode
+        }
+        return false
+    }
+
     private sealed interface FavoriteNode
 
     private class FolderNode(val folder: LuckyFavoriteFolder) : FavoriteNode
 
-    private class ItemNode(val folderId: String, val item: LuckyFavoriteItem) : FavoriteNode
+    private class ItemNode(val folderId: String, val item: LuckyFavoriteItem) : FavoriteNode {
+
+        /** 组件收藏解析出的导航节点；解析完成前行内回退到持久化文本。 */
+        var component: LuckyComponentNode? = null
+
+        /** 接口收藏匹配到的导航方法节点；决定富文本 path、注释与继承标注。 */
+        var method: FavoriteComponentMethod? = null
+    }
+
+    /** 组件收藏展开出的接口方法行；与导航节点同源，[favorite] 用于打开与跳转。 */
+    private class ComponentMethodNode(
+        val api: LuckyItemNode.Api,
+        val favorite: LuckyFavoriteItem
+    ) : FavoriteNode
+
+    /** 组件方法加载中的占位行；存在子节点才能让组件收藏行出现展开箭头。 */
+    private object MethodsLoadingNode : FavoriteNode
+
+    /** 组件方法加载失败或为空时的提示行。 */
+    private class MessageNode(val text: String) : FavoriteNode
 
     private object EmptyNode : FavoriteNode
 }
 
-/** 调色板弹窗的一项；[picker] 表示“打开内置调色盘”这一行。 */
-private data class ColorChoice(
-    val label: String,
-    /** 持久化的颜色值；null 表示继承/默认。 */
-    val hex: String?,
-    val selected: Boolean,
-    /** 色块与文字展示用的颜色；“跟随收藏夹颜色”时显示收藏夹颜色。 */
-    val displayHex: String? = hex,
-    val picker: Boolean = false
-)
-
 /**
- * 调色板列表项：色块 + 对应颜色的文字。
+ * 一个 Lucky 组件在后台解析出的导航详情。
  *
- * 平台 ActionPopupMenu 不支持逐项文字颜色，列表弹窗的渲染器可以；
- * 选中背景仍由平台列表绘制，渲染组件保持透明。
+ * [component] 与导航栏是同一次建模产物：组件行的 baseUrl、类注释与展开后
+ * 的方法行都直接复用它，保证收藏页与导航栏展示一致。
  */
-private class ColorChoiceRenderer : ListCellRenderer<ColorChoice> {
+internal class FavoriteComponentDetails(
+    val component: LuckyComponentNode,
+    val methods: List<FavoriteComponentMethod>
+) {
 
-    private val label = JBLabel()
-
-    private val panel = JPanel(BorderLayout()).apply {
-        isOpaque = false
-        border = JBUI.Borders.empty(2, 3)
-        add(label, BorderLayout.CENTER)
-    }
-
-    init {
-        label.isOpaque = false
-        label.iconTextGap = JBUI.scale(6)
-    }
-
-    override fun getListCellRendererComponent(
-        list: JList<out ColorChoice>?,
-        value: ColorChoice,
-        index: Int,
-        isSelected: Boolean,
-        cellHasFocus: Boolean
-    ): Component {
-        label.text = value.label
-        label.icon = if (value.picker) {
-            AllIcons.Actions.Colors
-        } else {
-            FavoriteIcons.swatch(value.displayHex, value.selected)
+    /**
+     * 收藏项对应的导航方法：先按参数规范类型精确匹配，再退化为唯一同名
+     * 方法或参数个数一致，与导航栏收藏反查的规则保持一致。
+     */
+    fun methodOf(favorite: LuckyFavoriteItem): FavoriteComponentMethod? {
+        if (favorite.isComponent) {
+            return null
         }
-        val base = FavoriteColors.parse(value.displayHex)
-        label.foreground = when {
-            base == null -> UIUtil.getLabelForeground()
-            JBColor.isBright() -> base
-            else -> brightenForDarkTheme(base)
-        }
-        return panel
+        val candidates = methods.filter { it.api.name == favorite.methodName }
+        val exact = candidates.firstOrNull { it.parameterTypes == favorite.parameterTypes }
+        return exact
+            ?: candidates.singleOrNull()
+            ?: candidates.firstOrNull { it.parameterTypes.size == favorite.parameterTypes.size }
     }
 }
 
+/** 组件下的一个接口方法：导航节点 + 声明视角的参数类型（收藏项 key 与反查共用）。 */
+internal class FavoriteComponentMethod(
+    val api: LuckyItemNode.Api,
+    val parameterTypes: List<String>
+)
+
+/**
+ * 解析收藏项对应的组件导航详情；必须在 read action 中调用。
+ *
+ * 复用导航树的单组件建模（方法收集、HTTP 方法与路径解析），组件行与
+ * 方法行都使用同一份节点；类无法解析时返回 null，收藏页回退到持久化
+ * 的纯文本展示。
+ */
+internal fun resolveFavoriteComponent(
+    project: Project,
+    className: String
+): FavoriteComponentDetails? {
+    val component = LuckyNavigatorModelBuilder().buildComponent(project, className)
+        ?: return null
+    val methods = component.items.filterIsInstance<LuckyItemNode.Api>().mapNotNull { api ->
+        val method = api.element as? PsiMethod ?: return@mapNotNull null
+        FavoriteComponentMethod(
+            api = api,
+            parameterTypes = method.parameterList.parameters.map { it.type.canonicalText }
+        )
+    }
+    return FavoriteComponentDetails(component, methods)
+}
+
+/** 递归收集收藏夹中的全部收藏项（含子收藏夹）；搜索时后台解析整个收藏夹。 */
+private fun allFavoriteItems(folders: List<LuckyFavoriteFolder>): List<LuckyFavoriteItem> {
+    val result = ArrayList<LuckyFavoriteItem>()
+    fun collect(folder: LuckyFavoriteFolder) {
+        result += folder.items
+        folder.folders.forEach(::collect)
+    }
+    folders.forEach(::collect)
+    return result
+}
+
+/**
+ * 收藏夹搜索的匹配规则。
+ *
+ * 大小写不敏感的包含匹配：收藏夹匹配名称、颜色名/色值、图标名/标识；
+ * 收藏项匹配接口名、组件名（标题/全限定名/包名）、请求路径、签名、HTTP
+ * 方法、标签，以及导航详情中的组件注释、方法注释与方法路径。组件收藏
+ * 还会匹配其内部方法，与导航栏“命中组件保留全部方法”的行为一致。
+ *
+ * 注释只能从导航详情里读到；解析完成前注释不参与命中，解析完成后
+ * 收藏页会重新过滤一次。
+ */
+internal object FavoriteSearch {
+
+    fun matchesFolder(folder: LuckyFavoriteFolder, query: String): Boolean {
+        val needle = query.trim()
+        if (needle.isEmpty()) {
+            return true
+        }
+        val texts = ArrayList<String>()
+        texts += folder.name
+        folder.color?.let { color ->
+            texts += color
+            FavoriteColors.palette.firstOrNull { it.second.equals(color, ignoreCase = true) }
+                ?.let { texts += it.first }
+        }
+        if (!folder.icon.isNullOrBlank()) {
+            val icon = FavoriteFolderIcons.normalize(folder.icon)
+            texts += icon
+            FavoriteFolderIcons.options.firstOrNull { it.first == icon }?.let { texts += it.second }
+        }
+        return texts.any { it.contains(needle, ignoreCase = true) }
+    }
+
+    fun matchesItem(
+        item: LuckyFavoriteItem,
+        details: FavoriteComponentDetails?,
+        query: String
+    ): Boolean {
+        val needle = query.trim()
+        if (needle.isEmpty()) {
+            return true
+        }
+        val texts = ArrayList<String>()
+        texts += item.methodName
+        texts += item.className
+        packageNameOf(item.className)?.let(texts::add)
+        item.componentTitle?.let(texts::add)
+        item.httpMethod?.let(texts::add)
+        item.path?.let(texts::add)
+        item.signature?.let(texts::add)
+        item.tag?.text?.let(texts::add)
+        details?.component?.let { component ->
+            texts += component.title
+            texts += component.qualifiedName
+            component.subtitle?.let(texts::add)
+            component.comment?.text?.let(texts::add)
+            if (item.isComponent) {
+                // 组件收藏按导航栏规则：任一方法命中就保留整个组件
+                details.methods.forEach { texts += apiTexts(it.api) }
+            }
+        }
+        if (!item.isComponent) {
+            details?.methodOf(item)?.let { texts += apiTexts(it.api) }
+        }
+        return texts.any { it.contains(needle, ignoreCase = true) }
+    }
+
+    /** 组件内部是否有方法命中搜索词：名称、请求方法、路径、签名或注释。 */
+    fun matchesComponentMethod(details: FavoriteComponentDetails?, query: String): Boolean {
+        val needle = query.trim()
+        if (needle.isEmpty() || details == null) {
+            return false
+        }
+        return details.methods.any { method ->
+            apiTexts(method.api).any { it.contains(needle, ignoreCase = true) }
+        }
+    }
+
+    /** 方法行展示的全部文本：名称、请求方法、路径、签名、声明类与注释。 */
+    private fun apiTexts(api: LuckyItemNode.Api): List<String> = listOfNotNull(
+        api.name,
+        api.httpMethod,
+        api.subtitle,
+        api.signature,
+        api.path?.text,
+        api.declaredIn,
+        api.comment?.text
+    )
+}
+
 /** 收藏夹图标选择项；[selected] 在文字后追加对勾。 */
-private data class IconChoice(
+internal data class IconChoice(
     val id: String,
     val label: String,
     val icon: Icon,
@@ -1201,7 +1995,7 @@ private data class IconChoice(
 )
 
 /** 图标选择列表项：当前收藏夹颜色渲染的图标 + 名称。 */
-private class IconChoiceRenderer : ListCellRenderer<IconChoice> {
+internal class IconChoiceRenderer : ListCellRenderer<IconChoice> {
 
     private val label = JBLabel()
 
@@ -1237,3 +2031,90 @@ private fun brightenForDarkTheme(color: Color): Color = Color(
     (color.blue * 1.2f).toInt().coerceAtMost(255),
     color.alpha
 )
+
+/** 行首标记胶囊的左右内边距；与历史记录胶囊的 insets 保持一致。 */
+private fun chipPadding(): Int = JBUI.scale(7)
+
+/** 组件收藏的副标题：类所属包名；默认包返回 null。 */
+private fun packageNameOf(className: String): String? =
+    className.substringBeforeLast('.', "").takeIf { it.isNotEmpty() }
+
+/** 行首标记胶囊用的小一号字体；视觉大小对齐平台的 SMALLER 样式。 */
+private fun chipFont(font: Font): Font = font.deriveFont(font.size2D - 1f)
+
+/** 渐变标记的结束色；纯色返回 null，与历史记录胶囊的解析规则一致。 */
+private fun tagEndColor(tag: DebugCallTag): Color? =
+    if (tag.gradient) {
+        tag.colorEnd?.takeIf { it.isNotBlank() }?.let(DebugCallTagColors::parse)
+    } else {
+        null
+    }
+
+/**
+ * 收藏接口行中带标签行的行首图形：最左是标记胶囊，右侧是方法图标。
+ *
+ * 只有带标签的行使用该图标；胶囊宽度按所有标签行的最长文本统一，标签行
+ * 的图标与文字因此从同一 x 开始。没有标签的行直接使用原图标，不会因为
+ * 别的行加了标签而缩进。
+ */
+private class FavoriteItemIcon(
+    private val tag: DebugCallTag,
+    private val methodIcon: Icon,
+    private val chipSlotWidth: Int,
+    private val methodSlotWidth: Int,
+    private val font: Font,
+    private val metrics: FontMetrics
+) : Icon {
+
+    private val horizontalPadding = chipPadding()
+
+    private val iconGap = JBUI.scale(4)
+
+    private val pillHeight = metrics.height + JBUI.scale(2)
+
+    override fun getIconWidth(): Int = chipSlotWidth + iconGap + methodSlotWidth
+
+    override fun getIconHeight(): Int = maxOf(methodIcon.iconHeight, pillHeight)
+
+    override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) {
+        val height = iconHeight
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(
+                RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON
+            )
+            g2.paintChip(tag, x, y + (height - pillHeight) / 2)
+            methodIcon.paintIcon(
+                component,
+                g2,
+                x + chipSlotWidth + iconGap,
+                y + (height - methodIcon.iconHeight) / 2
+            )
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    /** 胶囊宽度不超过统一槽宽，底色/渐变与文字都按实际胶囊宽度居中。 */
+    private fun Graphics2D.paintChip(tag: DebugCallTag, x: Int, y: Int) {
+        val base = DebugCallTagColors.parse(tag.color)
+        val end = tagEndColor(tag)
+        val textWidth = metrics.stringWidth(tag.text)
+        val width = minOf(chipSlotWidth, textWidth + 2 * horizontalPadding)
+        if (end == null) {
+            color = base
+        } else {
+            paint = GradientPaint(x.toFloat(), 0f, base, (x + width).toFloat(), 0f, end)
+        }
+        // 圆角半径取胶囊高度，得到完整胶囊形状
+        fillRoundRect(x, y, width - 1, pillHeight - 1, pillHeight, pillHeight)
+        font = this@FavoriteItemIcon.font
+        color = DebugCallTagColors.foregroundFor(base, end)
+        drawString(
+            tag.text,
+            x + (width - textWidth) / 2,
+            y + (pillHeight - metrics.height) / 2 + metrics.ascent
+        )
+    }
+}

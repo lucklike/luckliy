@@ -18,9 +18,12 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.google.gson.JsonObject
 import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.debug.protocol.DebugRequest
 import com.luckyframework.idea.debug.protocol.DebugResponse
+import com.luckyframework.idea.debug.rpc.DebugRpcClient
+import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.io.File
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -193,6 +196,30 @@ class DebugContainerService(private val project: Project) : Disposable {
         return handle.client.request(request, timeoutMillis)
     }
 
+    /**
+     * 按条目懒加载一次 invoke 结果中未传输的集合条目。
+     *
+     * 请求只携带 resultId 与条目编号，二进制内容通过响应帧体返回；
+     * 会话过期或条目不可加载时由 launcher 返回对应错误码，由调用方展示。
+     */
+    fun loadBundleItem(
+        module: Module,
+        resultId: String,
+        index: Int,
+        timeoutMillis: Long = DebugProtocol.LAZY_ITEM_TIMEOUT_MILLIS
+    ): DebugResponse = invoke(
+        module,
+        DebugRequest(
+            DebugRpcClient.newId(),
+            DebugProtocol.OP_BUNDLE_ITEM,
+            JsonObject().apply {
+                addProperty("resultId", resultId)
+                addProperty("index", index)
+            }
+        ),
+        timeoutMillis
+    )
+
     fun snapshot(module: Module): Snapshot? = holders[module]?.let { snapshot(it) }
 
     /**
@@ -278,12 +305,16 @@ class DebugContainerService(private val project: Project) : Disposable {
 
         holder.state = State.STARTING
         notifyChanged(module)
+        // 集合结果预算通过系统属性传给 launcher；修改设置只影响之后启动的容器
+        val bundleMaxBytes = LuckyHttpClientSettings.getInstance().debugBundleMaxBytesMb
+            .toLong() * 1024L * 1024L
         val spec = ContainerLauncher.Spec(
             javaExecutable = javaExecutable,
             classpath = classpath.entries,
             mainClass = mainClass,
             launcherJar = launcherJar,
             programArgs = holder.programArgs,
+            jvmArgs = listOf("-D${DebugProtocol.BUNDLE_MAX_BYTES_PROPERTY}=$bundleMaxBytes"),
             workingDirectory = File(project.basePath ?: moduleContentRoot(module) ?: ".")
         )
         return try {

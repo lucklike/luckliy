@@ -33,54 +33,115 @@ final class DebugInvoker {
 
     private final DebugContainer container;
     private final DebugArgumentBinder binder;
-    private final DebugResultEncoder encoder = new DebugResultEncoder();
+    private final DebugResultEncoder encoder = new DebugResultEncoder(
+            DebugProtocol.bundleMaxBytes(), DebugProtocol.DEFAULT_BUNDLE_MAX_ITEMS);
 
     DebugInvoker(DebugContainer container) {
         this.container = container;
         this.binder = new DebugArgumentBinder(container);
     }
 
-    DebugResultEncoder.EncodedResult invoke(JsonNode request) throws DebugException {
-        String className = DebugJson.text(request, "className", "");
-        String methodName = DebugJson.text(request, "methodName", "");
-        if (className.isEmpty() || methodName.isEmpty()) {
-            throw new DebugException(DebugProtocol.ERROR_INTERNAL,
-                    "className/methodName 不能为空", null);
+    /**
+     * invoke 的执行结果与阶段耗时。
+     *
+     * elapsedMs 只给出总时间，无法说明一次调用是“方法本身慢”还是
+     * “首次取工厂 bean/创建代理触发了容器初始化”；prepareMs 与 executeMs
+     * 把这两段分开，随响应头回传，历史记录可以分别展示。
+     */
+    static final class InvocationResult {
+        final DebugResultEncoder.EncodedResult encoded;
+        final long prepareMs;
+        final long executeMs;
+        final long encodeMs;
+
+        InvocationResult(DebugResultEncoder.EncodedResult encoded,
+                         long prepareMs, long executeMs, long encodeMs) {
+            this.encoded = encoded;
+            this.prepareMs = prepareMs;
+            this.executeMs = executeMs;
+            this.encodeMs = encodeMs;
         }
+    }
 
-        ClassLoader loader = Thread.currentThread().getContextClassLoader();
-        Class<?> apiClass = loadClass(className, loader);
-        Method method = findMethod(apiClass, methodName, request.path("parameterTypes"));
-
-        Object factory = container.factory();
-        Object proxy = proxyOf(factory, apiClass);
-        // 继承方法的参数是父接口类型变量，先按组件类展开，避免 JSON 参数退化成 Map
-        Type[] parameterTypes = DebugGenericTypes.parameterTypesOf(method, apiClass);
-        Object[] arguments = binder.bind(request.path("arguments"), parameterTypes);
-
-        // 结果处理脚本：有脚本时先执行脚本，脚本返回值才是 Result 展示的结果；
-        // 没有脚本时等价于恒等脚本，launcher 不再做 Future/Optional 等自动解包。
-        String scriptSource = DebugJson.text(request.path("resultScript"), "source", "");
-        boolean scripted = scriptSource != null && !scriptSource.trim().isEmpty();
-
+    InvocationResult invoke(JsonNode request) throws DebugException {
+        long startNs = System.nanoTime();
+        // -1 表示阶段尚未开始：准备阶段失败时只有 prepare，执行阶段失败时两者都有
+        long prepareEndNs = -1L;
+        long executeEndNs = -1L;
         try {
-            Object result = method.invoke(proxy, arguments);
+            String className = DebugJson.text(request, "className", "");
+            String methodName = DebugJson.text(request, "methodName", "");
+            if (className.isEmpty() || methodName.isEmpty()) {
+                throw new DebugException(DebugProtocol.ERROR_INTERNAL,
+                        "className/methodName 不能为空", null);
+            }
+
+            ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            Class<?> apiClass = loadClass(className, loader);
+            Method method = findMethod(apiClass, methodName, request.path("parameterTypes"));
+
+            // 首次取工厂 bean 会触发 LuckyHttpAutoConfiguration 的完整初始化，
+            // 这段时间属于准备阶段，不计入方法执行耗时
+            Object factory = container.factory();
+            Object proxy = proxyOf(factory, apiClass);
+            // 继承方法的参数是父接口类型变量，先按组件类展开，避免 JSON 参数退化成 Map
+            Type[] parameterTypes = DebugGenericTypes.parameterTypesOf(method, apiClass);
+            Object[] arguments = binder.bind(request.path("arguments"), parameterTypes);
+
+            // 结果处理脚本：有脚本时先执行脚本，脚本返回值才是 Result 展示的结果；
+            // 没有脚本时等价于恒等脚本，launcher 不再做 Future/Optional 等自动解包。
+            String scriptSource = DebugJson.text(request.path("resultScript"), "source", "");
+            boolean scripted = scriptSource != null && !scriptSource.trim().isEmpty();
+
+            prepareEndNs = System.nanoTime();
+            Object result;
+            try {
+                result = method.invoke(proxy, arguments);
+            } catch (InvocationTargetException e) {
+                executeEndNs = System.nanoTime();
+                Throwable cause = e.getCause() == null ? e : e.getCause();
+                throw new DebugException(DebugProtocol.ERROR_INVOCATION_TARGET,
+                        DebugJson.messageOf(cause), DebugJson.stackOf(cause));
+            } catch (IllegalArgumentException e) {
+                executeEndNs = System.nanoTime();
+                throw new DebugException(DebugProtocol.ERROR_ARGUMENT_CONVERT,
+                        DebugJson.messageOf(e), DebugJson.stackOf(e));
+            } catch (IllegalAccessException e) {
+                executeEndNs = System.nanoTime();
+                throw new DebugException(DebugProtocol.ERROR_INTERNAL,
+                        DebugJson.messageOf(e), DebugJson.stackOf(e));
+            }
+            executeEndNs = System.nanoTime();
             if (scripted) {
                 result = DebugResultScript.execute(
                         scriptSource, result, container.applicationContext());
+                // 结果脚本属于结果处理，归入执行阶段一起展示
+                executeEndNs = System.nanoTime();
             }
-            return encoder.encode(method, result, scripted);
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause() == null ? e : e.getCause();
-            throw new DebugException(DebugProtocol.ERROR_INVOCATION_TARGET,
-                    DebugJson.messageOf(cause), DebugJson.stackOf(cause));
-        } catch (IllegalArgumentException e) {
-            throw new DebugException(DebugProtocol.ERROR_ARGUMENT_CONVERT,
-                    DebugJson.messageOf(e), DebugJson.stackOf(e));
-        } catch (IllegalAccessException e) {
+            long encodeStartNs = System.nanoTime();
+            DebugResultEncoder.EncodedResult encoded = encoder.encode(method, result, scripted);
+            return new InvocationResult(
+                    encoded,
+                    elapsedMs(startNs, prepareEndNs),
+                    elapsedMs(prepareEndNs, executeEndNs),
+                    elapsedMs(executeEndNs, encodeStartNs));
+        } catch (DebugException e) {
+            throw e.withTiming(
+                    prepareEndNs < 0L ? elapsedMs(startNs, System.nanoTime()) : elapsedMs(startNs, prepareEndNs),
+                    executeEndNs < 0L ? -1L : elapsedMs(prepareEndNs, executeEndNs));
+        } catch (Throwable e) {
+            // 脚本或编码阶段的运行时错误：与 RPC 层原来的兜底保持同一错误码，
+            // 但补上阶段耗时，失败记录同样能区分准备与执行
             throw new DebugException(DebugProtocol.ERROR_INTERNAL,
-                    DebugJson.messageOf(e), DebugJson.stackOf(e));
+                    DebugJson.messageOf(e), DebugJson.stackOf(e))
+                    .withTiming(
+                            prepareEndNs < 0L ? elapsedMs(startNs, System.nanoTime()) : elapsedMs(startNs, prepareEndNs),
+                            executeEndNs < 0L ? -1L : elapsedMs(prepareEndNs, executeEndNs));
         }
+    }
+
+    private static long elapsedMs(long startNs, long endNs) {
+        return Math.max(0L, (endNs - startNs) / 1_000_000L);
     }
 
     private Class<?> loadClass(String name, ClassLoader loader) throws DebugException {

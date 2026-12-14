@@ -15,8 +15,6 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.Logger
-import com.intellij.openapi.editor.colors.EditorColorsManager
-import com.intellij.openapi.editor.colors.TextAttributesKey
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
@@ -75,11 +73,11 @@ import com.luckyframework.idea.debug.ui.DebugNavigatorPanel
 import com.luckyframework.idea.debug.ui.DebugSessionStore
 import com.luckyframework.idea.debug.ui.DebugTimeoutStore
 import com.luckyframework.idea.debug.ui.SelectedTabStyle
-import com.luckyframework.idea.favorites.FavoriteIcons
 import com.luckyframework.idea.favorites.LuckyFavoriteFolder
 import com.luckyframework.idea.favorites.LuckyFavoriteItem
 import com.luckyframework.idea.favorites.LuckyFavoritesPanel
 import com.luckyframework.idea.favorites.LuckyFavoritesService
+import com.luckyframework.idea.favorites.addFolderChooser
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
@@ -91,15 +89,16 @@ import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
+import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
-import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.HeadlessException
 import java.awt.Insets
+import java.awt.LayoutManager
 import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.Rectangle
@@ -474,10 +473,8 @@ class LuckyNavigatorPanel(
         selectTopPage(TopPage.HISTORY)
     }
 
-    /** 顶层图标页签栏：按钮紧邻，间距与工具窗图标栏一致。 */
-    private val topPageBar = JPanel(
-        FlowLayout(FlowLayout.LEFT, JBUI.scale(TOP_PAGE_BUTTON_GAP), 0)
-    ).apply {
+    /** 顶层图标页签栏：单行排布；窗口变窄时整体退化为纯图标，页签不会被裁掉。 */
+    private val topPageBar = JPanel(TopPageBarLayout()).apply {
         isOpaque = false
         border = JBUI.Borders.empty(3, 2)
         add(navigatorButton)
@@ -1017,6 +1014,29 @@ class LuckyNavigatorPanel(
         }
         val path = tree.getPathForLocation(event.x, event.y) ?: return false
         val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return false
+        // 组件行：提供跳转源码与整组件收藏入口；其余行没有菜单
+        val component = (node.userObject as? NodeData.Component)?.node
+        if (component != null) {
+            tree.requestFocusInWindow()
+            tree.selectionPath = path
+            val menu = JPopupMenu()
+            val jumpItem = JMenuItem("Jump to Source", AllIcons.General.Locate)
+            jumpItem.addActionListener {
+                if (component.psiClass.isValid) {
+                    navigate(component.psiClass)
+                } else {
+                    refresh()
+                }
+            }
+            menu.add(jumpItem)
+            menu.addSeparator()
+            val addFavorite = JMenuItem(ADD_TO_FAVORITES, LuckyIcons.Favorites)
+            addFavorite.toolTipText = "Organize this component into a favorite folder"
+            addFavorite.addActionListener { showAddComponentToFavoritesMenu(component, event) }
+            menu.add(addFavorite)
+            menu.show(tree, event.x, event.y)
+            return true
+        }
         val item = debugItemOf(node) ?: return false
         val method = item.element as? PsiMethod ?: return false
         tree.requestFocusInWindow()
@@ -1048,17 +1068,48 @@ class LuckyNavigatorPanel(
     }
 
     /**
+     * 组件行「Add to Favorites...」：整类收藏。
+     *
+     * 组件收藏只需类全限定名；展示用的简称与 baseUrl 一并保存，避免收藏页
+     * 为了显示而扫描索引。收藏夹选择菜单与方法收藏共用，已收藏的收藏夹置灰。
+     */
+    private fun showAddComponentToFavoritesMenu(component: LuckyComponentNode, event: MouseEvent) {
+        val className = component.qualifiedName.takeIf { it.isNotBlank() } ?: return
+        val favorite = LuckyFavoriteItem(
+            className = className,
+            methodName = "",
+            parameterTypes = emptyList(),
+            // 打开时按当前项目重新解析模块；这里不做索引查询
+            moduleName = null,
+            componentTitle = component.title.takeIf { it.isNotBlank() },
+            path = component.baseUrl?.text,
+            kind = LuckyFavoriteItem.KIND_COMPONENT,
+            addedAt = System.currentTimeMillis()
+        )
+        showAddToFavoritesMenu(favorite, event.component, Point(event.x, event.y))
+    }
+
+    /**
      * 将当前接口加入收藏夹的二级菜单。
      *
      * 列出全部收藏夹；已存在同一方法的收藏夹置灰，避免重复。末尾提供
      * 「New Folder...」直接新建收藏夹并收藏当前接口。
+     *
+     * 参数类型 `canonicalText` 要解析类型引用（查索引）：启动期索引未就绪时
+     * 在 EDT 上同步读会卡在索引等待（SlowOperations 报错），因此改到后台
+     * 读操作，解析完成后回到 EDT 弹菜单，锚点沿用本次点击的位置。
      */
     private fun showAddToFavoritesMenu(item: LuckyItemNode.Api, event: MouseEvent) {
-        // 读取参数类型属于 PSI 访问，放到读操作中执行
-        val favorite = ReadAction.compute<LuckyFavoriteItem?, RuntimeException> {
-            favoriteOf(item)
-        } ?: return
-        showAddToFavoritesMenu(favorite, event.component, Point(event.x, event.y))
+        val anchor = event.component
+        val point = Point(event.x, event.y)
+        ReadAction.nonBlocking<LuckyFavoriteItem?> { favoriteOf(item) }
+            .finishOnUiThread(ModalityState.nonModal()) { favorite ->
+                if (disposed || project.isDisposed || favorite == null) {
+                    return@finishOnUiThread
+                }
+                showAddToFavoritesMenu(favorite, anchor, point)
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /**
@@ -1107,23 +1158,17 @@ class LuckyNavigatorPanel(
         val service = LuckyFavoritesService.getInstance(project)
         // 收藏夹选择使用平台 ActionPopupMenu：勾选列、快捷键列、悬停样式与 IDE 原生菜单一致
         val group = DefaultActionGroup()
-        // 嵌套收藏夹按“父 / 子”路径展示，可直接收藏到子收藏夹
-        val folders = service.allFoldersWithPaths()
+        // 嵌套收藏夹用级联子菜单展示；接口已经在某收藏夹中时该项置灰
+        val folders = service.folders()
         if (folders.isEmpty()) {
             group.add(platformAction("No favorite folders yet", enabled = false) {})
         } else {
-            folders.forEach { (folder, label) ->
-                val added = folder.items.any { it.key == favorite.key }
-                group.add(
-                    platformAction(
-                        label,
-                        icon = FavoriteIcons.folder(folder.color, folder.icon),
-                        enabled = !added
-                    ) {
-                        addFavoriteToFolder(service, folder.id, favorite)
-                    }
-                )
-            }
+            addFolderChooser(
+                parent = group,
+                folders = folders,
+                selectable = { folder -> folder.items.none { it.key == favorite.key } },
+                onChosen = { folder -> addFavoriteToFolder(service, folder.id, favorite) }
+            )
         }
         group.add(Separator.getInstance())
         group.add(
@@ -1202,8 +1247,12 @@ class LuckyNavigatorPanel(
         )
     }
 
-    /** 收藏页双击接口：反查 PSI 后打开调试页（库方法仍走模块选择）。 */
+    /** 收藏页双击接口：反查 PSI 后打开调试页；组件收藏改为跳转源码。 */
     private fun openFavoriteItem(favorite: LuckyFavoriteItem) {
+        if (favorite.isComponent) {
+            jumpToFavoriteSource(favorite)
+            return
+        }
         resolveFavoriteMethod(favorite) { method, owner ->
             openDebugMethod(method, ownerClass = owner)
         }
@@ -1211,7 +1260,35 @@ class LuckyNavigatorPanel(
 
     /** 收藏页 Jump to Source：反查 PSI 后复用导航跳转逻辑。 */
     private fun jumpToFavoriteSource(favorite: LuckyFavoriteItem) {
+        if (favorite.isComponent) {
+            resolveFavoriteClass(favorite) { psiClass -> navigate(psiClass) }
+            return
+        }
         resolveFavoriteMethod(favorite) { method, _ -> navigate(method) }
+    }
+
+    /** 反查组件收藏对应的 PSI 类；找不到时提示组件可能已被重命名或删除。 */
+    private fun resolveFavoriteClass(favorite: LuckyFavoriteItem, action: (PsiClass) -> Unit) {
+        ReadAction.nonBlocking<PsiClass?> {
+            JavaPsiFacade.getInstance(project)
+                .findClass(favorite.className, GlobalSearchScope.allScope(project))
+        }.finishOnUiThread(ModalityState.nonModal()) { psiClass ->
+            if (disposed || project.isDisposed) {
+                return@finishOnUiThread
+            }
+            if (psiClass == null) {
+                Messages.showWarningDialog(
+                    project,
+                    "Cannot find ${favorite.className}. " +
+                        "The component may have been renamed or removed.",
+                    "Favorite Unavailable"
+                )
+                return@finishOnUiThread
+            }
+            if (psiClass.isValid) {
+                action(psiClass)
+            }
+        }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /**
@@ -2997,13 +3074,33 @@ class LuckyNavigatorPanel(
 
         private var hovered = false
 
+        /** 完整宽度（图标 + 文字 + 左右内边距）。 */
+        val fullSize: Dimension
+            get() = preferredButtonSize()
+
+        /** 精简宽度：只保留图标与内边距；窗口变窄时四个页签仍能完整展示。 */
+        val compactSize: Dimension
+            get() = Dimension(
+                normalIcon.iconWidth + JBUI.scale(TOP_PAGE_BUTTON_PADDING_X * 2),
+                JBUI.scale(TOP_PAGE_BUTTON_SIZE)
+            )
+
+        /** 当前宽度是否足以绘制文字；页签栏放不下全部文字时统一退化为纯图标。 */
+        var textVisible = true
+            set(value) {
+                if (field != value) {
+                    field = value
+                    repaint()
+                }
+            }
+
         init {
             isOpaque = false
             isFocusable = true
             toolTipText = tooltip
             cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-            preferredSize = preferredButtonSize()
-            minimumSize = preferredSize
+            preferredSize = fullSize
+            minimumSize = compactSize
             addMouseListener(object : MouseAdapter() {
                 override fun mouseEntered(event: MouseEvent) {
                     hovered = true
@@ -3061,22 +3158,102 @@ class LuckyNavigatorPanel(
                     g2.stroke = BasicStroke(1f)
                     g2.draw(shape)
                 }
-                // 图标与文字作为整体水平居中，文字基线按行高居中
+                // 空间充足时图标与文字整体水平居中；窄窗口只画图标
                 g2.font = UIUtil.getLabelFont()
                 val metrics = g2.fontMetrics
                 val gap = JBUI.scale(TOP_PAGE_ICON_TEXT_GAP)
-                val contentWidth = normalIcon.iconWidth + gap + metrics.stringWidth(text)
-                val startX = (width - contentWidth) / 2
-                normalIcon.paintIcon(this, g2, startX, (height - normalIcon.iconHeight) / 2)
-                g2.color = UIUtil.getLabelForeground()
-                g2.drawString(
-                    text,
-                    startX + normalIcon.iconWidth + gap,
-                    (height - metrics.height) / 2 + metrics.ascent
-                )
+                if (textVisible) {
+                    val contentWidth = normalIcon.iconWidth + gap + metrics.stringWidth(text)
+                    val startX = (width - contentWidth) / 2
+                    normalIcon.paintIcon(this, g2, startX, (height - normalIcon.iconHeight) / 2)
+                    g2.color = UIUtil.getLabelForeground()
+                    g2.drawString(
+                        text,
+                        startX + normalIcon.iconWidth + gap,
+                        (height - metrics.height) / 2 + metrics.ascent
+                    )
+                } else {
+                    normalIcon.paintIcon(
+                        this,
+                        g2,
+                        (width - normalIcon.iconWidth) / 2,
+                        (height - normalIcon.iconHeight) / 2
+                    )
+                }
             } finally {
                 g2.dispose()
             }
+        }
+    }
+
+    /**
+     * 顶层页签栏布局：单行左对齐，空间不足时整体退化为纯图标。
+     *
+     * 宽度足够时每个页签按「图标 + 文字」的首选宽度展示；放不下全部
+     * 文字时统一换成纯图标并收紧间距，四个页签始终完整可见（名称由
+     * tooltip 提示），不会再折行后被裁掉。图标态与文字态的切换带滞回
+     * 缓冲，窗口拖动停在临界宽度附近时不会来回闪烁。
+     */
+    private class TopPageBarLayout : LayoutManager {
+
+        /** 上一次布局是否处于纯图标态；用于给临界宽度加滞回缓冲。 */
+        private var compact = false
+
+        override fun addLayoutComponent(name: String?, comp: Component?) = Unit
+
+        override fun removeLayoutComponent(comp: Component?) = Unit
+
+        override fun preferredLayoutSize(parent: Container): Dimension =
+            barSize(parent, JBUI.scale(TOP_PAGE_BUTTON_GAP)) { button -> button.fullSize }
+
+        override fun minimumLayoutSize(parent: Container): Dimension =
+            barSize(parent, JBUI.scale(TOP_PAGE_BUTTON_GAP_COMPACT)) { button -> button.compactSize }
+
+        override fun layoutContainer(parent: Container) {
+            val buttons = parent.components.filterIsInstance<TopPageButton>()
+            // 尺寸尚未确定（如工具窗重新停靠的过渡帧）时保持上一次布局，避免闪一帧图标态
+            if (buttons.isEmpty() || parent.width <= 0) {
+                return
+            }
+            val insets = parent.insets
+            val fullGap = JBUI.scale(TOP_PAGE_BUTTON_GAP)
+            val compactGap = JBUI.scale(TOP_PAGE_BUTTON_GAP_COMPACT)
+            val innerWidth = parent.width - insets.left - insets.right
+            val fullWidth = buttons.sumOf { it.fullSize.width } + fullGap * (buttons.size - 1)
+            val compactWidth = buttons.sumOf { it.compactSize.width } + compactGap * (buttons.size - 1)
+            // 放不下全部文字时整排退化为图标；恢复文字多留一段缓冲，避免临界宽度反复切换
+            val useText = TopPageBarSizing.useText(
+                innerWidth, fullWidth, compact, JBUI.scale(TOP_PAGE_BAR_HYSTERESIS)
+            )
+            compact = !useText
+            val gap = if (useText) fullGap else compactGap
+            val available = innerWidth - gap * (buttons.size - 1)
+            var x = insets.left
+            for (button in buttons) {
+                button.textVisible = useText
+                val width = when {
+                    useText -> button.fullSize.width
+                    compactWidth <= innerWidth -> button.compactSize.width
+                    // 极端窄窗口：均分可用宽度，保证每个页签都留有可点击区域
+                    else -> maxOf(JBUI.scale(1), available / buttons.size)
+                }
+                button.setBounds(x, insets.top, width, button.fullSize.height)
+                x += width + gap
+            }
+        }
+
+        /** 页签栏在指定间距与尺寸策略下的首选大小。 */
+        private fun barSize(
+            parent: Container,
+            gap: Int,
+            sizeOf: (TopPageButton) -> Dimension
+        ): Dimension {
+            val insets = parent.insets
+            val buttons = parent.components.filterIsInstance<TopPageButton>()
+            val gaps = gap * (buttons.size - 1).coerceAtLeast(0)
+            val width = buttons.sumOf { sizeOf(it).width } + gaps + insets.left + insets.right
+            val height = (buttons.maxOfOrNull { sizeOf(it).height } ?: 0) + insets.top + insets.bottom
+            return Dimension(width, height)
         }
     }
 
@@ -3602,16 +3779,13 @@ class LuckyNavigatorPanel(
         data class Message(val text: String) : NodeData()
     }
 
-    private inner class NodeRenderer : ColoredTreeCellRenderer() {
+    private inner class NodeRenderer : LuckyRichLineRenderer() {
 
-        /** 当前行渲染出的 path 片段；片段 tag 是它在列表中的下标。 */
-        private var pathSegments: List<LuckyPathSegment> = emptyList()
+        override val expandedFolds: Set<String> get() = this@LuckyNavigatorPanel.expandedFolds
 
-        /** path 实际渲染的文本与样式，用于计算灰色圆角背景的宽度。 */
-        private val pathRendered = ArrayList<RenderedPathFragment>()
+        override val collapsedComments: Set<String> get() = this@LuckyNavigatorPanel.collapsedComments
 
-        /** 当前行的注释；悬停注释片段时展示全文。 */
-        private var currentComment: LuckyComment? = null
+        override val searchText: String get() = searchField.text
 
         override fun customizeCellRenderer(
             tree: JTree,
@@ -3622,9 +3796,7 @@ class LuckyNavigatorPanel(
             row: Int,
             hasFocus: Boolean
         ) {
-            pathSegments = emptyList()
-            pathRendered.clear()
-            currentComment = null
+            resetRichLine()
             val data = (value as? DefaultMutableTreeNode)?.userObject ?: return
             when (data) {
                 is NodeData.Project -> {
@@ -3666,7 +3838,7 @@ class LuckyNavigatorPanel(
                     when {
                         baseUrl != null -> {
                             append("  ", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                            appendPath(baseUrl)
+                            appendRichPath(baseUrl)
                         }
 
                         subtitle != null && (showPackageNames || !isPackageSubtitle(data.node)) -> {
@@ -3675,7 +3847,7 @@ class LuckyNavigatorPanel(
                         }
                     }
                     toolTipText = data.node.qualifiedName
-                    appendComment(data.node.comment)
+                    appendRichComment(data.node.comment)
                 }
 
                 is NodeData.Item -> when (val item = data.node) {
@@ -3691,7 +3863,7 @@ class LuckyNavigatorPanel(
                             val path = item.path
                             if (path != null) {
                                 append("  ", GRAYED_ATTRIBUTES)
-                                appendPath(path)
+                                appendRichPath(path)
                             } else {
                                 item.subtitle?.let {
                                     append("  ", GRAYED_ATTRIBUTES)
@@ -3710,7 +3882,7 @@ class LuckyNavigatorPanel(
                                 "Inherited from $declaredIn"
                             ).joinToString("\n")
                         }
-                        appendComment(item.comment)
+                        appendRichComment(item.comment)
                     }
 
                     is LuckyItemNode.Function -> {
@@ -3720,7 +3892,7 @@ class LuckyNavigatorPanel(
                             append("  ", GRAYED_ATTRIBUTES)
                             appendHighlighted(it, GRAYED_ATTRIBUTES)
                         }
-                        appendComment(item.comment)
+                        appendRichComment(item.comment)
                         toolTipText = item.subtitle?.let { "${item.name} $it" } ?: item.name
                     }
                 }
@@ -3730,218 +3902,6 @@ class LuckyNavigatorPanel(
                     append(data.text, SimpleTextAttributes.GRAYED_ATTRIBUTES)
                 }
             }
-        }
-
-        /** 追加文本，命中当前搜索词的片段用高亮颜色显示；tag 用于鼠标命中。 */
-        private fun appendHighlighted(
-            text: String,
-            attributes: SimpleTextAttributes,
-            tag: Any? = null
-        ) {
-            val ranges = LuckySearchHighlight.rangesOf(text, searchField.text)
-            if (ranges.isEmpty()) {
-                append(text, attributes, tag)
-                return
-            }
-            var cursor = 0
-            for (range in ranges) {
-                if (range.first > cursor) {
-                    append(text.substring(cursor, range.first), attributes, tag)
-                }
-                append(text.substring(range.first, range.last + 1), SEARCH_MATCH_ATTRIBUTES, tag)
-                cursor = range.last + 1
-            }
-            if (cursor < text.length) {
-                append(text.substring(cursor), attributes, tag)
-            }
-        }
-
-        /**
-         * 追加 path 富文本：SpEL token 按编辑器同一套颜色着色，
-         * `${...}` 默认显示配置值，点击后展开原表达式。
-         */
-        private fun appendPath(presentation: LuckyPathPresentation) {
-            pathSegments = presentation.segments
-            val renderedFolds = HashSet<String>()
-            for ((index, segment) in presentation.segments.withIndex()) {
-                val fold = segment.fold
-                if (fold != null && fold.id !in expandedFolds) {
-                    // 同一折叠组的后续片段不再输出，整段替换为配置值
-                    if (renderedFolds.add(fold.id)) {
-                        val attributes = attributesOf(fold.attributesKey)
-                        pathRendered += RenderedPathFragment(fold.text, attributes)
-                        appendHighlighted(fold.text, attributes, index)
-                    }
-                    continue
-                }
-                val attributes = attributesOf(segment)
-                pathRendered += RenderedPathFragment(segment.text, attributes)
-                appendHighlighted(segment.text, attributes, index)
-            }
-        }
-
-        private fun attributesOf(segment: LuckyPathSegment): SimpleTextAttributes = when {
-            segment.grayed -> GRAYED_ATTRIBUTES
-            segment.attributesKey == null -> PATH_TEXT_ATTRIBUTES
-            else -> attributesOf(segment.attributesKey)
-        }
-
-        /**
-         * 追加行尾注释：默认展开，直接显示定长预览（超出部分用省略号）；
-         * 点击预览折叠后只显示 `#`。预览与 `#` 共用同一个片段 tag，整块都
-         * 是点击/悬停热区。
-         */
-        private fun appendComment(comment: LuckyComment?) {
-            if (comment == null) {
-                return
-            }
-            currentComment = comment
-            // 分隔空格也带注释 tag：折叠后行内容变短，热区给足容错，避免点到边缘落空
-            append("  ", GRAYED_ATTRIBUTES, CommentTag)
-            if (comment.key in collapsedComments) {
-                append("#", COMMENT_TOGGLE_ATTRIBUTES, CommentTag)
-                // `#` 右侧补一个同 tag 空格，折叠标记不会只剩一条细线可点
-                append(" ", COMMENT_TOGGLE_ATTRIBUTES, CommentTag)
-            } else {
-                appendHighlighted(commentPreview(comment.text), COMMENT_ATTRIBUTES, CommentTag)
-            }
-        }
-
-        /** 注释预览按固定字符数截断，末尾用省略号表示还有内容。 */
-        private fun commentPreview(text: String): String =
-            if (text.length <= COMMENT_PREVIEW_MAX_CHARS) {
-                text
-            } else {
-                text.take(COMMENT_PREVIEW_MAX_CHARS).trimEnd() + "…"
-            }
-
-        /**
-         * 颜色表里找不到键时回退到键自带的默认属性：其它主题没有为插件
-         * 注册 additionalTextAttributes 时，`${...}` 仍需保留下划线约定样式。
-         */
-        private fun attributesOf(key: TextAttributesKey?): SimpleTextAttributes {
-            if (key == null) {
-                return REGULAR_ATTRIBUTES
-            }
-            val attributes = runCatching {
-                EditorColorsManager.getInstance().globalScheme.getAttributes(key)
-            }.getOrNull()
-            val effective = attributes?.takeUnless { it.isEmpty } ?: key.defaultAttributes
-            return if (effective == null) {
-                REGULAR_ATTRIBUTES
-            } else {
-                SimpleTextAttributes.fromTextAttributes(effective)
-            }
-        }
-
-        /** 像素 x 对应的模型片段；非 path 片段（图标、名称、副标题、注释）返回 null。 */
-        fun segmentAt(x: Int): LuckyPathSegment? {
-            val tag = getFragmentTagAt(x) as? Int ?: return null
-            return pathSegments.getOrNull(tag)
-        }
-
-        /** 像素 x 是否落在注释开关或注释预览上。 */
-        fun isCommentAt(x: Int): Boolean = getFragmentTagAt(x) === CommentTag
-
-        /**
-         * path 圆角背景在文本之前绘制；临时关闭 opaque，避免 super 用行背景
-         * 覆盖圆角矩形（行背景由 JTree 负责绘制）。
-         */
-        override fun paintComponent(g: Graphics) {
-            paintPathBackground(g)
-            val opaque = isOpaque
-            isOpaque = false
-            try {
-                super.paintComponent(g)
-            } finally {
-                isOpaque = opaque
-            }
-        }
-
-        private fun paintPathBackground(g: Graphics) {
-            val bounds = pathBackgroundBounds() ?: return
-            val g2 = g.create() as Graphics2D
-            try {
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                g2.color = PATH_BACKGROUND
-                val arc = JBUI.scale(PATH_BACKGROUND_ARC)
-                g2.fillRoundRect(bounds.x, bounds.y, bounds.width, bounds.height, arc, arc)
-            } finally {
-                g2.dispose()
-            }
-        }
-
-        /** path 文本在行内的像素范围；没有 path 或尚未布局时返回 null。 */
-        private fun pathBackgroundBounds(): Rectangle? {
-            if (pathRendered.isEmpty() || width <= 0 || height <= 0) {
-                return null
-            }
-            val start = firstPathPixel() ?: return null
-            val metrics = getFontMetrics(font ?: return null)
-            val textWidth = pathRendered.sumOf { widthOf(it, metrics) }
-            if (textWidth <= 0) {
-                return null
-            }
-            val paddingX = JBUI.scale(PATH_PADDING_X)
-            val paddingY = JBUI.scale(PATH_PADDING_Y)
-            val blockHeight = (metrics.height + paddingY * 2).coerceAtMost(height)
-            if (blockHeight <= 0) {
-                return null
-            }
-            val left = (start - paddingX).coerceAtLeast(0)
-            val right = (start + textWidth + paddingX).coerceAtMost(width)
-            return if (right <= left) null else Rectangle(left, (height - blockHeight) / 2, right - left, blockHeight)
-        }
-
-        /**
-         * 首个 path 片段的像素 x。
-         *
-         * `SimpleColoredComponent` 不公开片段坐标，按 [PATH_SCAN_STEP] 步长采样
-         * [getFragmentTagAt] 定位 path 区域，再向左回扫到边界；极小 path 逐像素兜底。
-         */
-        private fun firstPathPixel(): Int? {
-            var x = 0
-            while (x < width) {
-                if (isPathPixel(x)) {
-                    var start = x
-                    while (start > 0 && isPathPixel(start - 1)) {
-                        start--
-                    }
-                    return start
-                }
-                x += PATH_SCAN_STEP
-            }
-            for (pixel in 0 until width) {
-                if (isPathPixel(pixel)) {
-                    return pixel
-                }
-            }
-            return null
-        }
-
-        private fun isPathPixel(x: Int): Boolean {
-            val tag = getFragmentTagAt(x) as? Int ?: return false
-            return tag in pathSegments.indices
-        }
-
-        private fun widthOf(fragment: RenderedPathFragment, metrics: FontMetrics): Int {
-            val baseFont = font ?: return metrics.stringWidth(fragment.text)
-            val style = fragment.attributes.fontStyle
-            val styledFont = if (style == baseFont.style) baseFont else baseFont.deriveFont(style)
-            return getFontMetrics(styledFont).stringWidth(fragment.text)
-        }
-
-        /** 鼠标所在片段的悬停文档；注释片段展示全文，其余无文档时回退整行提示。 */
-        override fun getToolTipText(event: MouseEvent): String? {
-            if (getFragmentTagAt(event.x) === CommentTag) {
-                currentComment?.let { return it.text }
-            }
-            val tag = getFragmentTagAt(event.x) as? Int
-            val documentation = tag?.let { pathSegments.getOrNull(it)?.documentation }
-            if (!documentation.isNullOrBlank()) {
-                return documentation
-            }
-            return super.getToolTipText(event)
         }
     }
 
@@ -4032,8 +3992,13 @@ class LuckyNavigatorPanel(
         /** 顶层图标页签：按钮高度、按钮间距、左右内边距与图标文字间距（逻辑像素）。 */
         private const val TOP_PAGE_BUTTON_SIZE = 24
         private const val TOP_PAGE_BUTTON_GAP = 3
+        /** 纯图标态的页签间距：没有文字时视觉更紧凑。 */
+        private const val TOP_PAGE_BUTTON_GAP_COMPACT = 1
         private const val TOP_PAGE_BUTTON_PADDING_X = 8
         private const val TOP_PAGE_ICON_TEXT_GAP = 4
+
+        /** 纯图标态恢复文字所需的额外宽度：阈值处留缓冲，拖动窗口时不会来回切换。 */
+        private const val TOP_PAGE_BAR_HYSTERESIS = 12
 
         /** 顶层页签悬停底色；选中态统一由 [SelectedTabStyle] 提供。 */
         private val TOP_PAGE_HOVER_BACKGROUND = JBColor(Color(0xE9EBEE), Color(0x3F4248))
@@ -4054,44 +4019,8 @@ class LuckyNavigatorPanel(
         /** 调试方法的调用超时范围（秒）；输入框与菜单展示共用。 */
         private val DEBUG_TIMEOUT_SECONDS_RANGE = 1..3600
 
-        /** 搜索命中片段：浅色主题深橙、深色主题亮橙，树行背景上均清晰可辨。 */
-        private val SEARCH_MATCH_ATTRIBUTES = SimpleTextAttributes(
-            SimpleTextAttributes.STYLE_BOLD,
-            JBColor(Color(0x9E6A03), Color(0xFFAF0A))
-        )
-
-        /** path 文本颜色：比方法名更暗，与方法名区分且保持可读性。 */
-        private val PATH_TEXT_ATTRIBUTES = SimpleTextAttributes(
-            SimpleTextAttributes.STYLE_PLAIN,
-            JBColor(Color(0x4B5057), Color(0x9AA4B0))
-        )
-
-        /** path 圆角底色：浅色主题淡灰、深色主题略亮的灰。 */
-        private val PATH_BACKGROUND = JBColor(Color(0xEBECEF), Color(0x4A4E52))
-
-        /** 行尾注释预览（组件与方法共用）：固定字符数，超出截断；灰色斜体与 path、签名区分。 */
-        private const val COMMENT_PREVIEW_MAX_CHARS = 50
-        private val COMMENT_ATTRIBUTES = SimpleTextAttributes(
-            SimpleTextAttributes.STYLE_ITALIC,
-            JBColor(Color(0x7A828E), Color(0x9AA4B0))
-        )
-
-        /** 注释折叠开关 `#`：加粗灰色，作为行内可点击的提示符。 */
-        private val COMMENT_TOGGLE_ATTRIBUTES = SimpleTextAttributes(
-            SimpleTextAttributes.STYLE_BOLD,
-            JBColor(Color(0x6C707E), Color(0xA8ADB8))
-        )
-
-        /** 圆角半径与内边距（逻辑像素，按 DPI 缩放）。 */
-        private const val PATH_BACKGROUND_ARC = 6
-        private const val PATH_PADDING_X = 4
-        private const val PATH_PADDING_Y = 1
-
-        /** 像素采样步长：先粗扫定位 path，再向左回扫边界。 */
-        private const val PATH_SCAN_STEP = 4
-        
         private val REGULAR_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.REGULAR_ATTRIBUTES
-        
+
         private val GRAYED_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.GRAYED_ATTRIBUTES
     }
 }
@@ -4222,12 +4151,6 @@ private object EmptyTabActionIcon : Icon {
 
     override fun paintIcon(component: Component?, g: Graphics, x: Int, y: Int) = Unit
 }
-
-/** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */
-private class RenderedPathFragment(val text: String, val attributes: SimpleTextAttributes)
-
-/** 行尾注释片段的 tag：与 path 的下标 tag 区分，用于点击与悬停命中。 */
-private object CommentTag
 
 /**
  * 在项目图标右下角叠画容器状态角标。
@@ -4394,6 +4317,27 @@ private class RotatingRefreshIcon(private val base: Icon) : Icon {
         /** 每帧旋转 30°，约 720ms 转一圈。 */
         private const val ROTATION_STEP = Math.PI / 6
     }
+}
+
+/**
+ * 顶层页签栏「图标 + 文字」与纯图标之间的切换判定。
+ *
+ * 纯图标态恢复文字需要额外的缓冲宽度：窗口拖动停在临界宽度附近时
+ * 判定结果不会来回翻转，页签不会闪烁；判定只依赖当前宽度，连续拖动
+ * 时最多切换一次。
+ */
+internal object TopPageBarSizing {
+
+    /**
+     * 当前可用宽度下是否展示文字。
+     *
+     * @param available 页签栏扣掉左右内边距后的宽度
+     * @param fullWidth 全部页签文字态下的总宽度（含间距）
+     * @param compactNow 上一次布局是否为纯图标态
+     * @param hysteresis 从纯图标恢复到文字所需的额外宽度
+     */
+    fun useText(available: Int, fullWidth: Int, compactNow: Boolean, hysteresis: Int): Boolean =
+        if (compactNow) available >= fullWidth + hysteresis else available >= fullWidth
 }
 
 /** 搜索词在节点文本中的命中区间，大小写不敏感，供树渲染分段高亮。 */

@@ -299,6 +299,33 @@ class LuckyNavigatorModelBuilder {
         return LuckyNavigatorModel(nodes)
     }
 
+    /**
+     * 按全限定名构建单个组件节点。
+     *
+     * 收藏页展开组件收藏时复用与导航树相同的组件建模（方法收集、HTTP 方法
+     * 与路径解析、注释），保证两处展示一致。必须在 read action 中调用；插件
+     * 关闭、dumb 模式、类不存在或组件构建失败时返回 null。
+     */
+    fun buildComponent(project: Project, className: String): LuckyComponentNode? {
+        if (!LuckyHttpClientSettings.getInstance().isEnabled || DumbService.isDumb(project)) {
+            return null
+        }
+        val psiClass = findClass(project, className) ?: return null
+        // 类型决定条目收集范围（API/DATABASE 取方法，FUNCTION 取注册函数）；
+        // 找不到元数据时按混合组件处理，与全量构建的兜底一致
+        val type = SpelRuntimeSymbols.components(project)
+            .firstOrNull { it.className == className }
+            ?.type
+            ?: ""
+        return runCatching { componentNode(project, psiClass, type) }
+            .onFailure {
+                // 取消信号必须继续向上传播，不能当成构建失败吞掉
+                if (it is ProcessCanceledException) throw it
+                logger.warn("Cannot build the Lucky component node $className", it)
+            }
+            .getOrNull()
+    }
+
     /** 把模型里的模块节点按名称展开成索引，供增量构建复用。 */
     private fun projectNodesByName(model: LuckyNavigatorModel): Map<String, LuckyProjectNode> {
         val result = LinkedHashMap<String, LuckyProjectNode>()

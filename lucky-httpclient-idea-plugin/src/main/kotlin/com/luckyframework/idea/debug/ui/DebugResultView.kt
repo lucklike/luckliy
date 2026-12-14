@@ -26,6 +26,7 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserFactory
 import com.intellij.openapi.fileChooser.FileSaverDescriptor
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
@@ -66,6 +67,7 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonParser
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
@@ -73,9 +75,11 @@ import com.luckyframework.idea.debug.expr.ResultExpressionRegistry
 import com.luckyframework.idea.debug.expr.ResultJsonModel
 import com.luckyframework.idea.debug.expr.SpringResultExpressionEvaluator
 import com.luckyframework.idea.debug.invoke.DebugBinaryResult
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugFileResult
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugParameter
+import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -106,6 +110,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -126,6 +131,16 @@ import javax.swing.SwingUtilities
 import kotlin.math.roundToInt
 
 private val LOG = Logger.getInstance(DebugResultView::class.java)
+
+/**
+ * Bundle 未加载条目的按需加载器。
+ *
+ * 由调试面板按当前结果会话（resultId）与模块组装；成功返回条目原始字节，
+ * 失败抛出带可读信息的异常，由视图在条目预览中展示。
+ */
+fun interface DebugBundleItemLoader {
+    fun load(index: Int): ByteArray
+}
 
 /**
  * Result 页的只读结果视图。
@@ -772,6 +787,39 @@ internal class DebugResultView(
     private var currentBinary: DebugBinaryResult? = null
     private var currentFile: DebugFileResult? = null
 
+    /** 当前 bundle 结果与选中的条目；逐项动作与保存回调据此校验归属。 */
+    private var currentBundle: DebugResultBundle? = null
+    private var currentBundleItem: DebugBundleItem? = null
+
+    /** 当前 Binary 结果或选中 Bundle 条目按内容探测出的类型；无法识别时为 null。 */
+    private var detectedBinaryType: DebugContentType? = null
+
+    /** 已探测过的 Bundle Binary 条目（按条目身份缓存）；null 值表示已探测但无法识别。 */
+    private val bundleItemTypes = IdentityHashMap<DebugBundleItem.Binary, DebugContentType?>()
+
+    /** Binary 结果附件条的摘要文本；用于测试断言并随附件清理。 */
+    private var binarySummaryLabel: JLabel? = null
+
+    /** Bundle 附件条组件：摘要、条目切换、逐项动作与保存路径链接。 */
+    private var bundleSummaryLabel: JLabel? = null
+    private var bundleItemCombo: ComboBox<BundleItemChoice>? = null
+    private var bundleActionsPanel: JPanel? = null
+    private var bundleSavedPathHost: JPanel? = null
+    private var bundleSaveAllButton: JButton? = null
+    private var updatingBundleSelection = false
+
+    /** 当前 bundle 结果的按条目加载器；历史结果、普通结果或旧 launcher 时为 null。 */
+    private var bundleItemLoader: DebugBundleItemLoader? = null
+
+    /** 正在后台加载的条目编号：显示 Loading… 并阻止重复点击。 */
+    private val bundleLoadingIndexes = HashSet<Int>()
+
+    /** 结果代际：结果被替换后丢弃旧的加载回调。 */
+    private var bundleLoadGeneration = 0
+
+    /** 当前文件预览的归属：普通 File 结果或 Bundle 文件条目，异步回调据此丢弃过期结果。 */
+    private var filePreviewKey: Any? = null
+
     /** 文件内容异步读取的代次。 */
     private var fileLoadGeneration = 0
 
@@ -1122,11 +1170,15 @@ internal class DebugResultView(
         baseUrl: String? = null,
         scripted: Boolean = false,
         binary: DebugBinaryResult? = null,
-        file: DebugFileResult? = null
+        file: DebugFileResult? = null,
+        bundle: DebugResultBundle? = null,
+        /** 按条目懒加载未传输条目的加载器；没有结果会话时为 null，不显示 Load 按钮。 */
+        bundleLoader: DebugBundleItemLoader? = null
     ) {
         // 结果已到达：先停掉执行期的加载动画
         stopLoading()
         clearAttachment()
+        bundleItemLoader = if (kind == "bundle") bundleLoader else null
         // 每个结果独立重置表达式栈，但手动选择的数据类型属于这个接口页
         lastBody = body
         lastKind = kind
@@ -1137,7 +1189,12 @@ internal class DebugResultView(
         updateElapsed(elapsedMs)
         fieldComments = comments
         htmlBaseUrl = baseUrl
-        // 二进制与本地文件：文本进入主编辑器、图片走缩放卡片、其余显示提示
+        // 二进制、本地文件与集合结果：文本进入主编辑器、图片走缩放卡片、其余显示提示
+        if (kind == "bundle" && bundle != null) {
+            showBundlePayload(bundle)
+            refreshMeta()
+            return
+        }
         if (kind == "binary" && binary != null) {
             showBinaryPayload(binary)
             refreshMeta()
@@ -1148,9 +1205,12 @@ internal class DebugResultView(
             refreshMeta()
             return
         }
-        // 普通结果：清理上一次 Binary/File 的状态与异步读取回调
+        // 普通结果：清理上一次 Binary/File/Bundle 的状态与异步读取回调
         currentBinary = null
         currentFile = null
+        currentBundle = null
+        currentBundleItem = null
+        filePreviewKey = null
         fileLoadGeneration++
         // 普通结果没有文件扩展名提示，语言按 kind 与正文内容识别
         fileExtensionHint = null
@@ -1187,8 +1247,14 @@ internal class DebugResultView(
     private fun showBinaryPayload(result: DebugBinaryResult) {
         currentBinary = result
         currentFile = null
+        currentBundle = null
+        currentBundleItem = null
+        filePreviewKey = null
         fileLoadGeneration++
-        fileExtensionHint = null
+        detectedBinaryType = DebugContentTypeDetector.detect(result.content)
+        // 文本型 Binary 让编辑器的自动识别也使用同一个探测结果，避免大 XML/日志
+        // 出现“摘要 Txt、胶囊 Xml”之类的口径不一致。
+        fileExtensionHint = detectedBinaryType?.extension
         showBinaryAttachment(result)
         when (val content = classifyBytes(result.content)) {
             is ByteContent.Text -> showTextPreview(content.text, KIND_BINARY)
@@ -1218,19 +1284,37 @@ internal class DebugResultView(
     private fun showFilePayload(result: DebugFileResult) {
         currentFile = result
         currentBinary = null
-        lastShownBody = null
-        val generation = ++fileLoadGeneration
+        currentBundle = null
+        currentBundleItem = null
+        detectedBinaryType = null
         fileExtensionHint = result.path.substringAfterLast('.', "").takeIf { it.isNotBlank() }
         showFileAttachment(result)
+        startFilePreview(File(result.path), result.exists, KIND_FILE, result, result.path)
+    }
 
-        val file = File(result.path)
-        if (!result.exists || !file.isFile) {
-            prepareNonTextPreview(KIND_FILE)
-            showMessageCard("File not found: ${result.path}")
+    /**
+     * 本地文件内容预览：文本进入主编辑器，图片按宽度缩放，其他类型提示用系统应用打开。
+     *
+     * [previewKey] 标识预览归属（普通 File 结果或 Bundle 文件条目），
+     * 异步回调发现归属已切换时直接丢弃结果。
+     */
+    private fun startFilePreview(
+        file: File,
+        exists: Boolean,
+        kind: String,
+        previewKey: Any,
+        displayPath: String
+    ) {
+        lastShownBody = null
+        filePreviewKey = previewKey
+        val generation = ++fileLoadGeneration
+        if (!exists || !file.isFile) {
+            prepareNonTextPreview(kind)
+            showMessageCard("File not found: $displayPath")
             refreshKindControl()
             return
         }
-        prepareNonTextPreview(KIND_FILE)
+        prepareNonTextPreview(kind)
         showMessageCard("Loading file content…")
         refreshKindControl()
         AppExecutorUtil.getAppExecutorService().execute {
@@ -1238,28 +1322,28 @@ internal class DebugResultView(
             // 图片解码与文本探测放在后台，避免大文件在 EDT 上卡顿
             val content = bytes?.let { classifyBytes(it) }
             ApplicationManager.getApplication().invokeLater {
-                if (disposed || generation != fileLoadGeneration || currentFile !== result) {
+                if (disposed || generation != fileLoadGeneration || filePreviewKey !== previewKey) {
                     return@invokeLater
                 }
                 if (content == null) {
-                    prepareNonTextPreview(KIND_FILE)
+                    prepareNonTextPreview(kind)
                     showMessageCard("Cannot read the file content. Use Open to inspect it.")
                     refreshKindControl()
                     refreshMeta()
                     return@invokeLater
                 }
                 when (content) {
-                    is ByteContent.Text -> showTextPreview(content.text, KIND_FILE)
+                    is ByteContent.Text -> showTextPreview(content.text, kind)
                     is ByteContent.Image -> {
-                        prepareNonTextPreview(KIND_FILE)
+                        prepareNonTextPreview(kind)
                         showImageCard(content.image)
                     }
                     ByteContent.Unsupported -> {
-                        prepareNonTextPreview(KIND_FILE)
+                        prepareNonTextPreview(kind)
                         showMessageCard("No built-in preview. Use Open to view it in a system application.")
                     }
                     ByteContent.Empty -> {
-                        prepareNonTextPreview(KIND_FILE)
+                        prepareNonTextPreview(kind)
                         showMessageCard("The file is empty.")
                     }
                 }
@@ -1332,12 +1416,17 @@ internal class DebugResultView(
     /** Binary 附件条：大小、Save 与保存路径链接。 */
     private fun showBinaryAttachment(result: DebugBinaryResult) {
         attachmentPanel.removeAll()
-        val summary = JLabel(
+        val type = detectedBinaryType
+        val summaryText = if (type != null) {
+            "Binary result · ${type.label} · ${formatSize(result.size)}"
+        } else {
             "Binary result · ${formatSize(result.size)}"
-        ).apply {
+        }
+        val summary = JLabel(summaryText).apply {
             font = metaFont
             foreground = SECONDARY_FOREGROUND
         }
+        binarySummaryLabel = summary
         val savedPathHost = JPanel(BorderLayout()).apply { isOpaque = false }
         val actions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
             isOpaque = false
@@ -1402,7 +1491,462 @@ internal class DebugResultView(
         headerPanel.repaint()
     }
 
+    // ===== Bundle 结果 =====
+
+    /** Bundle 条目下拉项：展示格式化后的标签，同时携带原始条目。 */
+    private data class BundleItemChoice(
+        val item: DebugBundleItem,
+        val label: String
+    ) {
+        override fun toString(): String = label
+    }
+
+    /**
+     * 集合型二进制/文件结果：附件条展示摘要、条目切换与逐项动作，
+     * 正文按选中的条目复用单值 Binary/File 的预览。
+     */
+    private fun showBundlePayload(bundle: DebugResultBundle) {
+        currentBundle = bundle
+        currentBundleItem = null
+        currentBinary = null
+        currentFile = null
+        filePreviewKey = null
+        fileLoadGeneration++
+        fileExtensionHint = null
+        detectedBinaryType = null
+        showBundleAttachment(bundle)
+        if (bundle.items.isEmpty()) {
+            prepareNonTextPreview(KIND_BUNDLE)
+            showMessageCard("This bundle is empty.")
+            refreshKindControl()
+            return
+        }
+        selectBundleItem(0)
+    }
+
+    /** Bundle 附件条：摘要 + Save All、条目下拉 + 逐项动作、保存路径链接。 */
+    private fun showBundleAttachment(bundle: DebugResultBundle) {
+        attachmentPanel.removeAll()
+        val summary = JLabel(bundleSummaryText(bundle)).apply {
+            font = metaFont
+            foreground = SECONDARY_FOREGROUND
+            toolTipText = "Collection of binary and file items"
+        }
+        bundleSummaryLabel = summary
+        val savedPathHost = JPanel(BorderLayout()).apply { isOpaque = false }
+        bundleSavedPathHost = savedPathHost
+
+        val hasBinary = bundle.items.any { it is DebugBundleItem.Binary }
+        val saveAll = JButton("Save All…")
+        saveAll.isEnabled = hasBinary
+        saveAll.toolTipText = if (hasBinary) {
+            "Save all binary items to a folder"
+        } else {
+            "No binary items to save"
+        }
+        saveAll.addActionListener {
+            // 已懒加载的条目会替换 currentBundle，点击时以最新的条目清单为准
+            saveAllBundleItems(currentBundle ?: bundle, saveAll, savedPathHost)
+        }
+        bundleSaveAllButton = saveAll
+        val headerActions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            add(saveAll)
+        }
+        val headerRow = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(2, 8, 4, 8)
+            add(summary, BorderLayout.CENTER)
+            add(headerActions, BorderLayout.EAST)
+        }
+
+        val actions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, 8, 0, 0)
+        }
+        bundleActionsPanel = actions
+
+        val combo = ComboBox<BundleItemChoice>().apply {
+            isFocusable = false
+            font = metaFont
+            maximumRowCount = 16
+            isEnabled = bundle.items.isNotEmpty()
+            val current = preferredSize
+            preferredSize = Dimension(JBUI.scale(320), current.height)
+            addItemListener { event ->
+                if (event.stateChange == ItemEvent.SELECTED && !updatingBundleSelection) {
+                    (event.item as? BundleItemChoice)?.let { selectBundleItem(it.item.index) }
+                }
+            }
+        }
+        updatingBundleSelection = true
+        val model = DefaultComboBoxModel<BundleItemChoice>()
+        bundle.items.forEach { model.addElement(BundleItemChoice(it, bundleItemLabel(it))) }
+        combo.model = model
+        if (model.size > 0) {
+            combo.selectedIndex = 0
+        }
+        updatingBundleSelection = false
+        bundleItemCombo = combo
+
+        val selectorRow = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, 8, 4, 8)
+            add(combo, BorderLayout.WEST)
+            add(actions, BorderLayout.CENTER)
+        }
+        val content = JPanel().apply {
+            isOpaque = false
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            add(headerRow)
+            add(selectorRow)
+        }
+        attachmentPanel.add(content, BorderLayout.NORTH)
+        attachmentPanel.add(savedPathHost, BorderLayout.SOUTH)
+        attachmentPanel.isVisible = true
+        attachmentPanel.revalidate()
+        attachmentPanel.repaint()
+        headerPanel.revalidate()
+        headerPanel.repaint()
+    }
+
+    /** 摘要行：条目数、跳过数与帧体里传输的二进制总大小。 */
+    private fun bundleSummaryText(bundle: DebugResultBundle): String {
+        val skipped = bundle.items.count { it is DebugBundleItem.Skipped }
+        return buildString {
+            append("Bundle · ")
+                .append(bundle.items.size)
+                .append(if (bundle.items.size == 1) " item" else " items")
+            if (skipped > 0) {
+                append(" (").append(skipped).append(" skipped)")
+            }
+            if (bundle.items.any { it is DebugBundleItem.Binary }) {
+                append(" · ").append(formatSize(bundle.totalBytes))
+            }
+        }
+    }
+
+    /** 条目下拉的展示文案：序号、名称、类型与大小/路径状态。 */
+    private fun bundleItemLabel(item: DebugBundleItem): String = when (item) {
+        is DebugBundleItem.Binary ->
+            "#${item.index}  ${item.name} · ${bundleTypeLabel(item)} · ${readableSize(binaryItemSize(item))}"
+
+        is DebugBundleItem.File ->
+            "#${item.index}  ${item.name} · File · ${readableSize(item.size)}" +
+                if (item.exists) "" else " · missing"
+
+        is DebugBundleItem.Skipped ->
+            "#${item.index}  ${item.name} · ${bundleSkippedPrefix(item.reason)} · ${item.reason}"
+    }
+
+    /**
+     * Skipped 条目的原因分类：预算/条目数限制属于“未加载”，
+     * 读取异常与空元素才是传输过程中的“跳过”。
+     */
+    private fun bundleSkippedPrefix(reason: String): String = when {
+        reason.startsWith("read failed") -> "Skipped"
+        // 流已读取超预算：内容不完整且不可懒加载，按跳过展示
+        reason == "read exceeded budget" -> "Skipped"
+        reason == "null element" || reason == "cannot open stream" -> "Skipped"
+        else -> "Not loaded"
+    }
+
+    private fun bundleItemTooltip(item: DebugBundleItem): String = when (item) {
+        is DebugBundleItem.Binary ->
+            "${item.name} · ${bundleTypeLabel(item)} · ${readableSize(binaryItemSize(item))}"
+
+        is DebugBundleItem.File -> "${item.name} · ${item.path}"
+        is DebugBundleItem.Skipped -> "${item.name} · ${bundleSkippedPrefix(item.reason)} · ${item.reason}"
+    }
+
+    /** Binary 条目的类型标签：按内容前缀探测，无法识别时回退 Binary。 */
+    private fun bundleTypeLabel(item: DebugBundleItem.Binary): String =
+        bundleItemType(item)?.label ?: "Binary"
+
+    /**
+     * 探测 Binary 条目的内容类型。
+     *
+     * 只复制并嗅探前 [DebugContentTypeDetector.SNIFF_BYTES] 字节，结果按条目身份缓存
+     * （含 null 结果），刷新下拉与切换条目时不重复读取整块切片。
+     */
+    private fun bundleItemType(item: DebugBundleItem.Binary): DebugContentType? {
+        if (bundleItemTypes.containsKey(item)) {
+            return bundleItemTypes[item]
+        }
+        val prefix = item.prefix(DebugContentTypeDetector.SNIFF_BYTES)
+        val detected = DebugContentTypeDetector.detectPrefix(
+            prefix,
+            truncated = item.length > prefix.size
+        )
+        bundleItemTypes[item] = detected
+        return detected
+    }
+
+    private fun binaryItemSize(item: DebugBundleItem.Binary): Long =
+        if (item.size >= 0) item.size else item.length.toLong()
+
+    private fun readableSize(size: Long): String = if (size >= 0) formatSize(size) else "unknown"
+
+    /** 切换当前条目：同步下拉与动作按钮，刷新正文预览与数据类型。 */
+    private fun selectBundleItem(index: Int) {
+        val bundle = currentBundle ?: return
+        val item = bundle.items.firstOrNull { it.index == index } ?: return
+        currentBundleItem = item
+        val combo = bundleItemCombo
+        if (combo != null) {
+            val position = (0 until combo.itemCount)
+                .firstOrNull { combo.getItemAt(it).item === item }
+            if (position != null && combo.selectedIndex != position) {
+                updatingBundleSelection = true
+                combo.selectedIndex = position
+                updatingBundleSelection = false
+            }
+            combo.toolTipText = bundleItemTooltip(item)
+        }
+        bundleSavedPathHost?.let { clearSavedPath(it) }
+        refreshBundleItemActions(bundle, item)
+        when (item) {
+            is DebugBundleItem.Binary -> showBundleBinaryPreview(item)
+            is DebugBundleItem.File -> showBundleFilePreview(item)
+            is DebugBundleItem.Skipped -> showBundleSkippedPreview(item)
+        }
+        refreshKindControl()
+        refreshMeta()
+    }
+
+    /** 清理附件条上的保存链接行，切换条目后不再显示上一个条目的保存路径。 */
+    private fun clearSavedPath(host: JPanel) {
+        if (host.componentCount == 0) {
+            return
+        }
+        host.removeAll()
+        host.revalidate()
+        host.repaint()
+    }
+
+    /**
+     * 逐项动作：Binary 提供 Save…，File 提供 Open / Show in Folder，
+     * 可懒加载的 Skipped 提供 Load（加载中显示 Loading… 并禁用）。
+     */
+    private fun refreshBundleItemActions(bundle: DebugResultBundle, item: DebugBundleItem) {
+        val actions = bundleActionsPanel ?: return
+        actions.removeAll()
+        when (item) {
+            is DebugBundleItem.Binary -> {
+                val save = JButton("Save…")
+                save.addActionListener {
+                    bundleSavedPathHost?.let { host ->
+                        saveBundleItem(bundle, item, save, actions, host)
+                    }
+                }
+                actions.add(save)
+            }
+
+            is DebugBundleItem.File -> {
+                val file = File(item.path)
+                val open = JButton("Open")
+                open.addActionListener { openFile(file) }
+                val folder = JButton("Show in Folder")
+                folder.addActionListener { showInFolder(file) }
+                actions.add(open)
+                actions.add(folder)
+            }
+
+            is DebugBundleItem.Skipped -> {
+                if (item.loadable && bundleItemLoader != null) {
+                    val loading = item.index in bundleLoadingIndexes
+                    val load = JButton(if (loading) "Loading…" else "Load")
+                    load.isEnabled = !loading
+                    load.toolTipText = "Load this item from the running container"
+                    load.addActionListener { requestBundleItemLoad(bundle, item) }
+                    actions.add(load)
+                }
+            }
+        }
+        actions.revalidate()
+        actions.repaint()
+    }
+
+    /**
+     * 在当前结果会话中按需加载指定条目。
+     *
+     * 加载在后台线程执行（网络请求 + 流读取），成功后用 Binary 条目替换原
+     * Skipped 条目并刷新下拉、摘要与预览；结果被替换后旧回调直接丢弃。
+     */
+    private fun requestBundleItemLoad(bundle: DebugResultBundle, item: DebugBundleItem.Skipped) {
+        val loader = bundleItemLoader ?: return
+        if (!item.loadable || item.index in bundleLoadingIndexes) {
+            return
+        }
+        bundleLoadingIndexes.add(item.index)
+        refreshBundleItemActions(bundle, item)
+        val generation = bundleLoadGeneration
+        AppExecutorUtil.getAppExecutorService().execute {
+            val result = runCatching { loader.load(item.index) }
+            ApplicationManager.getApplication().invokeLater {
+                if (disposed || generation != bundleLoadGeneration || currentBundle !== bundle) {
+                    return@invokeLater
+                }
+                bundleLoadingIndexes.remove(item.index)
+                result.fold(
+                    onSuccess = { bytes -> applyLoadedBundleItem(bundle, item, bytes) },
+                    onFailure = { error -> handleBundleLoadFailure(bundle, item, error) }
+                )
+            }
+        }
+    }
+
+    /**
+     * 加载成功：把 Skipped 条目替换成 Binary，更新摘要与 Save All 状态，
+     * 下拉项标签同步为 Binary 标签，并重新选中该条目展示加载后的内容。
+     */
+    private fun applyLoadedBundleItem(
+        bundle: DebugResultBundle,
+        item: DebugBundleItem.Skipped,
+        bytes: ByteArray
+    ) {
+        val position = bundle.items.indexOfFirst { it.index == item.index }
+        if (position < 0) {
+            return
+        }
+        val loaded = DebugBundleItem.Binary(
+            index = item.index,
+            name = item.name,
+            size = bytes.size.toLong(),
+            body = bytes,
+            offset = 0,
+            length = bytes.size
+        )
+        val items = bundle.items.toMutableList()
+        items[position] = loaded
+        val updated = DebugResultBundle(
+            items = items,
+            totalBytes = bundle.totalBytes + bytes.size,
+            omittedCount = (bundle.omittedCount - 1).coerceAtLeast(0)
+        )
+        currentBundle = updated
+        replaceBundleChoice(loaded)
+        bundleSummaryLabel?.text = bundleSummaryText(updated)
+        val hasBinary = updated.items.any { it is DebugBundleItem.Binary }
+        bundleSaveAllButton?.let { button ->
+            button.isEnabled = hasBinary
+            button.toolTipText = if (hasBinary) {
+                "Save all binary items to a folder"
+            } else {
+                "No binary items to save"
+            }
+        }
+        selectBundleItem(item.index)
+    }
+
+    /** 用替换后的条目更新下拉模型中的对应项，保持原选中位置不变。 */
+    private fun replaceBundleChoice(item: DebugBundleItem) {
+        val combo = bundleItemCombo ?: return
+        val position = (0 until combo.itemCount)
+            .firstOrNull { combo.getItemAt(it).item.index == item.index } ?: return
+        val selected = combo.selectedIndex
+        updatingBundleSelection = true
+        try {
+            combo.removeItemAt(position)
+            combo.insertItemAt(BundleItemChoice(item, bundleItemLabel(item)), position)
+            if (selected in 0 until combo.itemCount) {
+                combo.selectedIndex = selected
+            }
+        } finally {
+            updatingBundleSelection = false
+        }
+    }
+
+    /** 加载失败：保留 Skipped 条目并恢复 Load 按钮，切到该条目展示失败原因。 */
+    private fun handleBundleLoadFailure(
+        bundle: DebugResultBundle,
+        item: DebugBundleItem.Skipped,
+        error: Throwable
+    ) {
+        if (currentBundle !== bundle) {
+            return
+        }
+        selectBundleItem(item.index)
+        prepareNonTextPreview(KIND_SKIPPED)
+        showMessageCard("Cannot load item #${item.index}: ${errorMessageOf(error)}")
+        refreshKindControl()
+        refreshMeta()
+    }
+
+    /** Binary 条目预览：文本进入主编辑器并自动识别格式，图片走缩放卡片，其余提示保存查看。 */
+    private fun showBundleBinaryPreview(item: DebugBundleItem.Binary) {
+        currentBinary = null
+        currentFile = null
+        filePreviewKey = null
+        fileLoadGeneration++
+        val detected = bundleItemType(item)
+        detectedBinaryType = detected
+        // 内容能识别时以内容格式为准；无法识别时才回退到条目名后缀。
+        fileExtensionHint = detected?.extension
+            ?: item.name.substringAfterLast('.', "").takeIf { it.isNotBlank() }
+        when (val content = classifyBytes(item.bytes())) {
+            is ByteContent.Text -> showTextPreview(content.text, KIND_BINARY)
+            is ByteContent.Image -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showImageCard(content.image)
+            }
+
+            ByteContent.Unsupported -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showMessageCard(
+                    "No built-in preview for this binary content. Use Save… to save it locally."
+                )
+            }
+
+            ByteContent.Empty -> {
+                prepareNonTextPreview(KIND_BINARY)
+                showMessageCard("The binary item is empty.")
+            }
+        }
+    }
+
+    /** File 条目预览：路径与单值 File 结果一致，由 IDE 端同机读取内容。 */
+    private fun showBundleFilePreview(item: DebugBundleItem.File) {
+        currentBinary = null
+        currentFile = null
+        detectedBinaryType = null
+        fileExtensionHint = item.path.substringAfterLast('.', "").takeIf { it.isNotBlank() }
+            ?: item.name.substringAfterLast('.', "").takeIf { it.isNotBlank() }
+        startFilePreview(File(item.path), item.exists, KIND_FILE, item, item.path)
+    }
+
+    /** 未传输条目：预算/条目数限制说明未加载，读取异常说明被跳过。 */
+    private fun showBundleSkippedPreview(item: DebugBundleItem.Skipped) {
+        currentBinary = null
+        currentFile = null
+        filePreviewKey = null
+        fileLoadGeneration++
+        fileExtensionHint = null
+        detectedBinaryType = null
+        prepareNonTextPreview(KIND_SKIPPED)
+        showMessageCard(
+            if (bundleSkippedPrefix(item.reason) == "Not loaded") {
+                "Item not loaded: ${item.reason}"
+            } else {
+                "Item skipped: ${item.reason}"
+            }
+        )
+    }
+
     private fun clearAttachment() {
+        bundleSummaryLabel = null
+        binarySummaryLabel = null
+        detectedBinaryType = null
+        bundleItemTypes.clear()
+        bundleItemCombo = null
+        bundleActionsPanel = null
+        bundleSavedPathHost = null
+        bundleSaveAllButton = null
+        updatingBundleSelection = false
+        // 新结果/清空时丢弃旧的加载器与后台回调
+        bundleItemLoader = null
+        bundleLoadingIndexes.clear()
+        bundleLoadGeneration++
         if (!attachmentPanel.isVisible && attachmentPanel.componentCount == 0) {
             return
         }
@@ -1458,17 +2002,158 @@ internal class DebugResultView(
         savedPathHost: JPanel
     ) {
         val bytes = result.content
-        val descriptor = FileSaverDescriptor(
-            "Save Binary Result",
-            "Save the binary result to a local file"
+        saveBytesWithDialog(
+            bytes = bytes,
+            suggestedName = saveFileName(null, bytes),
+            dialogTitle = "Save Binary Result",
+            dialogDescription = "Save the binary result to a local file",
+            errorPrefix = "Cannot save the result",
+            saveButton = saveButton,
+            actions = actions,
+            savedPathHost = savedPathHost,
+            isCurrent = { currentBinary === result }
         )
+    }
+
+    /** 保存当前选中的 Bundle 二进制条目：与单值 Binary 相同的对话框、写盘与路径反馈。 */
+    private fun saveBundleItem(
+        bundle: DebugResultBundle,
+        item: DebugBundleItem.Binary,
+        saveButton: JButton,
+        actions: JPanel,
+        savedPathHost: JPanel
+    ) {
+        val bytes = item.bytes()
+        saveBytesWithDialog(
+            bytes = bytes,
+            suggestedName = saveFileName(item.name, bytes),
+            dialogTitle = "Save Bundle Item",
+            dialogDescription = "Save the bundle item to a local file",
+            errorPrefix = "Cannot save the bundle item",
+            saveButton = saveButton,
+            actions = actions,
+            savedPathHost = savedPathHost,
+            isCurrent = { currentBundle === bundle && currentBundleItem === item }
+        )
+    }
+
+    /**
+     * Save All：选择目标文件夹后把全部 Binary 条目写到该目录。
+     *
+     * File 条目本身已在本机，由 Open / Show in Folder 处理，不参与保存。
+     */
+    private fun saveAllBundleItems(
+        bundle: DebugResultBundle,
+        saveAllButton: JButton,
+        savedPathHost: JPanel
+    ) {
+        val binaries = bundle.items.filterIsInstance<DebugBundleItem.Binary>()
+        if (binaries.isEmpty()) {
+            return
+        }
+        val descriptor = FileChooserDescriptor(false, true, false, false, false, false)
+            .withTitle("Save All Bundle Items")
+            .withDescription("Choose a folder for the binary items")
+        val selected = FileChooserFactory.getInstance()
+            .createFileChooser(descriptor, project, null)
+            .choose(project)
+            .firstOrNull() ?: return
+        saveAllBundleItemsToDirectory(bundle, binaries, File(selected.path), saveAllButton, savedPathHost)
+    }
+
+    /** Save All 的异步执行：写盘后恢复按钮状态，展示保存链接与失败明细。 */
+    private fun saveAllBundleItemsToDirectory(
+        bundle: DebugResultBundle,
+        binaries: List<DebugBundleItem.Binary>,
+        directory: File,
+        saveAllButton: JButton,
+        savedPathHost: JPanel
+    ) {
+        saveAllButton.isEnabled = false
+        saveAllButton.text = "Saving…"
+        val actions = saveAllButton.parent as? JPanel
+        val spinner = AsyncProcessIcon("Saving bundle items")
+        actions?.add(spinner, 0)
+        actions?.revalidate()
+        actions?.repaint()
+        spinner.resume()
+
+        AppExecutorUtil.getAppExecutorService().execute {
+            val startedAt = System.currentTimeMillis()
+            val result = runCatching { writeBundleItems(binaries, directory) }
+                .getOrElse { error ->
+                    BundleWriteResult(
+                        emptyList(),
+                        listOf(error.message ?: error.javaClass.name)
+                    )
+                }
+            // 与单项保存一致：保留最短反馈时间，避免状态一闪而过
+            val remaining = MIN_SAVE_FEEDBACK_MS - (System.currentTimeMillis() - startedAt)
+            if (remaining > 0) {
+                try {
+                    Thread.sleep(remaining)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            ApplicationManager.getApplication().invokeLater {
+                spinner.suspend()
+                actions?.remove(spinner)
+                spinner.dispose()
+                saveAllButton.text = "Save All…"
+                saveAllButton.isEnabled = currentBundle === bundle &&
+                    bundle.items.any { it is DebugBundleItem.Binary }
+                actions?.revalidate()
+                actions?.repaint()
+                if (disposed) {
+                    return@invokeLater
+                }
+                if (result.failures.isNotEmpty()) {
+                    Messages.showErrorDialog(
+                        project,
+                        "Some bundle items could not be saved:\n" +
+                            result.failures.joinToString("\n"),
+                        "Save All Bundle Items"
+                    )
+                }
+                if (currentBundle !== bundle) {
+                    return@invokeLater
+                }
+                if (result.files.isNotEmpty()) {
+                    val count = result.files.size
+                    showSavedLink(
+                        savedPathHost,
+                        "Saved $count ${if (count == 1) "item" else "items"} to: ${directory.absolutePath}",
+                        directory
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 保存二进制内容：文件对话框确定路径后后台写入，按钮旁显示旋转动画；
+     * 完成后把保存路径作为可点击链接显示在 Result 顶部。
+     */
+    private fun saveBytesWithDialog(
+        bytes: ByteArray,
+        suggestedName: String,
+        dialogTitle: String,
+        dialogDescription: String,
+        errorPrefix: String,
+        saveButton: JButton,
+        actions: JPanel,
+        savedPathHost: JPanel,
+        isCurrent: () -> Boolean
+    ) {
+        val descriptor = FileSaverDescriptor(dialogTitle, dialogDescription)
         val dialog = FileChooserFactory.getInstance().createSaveFileDialog(descriptor, project)
-        val wrapper = dialog.save(defaultBinaryFileName(bytes)) ?: return
+        val wrapper = dialog.save(suggestedName) ?: return
         val target = wrapper.file
 
         saveButton.isEnabled = false
         saveButton.text = "Saving…"
-        val spinner = AsyncProcessIcon("Saving binary result")
+        val spinner = AsyncProcessIcon("Saving result")
         actions.add(spinner, 0)
         actions.revalidate()
         actions.repaint()
@@ -1476,7 +2161,7 @@ internal class DebugResultView(
 
         AppExecutorUtil.getAppExecutorService().execute {
             val startedAt = System.currentTimeMillis()
-            val error = runCatching { Files.write(target.toPath(), bytes) }.exceptionOrNull()
+            val error = writeBytes(target, bytes)
             // 小文件写入几乎瞬间完成；保留最短反馈时间，让动画和完成状态可见
             val remaining = MIN_SAVE_FEEDBACK_MS - (System.currentTimeMillis() - startedAt)
             if (remaining > 0) {
@@ -1500,13 +2185,13 @@ internal class DebugResultView(
                 if (error != null) {
                     Messages.showErrorDialog(
                         project,
-                        "Cannot save the result: ${error.message}",
-                        "Save Binary Result"
+                        "$errorPrefix: ${error.message}",
+                        dialogTitle
                     )
                     return@invokeLater
                 }
-                // 结果已被新的二进制结果替换时，不再往旧卡片上追加路径
-                if (currentBinary !== result) {
+                // 结果已被新的结果替换时，不再往旧卡片上追加路径
+                if (!isCurrent()) {
                     return@invokeLater
                 }
                 showSavedPath(savedPathHost, target)
@@ -1514,15 +2199,246 @@ internal class DebugResultView(
         }
     }
 
+    /** 写盘失败时返回异常，由调用方统一弹窗。 */
+    private fun writeBytes(target: File, bytes: ByteArray): Throwable? =
+        runCatching { Files.write(target.toPath(), bytes) }.exceptionOrNull()
+
+    /** Save All 的执行结果：[files] 是成功写出的文件，[failures] 是逐项失败说明。 */
+    private data class BundleWriteResult(
+        val files: List<File>,
+        val failures: List<String>
+    )
+
+    /** 逐项写出 Binary 条目；目录与条目重名都自动追加 -1 / -2 后缀，不覆盖已有文件。 */
+    private fun writeBundleItems(
+        items: List<DebugBundleItem.Binary>,
+        directory: File
+    ): BundleWriteResult {
+        if (!directory.exists() && !directory.mkdirs()) {
+            return BundleWriteResult(emptyList(), listOf("Cannot create folder ${directory.absolutePath}"))
+        }
+        if (!directory.isDirectory) {
+            return BundleWriteResult(emptyList(), listOf("Not a folder: ${directory.absolutePath}"))
+        }
+        val usedNames = HashSet<String>()
+        directory.listFiles()?.forEach { usedNames.add(it.name.lowercase(Locale.ROOT)) }
+        val files = ArrayList<File>()
+        val failures = ArrayList<String>()
+        for (item in items) {
+            val bytes = item.bytes()
+            val name = uniqueBundleFileName(saveFileName(item.name, bytes), usedNames)
+            val target = File(directory, name)
+            val error = writeBytes(target, bytes)
+            if (error == null) {
+                files.add(target)
+            } else {
+                failures.add("${item.name}: ${error.message ?: error.javaClass.name}")
+            }
+        }
+        return BundleWriteResult(files, failures)
+    }
+
+    /**
+     * Binary 与 Bundle 保存的统一命名入口。
+     *
+     * 有可用名称时以内容类型为准：已有扩展名与探测结果冲突就换成探测出的扩展名
+     * （如 `photo.jpg` 实为 PNG 时保存为 `photo.png`）。同族后缀（`jpeg`/`jpg`、
+     * `docx` 与 zip、带 XML 声明的 `xhtml`）不算冲突；`txt` 是文本探测的兜底结果，
+     * 名称声明的是自定义文本后缀（如 `.md`、`.log`、`.conf`）时保留原名，声明的是
+     * 结构化文本格式（`.json`、`.html` 等）或明确二进制格式时仍改成 `.txt`。像
+     * `report.2026` 这种版本号后缀不算扩展名，会补上探测出的 `.json` 等后缀；
+     * 内容无法识别时保留原名；隐藏文件（如 `.env`）始终保留原名。保存前会剥离
+     * `.bak`/`.tmp`/`.crdownload` 等临时后缀，避免产生 `page.html.html`。
+     *
+     * 没有名称（单值 Binary）或名称是 `[index]` 占位名时，回退
+     * `debug-result.<探测扩展名|bin>`；单值保存与 Bundle 保存必须走同一规则。
+     */
+    private fun saveFileName(name: String?, bytes: ByteArray): String {
+        val type = DebugContentTypeDetector.detect(bytes)
+        val sanitized = name?.let { sanitizeFileName(it) }
+            ?: return defaultBinaryFileName(type)
+        if (isHiddenFileName(sanitized)) {
+            return sanitized
+        }
+        if (type == null) {
+            return sanitized
+        }
+        // 先剥离备份/下载临时后缀，后续冲突判定与改写都基于真实名称
+        val candidate = stripTransientSuffixes(sanitized)
+        if (isHiddenFileName(candidate)) {
+            return candidate
+        }
+        if (!hasExtension(candidate)) {
+            return truncateFileName("$candidate.${type.extension}", MAX_BUNDLE_FILE_NAME)
+        }
+        val current = candidate.substringAfterLast('.')
+        if (isCompatibleExtension(current, type.extension)) {
+            return candidate
+        }
+        // 普通文本只覆盖结构化文本或明确二进制格式的名称：`.md`、`.log`、`.conf`
+        // 这类自定义文本后缀不算与内容冲突。
+        if (type.extension == "txt") {
+            val extension = current.lowercase(Locale.ROOT)
+            if (extension !in BINARY_FILE_EXTENSIONS &&
+                extension !in STRUCTURED_TEXT_FILE_EXTENSIONS
+            ) {
+                return candidate
+            }
+        }
+        val stem = candidate.substringBeforeLast('.')
+        return truncateFileName("$stem.${type.extension}", MAX_BUNDLE_FILE_NAME)
+    }
+
+    /** 循环剥离末尾的备份/下载临时后缀；整体只有临时后缀时保持原样。 */
+    private fun stripTransientSuffixes(name: String): String {
+        var current = name
+        while (true) {
+            val dot = current.lastIndexOf('.')
+            if (dot <= 0) {
+                return current
+            }
+            val suffix = current.substring(dot + 1).lowercase(Locale.ROOT)
+            if (suffix !in TRANSIENT_FILE_SUFFIXES) {
+                return current
+            }
+            val base = current.substring(0, dot)
+            if (base.isEmpty() || base == "." || base == "..") {
+                return current
+            }
+            current = base
+        }
+    }
+
+    /** 已有扩展名与探测类型是否同族：别名后缀，或探测结果本身是更粗的容器格式。 */
+    private fun isCompatibleExtension(current: String, detected: String): Boolean {
+        val name = current.lowercase(Locale.ROOT)
+        val type = detected.lowercase(Locale.ROOT)
+        return name == type || name in EXTENSION_FAMILIES[type].orEmpty()
+    }
+
+    /** `.env` 这类只有前导点的隐藏文件没有扩展名，但也不应强行补 `.txt`。 */
+    private fun isHiddenFileName(name: String): Boolean =
+        name.startsWith(".") && name.indexOf('.', 1) < 0
+
+    /**
+     * 文件名是否已带可信扩展名：已知扩展名，或以字母开头的普通短后缀。
+     * 这样 `report.2026`、`v1.2` 不会被误认为已有扩展名。
+     */
+    private fun hasExtension(name: String): Boolean {
+        val dot = name.lastIndexOf('.')
+        if (dot <= 0 || dot == name.length - 1) {
+            return false
+        }
+        val extension = name.substring(dot + 1)
+        return extension.lowercase(Locale.ROOT) in KNOWN_FILE_EXTENSIONS ||
+            PLAUSIBLE_FILE_EXTENSION.matches(extension)
+    }
+
+    /**
+     * 清洗单个文件名片段：只保留最后一段路径，替换 Windows 非法字符并去掉尾部点号；
+     * 空名、`.`、`..` 与 `[index]` 占位名返回 null。
+     */
+    private fun sanitizeFileName(raw: String): String? {
+        val base = raw.trim().substringAfterLast('/').substringAfterLast('\\')
+        if (base.isEmpty() || base == "." || base == ".." || BARE_INDEX_NAME.matches(base)) {
+            return null
+        }
+        var cleaned = buildString {
+            for (ch in base) {
+                append(
+                    if (ch in INVALID_FILE_NAME_CHARS || ch.code < 0x20 || ch.code == 0x7F) '_' else ch
+                )
+            }
+        }.trimEnd('.')
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            return null
+        }
+        val stem = cleaned.substringBefore('.').trim().uppercase(Locale.ROOT)
+        if (stem in WINDOWS_RESERVED_FILE_NAMES) {
+            cleaned = "_$cleaned"
+        }
+        return truncateFileName(cleaned, MAX_BUNDLE_FILE_NAME)
+    }
+
+    /** 超长文件名截断：同时限制字符数与 UTF-8 字节数，并保留扩展名。 */
+    private fun truncateFileName(name: String, maxLength: Int): String {
+        if (name.length <= maxLength &&
+            name.toByteArray(StandardCharsets.UTF_8).size <= MAX_BUNDLE_FILE_NAME_BYTES
+        ) {
+            return name
+        }
+        val dot = name.lastIndexOf('.')
+        val extension = if (dot > 0) name.substring(dot).takeIf { it.length <= 16 } else null
+        val ext = extension ?: ""
+        val base = if (extension != null) name.substring(0, dot) else name
+        val maxBaseChars = (maxLength - ext.length).coerceAtLeast(1)
+        val maxBaseBytes = (MAX_BUNDLE_FILE_NAME_BYTES -
+            ext.toByteArray(StandardCharsets.UTF_8).size).coerceAtLeast(1)
+        return truncateUtf8(base, maxBaseChars, maxBaseBytes) + ext
+    }
+
+    /** 按 UTF-16 字符数与 UTF-8 字节数截断，避免拆开代理对或多字节字符。 */
+    private fun truncateUtf8(value: String, maxChars: Int, maxBytes: Int): String {
+        var chars = 0
+        var bytes = 0
+        var index = 0
+        while (index < value.length && chars < maxChars) {
+            val codePoint = value.codePointAt(index)
+            val charCount = Character.charCount(codePoint)
+            if (chars + charCount > maxChars) {
+                break
+            }
+            val byteCount = String(Character.toChars(codePoint))
+                .toByteArray(StandardCharsets.UTF_8).size
+            if (bytes + byteCount > maxBytes) {
+                break
+            }
+            chars += charCount
+            bytes += byteCount
+            index += charCount
+        }
+        return value.substring(0, index)
+    }
+
+    /** 目录内文件名去重：冲突时在扩展名前追加 -1、-2 …；[used] 用小写名适配大小写不敏感文件系统。 */
+    private fun uniqueBundleFileName(desired: String, used: MutableSet<String>): String {
+        val dot = desired.lastIndexOf('.')
+        val base = if (dot > 0) desired.substring(0, dot) else desired
+        val extension = if (dot > 0) desired.substring(dot) else ""
+        var suffix = 0
+        while (true) {
+            val suffixText = if (suffix == 0) "" else "-$suffix"
+            val candidate = fitBundleFileName(base, suffixText, extension)
+            if (used.add(candidate.lowercase(Locale.ROOT))) {
+                return candidate
+            }
+            suffix++
+        }
+    }
+
+    /** 先为 -N 后缀预留空间再截断，避免追加后缀后重新超过长度上限。 */
+    private fun fitBundleFileName(base: String, suffix: String, extension: String): String {
+        val maxChars = (MAX_BUNDLE_FILE_NAME - extension.length - suffix.length).coerceAtLeast(1)
+        val maxBytes = (MAX_BUNDLE_FILE_NAME_BYTES -
+            extension.toByteArray(StandardCharsets.UTF_8).size -
+            suffix.toByteArray(StandardCharsets.UTF_8).size).coerceAtLeast(1)
+        return truncateUtf8(base, maxChars, maxBytes) + suffix + extension
+    }
+
     /** 保存完成后的路径链接：点击直接打开保存的文件。 */
     private fun showSavedPath(host: JPanel, file: File) {
+        showSavedLink(host, "Saved to: ${file.absolutePath}", file)
+    }
+
+    /** 保存完成后的提示链接：点击打开保存的文件或目录。 */
+    private fun showSavedLink(host: JPanel, text: String, target: File) {
         host.removeAll()
         val link = LinkLabel<Unit>(
-            "Saved to: ${file.absolutePath}",
+            text,
             null,
-            LinkListener { _, _ -> openFile(file) }
+            LinkListener { _, _ -> openFile(target) }
         ).apply {
-            toolTipText = file.absolutePath
+            toolTipText = target.absolutePath
             border = JBUI.Borders.empty(0, 16, 8, 16)
         }
         host.add(link, BorderLayout.WEST)
@@ -1590,24 +2506,9 @@ internal class DebugResultView(
     private fun readFilePreview(file: File): ByteArray? =
         runCatching { Files.readAllBytes(file.toPath()) }.getOrNull()
 
-    /** 保存对话框的建议文件名：按 PNJ/JPEG/GIF/BMP/PDF/ZIP 魔数给出扩展名。 */
-    private fun defaultBinaryFileName(bytes: ByteArray): String {
-        fun startsWith(vararg prefix: Int): Boolean {
-            if (bytes.size < prefix.size) {
-                return false
-            }
-            return prefix.indices.all { (bytes[it].toInt() and 0xFF) == prefix[it] }
-        }
-        return when {
-            startsWith(0x89, 0x50, 0x4E, 0x47) -> "debug-result.png"
-            startsWith(0xFF, 0xD8, 0xFF) -> "debug-result.jpg"
-            startsWith(0x47, 0x49, 0x46) -> "debug-result.gif"
-            startsWith(0x42, 0x4D) -> "debug-result.bmp"
-            startsWith(0x25, 0x50, 0x44, 0x46) -> "debug-result.pdf"
-            startsWith(0x50, 0x4B) -> "debug-result.zip"
-            else -> "debug-result.bin"
-        }
-    }
+    /** 无名结果的默认保存名：按内容探测结果给出扩展名，无法识别时回退 `.bin`。 */
+    private fun defaultBinaryFileName(type: DebugContentType?): String =
+        "debug-result.${type?.extension ?: "bin"}"
 
     private fun formatSize(size: Long): String = when {
         size < 1024 -> "$size B"
@@ -1691,6 +2592,9 @@ internal class DebugResultView(
         clearAttachment()
         currentBinary = null
         currentFile = null
+        currentBundle = null
+        currentBundleItem = null
+        filePreviewKey = null
         fileExtensionHint = null
         fileLoadGeneration++
     }
@@ -1722,6 +2626,9 @@ internal class DebugResultView(
         originalReturnFields = null
         currentBinary = null
         currentFile = null
+        currentBundle = null
+        currentBundleItem = null
+        filePreviewKey = null
         fileExtensionHint = null
         fileLoadGeneration++
         clearAttachment()
@@ -1821,25 +2728,16 @@ internal class DebugResultView(
                 // 先排队交回焦点（必要时重建编辑器），落定扫光排在其后播放，
                 // 否则扫光会被编辑器重建、结果格式化这些 EDT 重活卡住
                 expressionBar.requestInputFocus()
-                // 小结果同步格式化（百毫秒以内）；大结果在后台已经美化好，
-                // 上屏即最终形态，落定扫光结束后不再整篇替换。
-                // 只有美化失败（非法 JSON）才退回旧路径：紧凑 JSON 上屏，动画后补格式化
-                val formatNow = json.length <= SYNC_FORMAT_CHARS
                 // 先只做胶囊落定（260ms 扫光），结果正文的文档替换、折叠/注释
                 // 与补全模型都推迟到扫光结束后：这些工作必须在 EDT 上执行，
                 // 与动画同帧进行时会把扫光和面板内其它 Swing 动画一起冻住。
+                // 正文美化用纯文本格式化器：大结果已在后台算好，小结果上屏时
+                // 现算；不再走平台格式化，避免 JSON Schema 注入扫描冻住 EDT。
                 expressionBar.setApplied(
                     appliedExpressions.map { it.expression },
                     onSettled = {
                         if (!disposed && !project.isDisposed && generation == expressionGeneration) {
-                            showExpressionResult(
-                                json,
-                                formatNow = formatNow,
-                                preformattedJson = preformatted
-                            )
-                            if (preformatted == null) {
-                                scheduleExpressionBeautify(generation, json)
-                            }
+                            showExpressionResult(json, preformattedJson = preformatted)
                         }
                     }
                 )
@@ -1917,8 +2815,12 @@ internal class DebugResultView(
         if (json.length <= SYNC_FORMAT_CHARS || json.length > DebugRenderLimits.MAX_RENDERED_CHARS) {
             return null
         }
-        return runCatching { PRETTY_JSON.toJson(JsonParser.parseString(json)) }.getOrNull()
+        return prettyJson(json)
     }
+
+    /** 纯文本 JSON 美化：不建 PSI、不触发平台格式化；非法 JSON 返回 null。 */
+    private fun prettyJson(json: String): String? =
+        runCatching { PRETTY_JSON.toJson(JsonParser.parseString(json)) }.getOrNull()
 
     /**
      * 展示表达式结果：JSON 数据模型 + 折叠/注释/补全与当前展示格式保持同步。
@@ -1927,17 +2829,16 @@ internal class DebugResultView(
      * 对应格式再写回编辑器，避免数据类型下拉与正文不一致。无法转换时退回
      * JSON 视图并同步下拉选择。
      *
-     * [formatNow] 为 false 时不在这里做平台格式化：求值路径的大结果
-     * 已经通过 [preformattedJson] 在后台美化好，上屏后不再改正文；
-     * 只有美化失败时才留给 [scheduleExpressionBeautify] 在落定扫光之后补做，
-     * 避免平台格式化（百毫秒到秒级）冻住动画。
+     * 正文美化只走纯文本 [PRETTY_JSON]：平台 JSON 格式化会枚举注入语言
+     * （JSON Schema 正则注入器逐个元素查询 Schema 服务）并构建整篇格式模型，
+     * MB 级正文在 EDT 上实测能占用数十秒；回退/编辑胶囊时同步执行会直接
+     * 触发 IDE 的 freeze 检测。
      *
-     * [preformattedJson] 是后台线程用纯文本格式化器算好的正文：命中时直接
-     * 上屏并写入 [formattedJsonCache]，关闭/回退不再重新格式化。
+     * [preformattedJson] 是求值路径在后台线程提前算好的正文：命中时直接
+     * 上屏；回退路径先查 [formattedJsonCache]，未命中再按需纯文本美化。
      */
     private fun showExpressionResult(
         json: String,
-        formatNow: Boolean = true,
         preformattedJson: String? = null
     ) {
         val renderStartNs = System.nanoTime()
@@ -1948,15 +2849,18 @@ internal class DebugResultView(
         } else {
             DebugResultFormatConverter.convert(json, DebugDataFormat.JSON, targetFormat)
         }
-        // 回到已经展示过的结果：复用格式化文本，省掉整篇重格式化；
-        // 缓存未命中时，大结果用提前算好的美化正文（求值路径已传入，回退路径现算）
+        // 回到已经展示过的结果：复用格式化文本；缓存未命中时，大结果用提前算好的
+        // 美化正文（求值路径已传入，回退路径现算）。超过展示阈值的正文保持原样，
+        // 不为了缩进把整段大 JSON 再解析一遍。
         val cached = if (display == null) formattedJsonCache[json] else null
-        val preformat = if (display == null && cached == null) {
-            preformattedJson ?: preformatLargeResult(json)
+        val pretty = if (display == null && cached == null &&
+            json.length <= DebugRenderLimits.MAX_RENDERED_CHARS
+        ) {
+            preformattedJson ?: prettyJson(json)
         } else {
             null
         }
-        val formattedAhead = cached ?: preformat
+        val formattedAhead = cached ?: pretty
         if (display == null) {
             // 当前格式没有可用的转换结果（或本来就是 JSON）：以 JSON 展示并同步下拉
             if (targetFormat != DebugDataFormat.JSON) {
@@ -1964,19 +2868,11 @@ internal class DebugResultView(
                 refreshKindControl()
             }
             showBody(formattedAhead ?: json, ResultLanguage.JSON)
-            if (cached == null && preformat != null) {
-                formattedJsonCache[json] = preformat
+            if (pretty != null && pretty != json) {
+                formattedJsonCache[json] = pretty
             }
         } else {
             showBody(display, targetLanguage)
-        }
-        if (!rawDisplay && formatNow && cached == null && preformat == null) {
-            // 结果只做紧凑序列化；缩进与换行交给平台格式化器，与编辑器 Reformat Code 一致。
-            // 表格展示时当前卡片不是编辑器，必须显式指定 JSON 编辑器，格式化与折叠才不会被跳过
-            formatWithPlatform(jsonPsiFile, jsonField)
-            if (display == null) {
-                rememberFormattedJson(json)
-            }
         }
         updateJsonDocumentation()
         refreshComments()
@@ -1989,42 +2885,6 @@ internal class DebugResultView(
         }
     }
 
-    /** 记住本次结果的格式化正文；紧凑 JSON 不变时下次回退直接复用。 */
-    private fun rememberFormattedJson(json: String) {
-        // 单行显示下文档被压成一行，缓存会在切回多行时露馅，不记
-        if (singleLine) {
-            return
-        }
-        val text = jsonField.document.text
-        if (text.isNotBlank() && text != json) {
-            formattedJsonCache[json] = text
-        }
-    }
-
-    /**
-     * 落定扫光结束后的结果美化兜底：小结果补字段注释/行尾注释重建；
-     * 大结果只有在后台美化失败（非法 JSON）时才在这里补一次平台格式化。
-     *
-     * 延迟一拍执行：无论收尾来自扫光自然结束还是胶囊行重建，都不在
-     * 布局/绘制过程中改文档；代次或正文变化后直接跳过，不把旧格式化写进新结果。
-     */
-    private fun scheduleExpressionBeautify(generation: Int, json: String) {
-        ApplicationManager.getApplication().invokeLater {
-            if (disposed || project.isDisposed) {
-                return@invokeLater
-            }
-            if (generation != expressionGeneration || lastShownBody != json) {
-                return@invokeLater
-            }
-            // 小结果已经同步格式化过，这里只补注释重建
-            if (!rawDisplay && formattedJsonCache[json] == null) {
-                formatWithPlatform(jsonPsiFile, jsonField)
-                rememberFormattedJson(json)
-            }
-            updateJsonDocumentation()
-            refreshComments()
-        }
-    }
 
     /** 表达式结果与返回类型字段不对应：应用期间移除 key 的悬停文档。 */
     private fun updateJsonDocumentation() {
@@ -2115,19 +2975,25 @@ internal class DebugResultView(
     /**
      * 自动识别出的数据类型视觉：文案、图标与颜色都按返回值类型与正文推断。
      *
-     * JSON / HTML / XML 由 kind 与正文开头识别；二进制结果没有文本正文，
-     * 直接回退到 kind 本身（如 Binary）。
+     * JSON / HTML / XML 由 kind 与正文开头识别；二进制结果优先使用内容探测出的
+     * 类型（如 PNG / PDF），无法识别时回退到 kind 本身（如 Binary）。
      */
     private fun autoKindVisual(): KindVisual {
         val body = lastBody
         if (body == null) {
-            return if (lastKind.equals(KIND_BINARY, ignoreCase = true) ||
-                lastKind.equals(KIND_FILE, ignoreCase = true)
-            ) {
-                KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
-            } else {
-                TEXT_KIND
+            if (lastKind.equals(KIND_BINARY, ignoreCase = true)) {
+                detectedBinaryType?.let { return detectedVisual(it) }
             }
+            return if (lastKind.equals(KIND_TEXT, ignoreCase = true)) {
+                TEXT_KIND
+            } else {
+                KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+            }
+        }
+        if (lastKind.equals(KIND_BINARY, ignoreCase = true)) {
+            // Binary 的类型胶囊、摘要和保存命名都以内容探测为唯一来源；
+            // 只有探测失败时才继续走正文格式回退。
+            detectedBinaryType?.let { return detectedVisual(it) }
         }
         return when (resultLanguage(lastKind, body)) {
             ResultLanguage.JSON -> JSON_KIND
@@ -2137,12 +3003,25 @@ internal class DebugResultView(
             ResultLanguage.PROPERTIES -> PROPERTIES_KIND
             ResultLanguage.JAVA -> JAVA_KIND
             ResultLanguage.SQL -> SQL_KIND
-            ResultLanguage.TEXT -> if (lastKind.equals(KIND_TEXT, ignoreCase = true)) {
-                TEXT_KIND
-            } else {
-                KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
+            ResultLanguage.TEXT -> when {
+                lastKind.equals(KIND_BINARY, ignoreCase = true) -> TEXT_KIND
+                lastKind.equals(KIND_TEXT, ignoreCase = true) -> TEXT_KIND
+                else -> KindVisual(kindDisplayName(lastKind), NEUTRAL_KIND_COLOR, kindIcon(lastKind))
             }
         }
+    }
+
+    /** 探测出的类型对应的类型胶囊视觉：文本格式复用现有配色，其余使用平台文件图标。 */
+    private fun detectedVisual(type: DebugContentType): KindVisual = when (type.extension) {
+        "json" -> JSON_KIND
+        "xml" -> XML_KIND
+        "html" -> HTML_KIND
+        "yaml" -> YAML_KIND
+        "properties" -> PROPERTIES_KIND
+        "java" -> JAVA_KIND
+        "sql" -> SQL_KIND
+        "txt" -> TEXT_KIND
+        else -> KindVisual(type.label, NEUTRAL_KIND_COLOR, kindIcon(type.extension))
     }
 
     /** 数据类型下拉的悬停说明：当前类型来源、是否经过格式转换以及转换是否可用。 */
@@ -2663,7 +3542,8 @@ internal class DebugResultView(
 
     private fun updateElapsed(elapsedMs: Long) {
         elapsedBadge.isVisible = elapsedMs > 0
-        elapsedBadge.text = if (elapsedMs > 0) "$elapsedMs ms" else ""
+        // 按量级切换单位，与历史记录保持一致（3.4 s / 938 ms）
+        elapsedBadge.text = if (elapsedMs > 0) DebugElapsedFormat.format(elapsedMs) else ""
     }
 
     /** 失败时第三个胶囊展示错误标题；去掉与状态胶囊重复的 ERROR 前缀。 */
@@ -3102,7 +3982,7 @@ internal class DebugResultView(
             return
         }
         when (languageOfCard(currentCard)) {
-            ResultLanguage.JSON -> formatWithPlatform(jsonPsiFile)
+            ResultLanguage.JSON -> formatJsonResult(cardField(currentCard))
             ResultLanguage.XML -> formatWithPlatform(xmlPsiFile)
             // HTML PSI 在后台创建，未就绪时跳过（入口此时置灰）
             ResultLanguage.HTML -> htmlPsiFile?.let { formatWithPlatform(it) } ?: ensureHtmlPsiReady()
@@ -3115,6 +3995,28 @@ internal class DebugResultView(
     }
 
     /**
+     * JSON 结果格式化：小正文交给平台格式化器，保留注释与不完整 JSON 的
+     * 排版能力；超过 [SYNC_FORMAT_CHARS] 的大正文改用纯文本美化。
+     *
+     * 平台 JSON 格式化会枚举注入语言（JSON Schema 正则注入器逐个元素查询
+     * Schema 服务）并构建整篇格式模型，MB 级正文在 EDT 上实测能占用数十秒。
+     */
+    private fun formatJsonResult(field: EditorTextField?) {
+        val target = field ?: return
+        val text = target.document.text
+        if (text.isEmpty()) {
+            return
+        }
+        if (text.length <= SYNC_FORMAT_CHARS) {
+            formatWithPlatform(jsonPsiFile, target)
+            return
+        }
+        val pretty = prettyJson(text) ?: return
+        target.setText(if (singleLine) toSingleLine(pretty) else pretty)
+        scheduleFoldRegions(target.getEditor(false), ResultLanguage.JSON)
+    }
+
+    /**
      * 纯文本渲染下点击 Format Result：先格式化，再升级为完整渲染。
      *
      * 格式化后的正文可能仍然超过展示阈值，但这是用户主动选择：
@@ -3123,10 +4025,13 @@ internal class DebugResultView(
     private fun formatAndRenderRaw(language: ResultLanguage) {
         val raw = lastShownBody ?: return
         val formatted = when (language) {
-            ResultLanguage.JSON -> runCatching {
-                PRETTY_JSON.toJson(JsonParser.parseString(raw))
-            }.getOrNull()
-            else -> formatWithTemporaryEditor(raw, language)
+            ResultLanguage.JSON -> prettyJson(raw)
+            // 超大正文的平台格式化会冻住 EDT：保留原文，直接升级为完整渲染
+            else -> if (raw.length <= SYNC_FORMAT_CHARS) {
+                formatWithTemporaryEditor(raw, language)
+            } else {
+                null
+            }
         } ?: raw
         // 用户主动格式化后升级为完整渲染；同一结果后续切换单行等仍保持完整渲染
         fullRenderOverride = true
@@ -3190,6 +4095,16 @@ internal class DebugResultView(
         val target = field ?: return
         val document = target.document
         if (document.textLength == 0) {
+            return
+        }
+        // 大正文的平台格式化要枚举注入语言并构建整篇格式模型，在 EDT 上
+        // 能占用数十秒；JSON 已在小正文以外的场景改走纯文本美化，其余语言
+        // 的大正文不再同步格式化，避免再次触发 IDE 的 freeze 检测。
+        if (document.textLength > SYNC_FORMAT_CHARS) {
+            LOG.info(
+                "Skip platform formatting: chars=${document.textLength}, " +
+                    "language=${languageOfField(target)}"
+            )
             return
         }
         val before = document.text
@@ -3294,7 +4209,91 @@ internal class DebugResultView(
 
     internal fun messageModeForTest(): Boolean = currentCard == CARD_BINARY
 
+    /** 消息卡片当前展示的提示文本；非消息卡片时返回 null。 */
+    internal fun messageTextForTest(): String? {
+        if (currentCard != CARD_BINARY) {
+            return null
+        }
+        return binaryPanel.components.filterIsInstance<JLabel>().firstOrNull()?.text
+    }
+
     internal fun attachmentVisibleForTest(): Boolean = attachmentPanel.isVisible
+
+    /** Binary 结果附件条摘要文本；非 Binary 结果时为 null。 */
+    internal fun binarySummaryForTest(): String? = binarySummaryLabel?.text
+
+    /** Bundle 附件条摘要文本；非 bundle 结果时为 null。 */
+    internal fun bundleSummaryForTest(): String? = bundleSummaryLabel?.text
+
+    /** Bundle 条目下拉的全部标签。 */
+    internal fun bundleItemLabelsForTest(): List<String> {
+        val combo = bundleItemCombo ?: return emptyList()
+        return (0 until combo.itemCount).map { combo.getItemAt(it).label }
+    }
+
+    /** 当前选中的 Bundle 条目编号；未选中返回 -1。 */
+    internal fun selectedBundleItemIndexForTest(): Int {
+        val combo = bundleItemCombo ?: return -1
+        val position = combo.selectedIndex
+        if (position < 0 || position >= combo.itemCount) {
+            return -1
+        }
+        return combo.getItemAt(position).item.index
+    }
+
+    /** 模拟在条目下拉里选中指定编号的条目。 */
+    internal fun selectBundleItemForTest(index: Int) {
+        val combo = bundleItemCombo ?: return
+        val position = (0 until combo.itemCount)
+            .firstOrNull { combo.getItemAt(it).item.index == index } ?: return
+        combo.selectedIndex = position
+    }
+
+    /** 当前条目的动作按钮文字。 */
+    internal fun bundleItemActionTextsForTest(): List<String> =
+        bundleActionsPanel?.components?.filterIsInstance<JButton>()?.map { it.text } ?: emptyList()
+
+    /** 模拟点击当前条目的指定动作按钮（如 Load）；找不到时返回 false。 */
+    internal fun clickBundleItemActionForTest(text: String): Boolean {
+        val button = bundleActionsPanel?.components?.filterIsInstance<JButton>()
+            ?.firstOrNull { it.text == text } ?: return false
+        button.doClick(0)
+        return true
+    }
+
+    /** 正在后台加载的 Bundle 条目编号。 */
+    internal fun loadingBundleItemIndexesForTest(): Set<Int> = bundleLoadingIndexes.toSet()
+
+    /** Save All 按钮当前是否可用。 */
+    internal fun bundleSaveAllEnabledForTest(): Boolean = bundleSaveAllButton?.isEnabled == true
+
+    /** 当前单值 Binary 结果的保存建议文件名；非 Binary 结果时为 null。 */
+    internal fun suggestedBinaryFileNameForTest(): String? {
+        val binary = currentBinary ?: return null
+        return saveFileName(null, binary.content)
+    }
+
+    /** 直接调用保存命名入口；用于表驱动覆盖同族后缀与冲突边界。 */
+    internal fun saveFileNameForTest(name: String?, bytes: ByteArray): String =
+        saveFileName(name, bytes)
+
+    /** 当前条目对应的保存建议文件名；非 Binary 条目返回 null。 */
+    internal fun suggestedBundleFileNameForTest(): String? {
+        val item = currentBundleItem as? DebugBundleItem.Binary ?: return null
+        return saveFileName(item.name, item.bytes())
+    }
+
+    /** 直接把当前选中的 Binary 条目写到指定文件；用于绕过文件对话框验证保存逻辑。 */
+    internal fun saveSelectedBundleItemToForTest(target: File): Boolean {
+        val item = currentBundleItem as? DebugBundleItem.Binary ?: return false
+        return writeBytes(target, item.bytes()) == null
+    }
+
+    /** 直接把 Bundle 里全部 Binary 条目写到指定目录；用于绕过目录选择验证 Save All。 */
+    internal fun saveAllBundleItemsToForTest(directory: File): List<File> {
+        val bundle = currentBundle ?: return emptyList()
+        return writeBundleItems(bundle.items.filterIsInstance<DebugBundleItem.Binary>(), directory).files
+    }
 
     /** 当前结果是否停留在 JSON 表格视图。 */
     internal fun tableModeForTest(): Boolean = currentCard == CARD_TABLE
@@ -3933,6 +4932,83 @@ internal class DebugResultView(
         private const val KIND_BINARY = "binary"
         private const val KIND_FILE = "file"
 
+        /** 集合结果的 kind 名：条目清单与未传输占位。 */
+        private const val KIND_BUNDLE = "bundle"
+        private const val KIND_SKIPPED = "skipped"
+
+        /** Bundle 保存文件名清洗：非法字符、占位名与长度上限。 */
+        private const val INVALID_FILE_NAME_CHARS = "<>:\"/\\|?*"
+        private val BARE_INDEX_NAME = Regex("""\[\d+]""")
+        private const val MAX_BUNDLE_FILE_NAME = 120
+
+        /** 常见文件系统的单名称字节上限更低，字符上限之外再按 UTF-8 字节兜底。 */
+        private const val MAX_BUNDLE_FILE_NAME_BYTES = 200
+
+        /** 扩展名以字母开头且不超过 16 个字符；数字后缀（如 2026）不算扩展名。 */
+        private val PLAUSIBLE_FILE_EXTENSION = Regex("[A-Za-z][A-Za-z0-9]{0,15}")
+
+        /** 含数字开头、短后缀等无法用普通规则覆盖的已知扩展名。 */
+        private val KNOWN_FILE_EXTENSIONS = setOf(
+            "7z", "apk", "avi", "avif", "bmp", "bz2", "class", "csv", "doc", "docx",
+            "epub", "exe", "gif", "gz", "heic", "htm", "html", "ico", "jar", "java",
+            "jpeg", "jpg", "json", "mov", "mp3", "mp4", "msg", "odp", "ods", "odt",
+            "ole", "pdf", "plist", "png", "ppt", "pptx", "properties", "props", "ps",
+            "rar", "rss", "rtf", "sql", "sqlite", "svg", "tar", "text", "tif", "tiff",
+            "txt", "war", "wav", "webp", "xhtml", "xls", "xlsx", "xml", "xsd", "xsl",
+            "xslt", "xz", "yaml", "yml", "zip"
+        )
+
+        /**
+         * 同族扩展名：探测结果只是别名，或比名称更粗的容器格式。
+         *
+         * ZIP 头无法区分 docx/xlsx，XML 头无法区分 xsd/svg/带 XML 声明的 xhtml，
+         * OLE 头无法区分 doc/xls/ppt；这些情况保留名称，避免把真实文档改成
+         * `.zip`/`.xml`。
+         */
+        private val EXTENSION_FAMILIES = mapOf(
+            "jpg" to setOf("jpeg"),
+            "tiff" to setOf("tif"),
+            "html" to setOf("htm", "xhtml"),
+            "yaml" to setOf("yml"),
+            "properties" to setOf("props", "ini", "cfg", "conf"),
+            "xml" to setOf("xsd", "xsl", "xslt", "rss", "plist", "svg", "xhtml"),
+            "gz" to setOf("tgz"),
+            "zip" to setOf(
+                "docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "odt", "ods", "odp",
+                "epub", "jar", "war", "apk", "aar"
+            ),
+            "ole" to setOf("doc", "xls", "ppt", "msg")
+        )
+
+        /** 名称声明了明确的二进制/文档格式：内容实为普通文本时仍按内容改成 `.txt`。 */
+        private val BINARY_FILE_EXTENSIONS = setOf(
+            "7z", "aar", "apk", "avi", "avif", "bin", "bmp", "bz2", "class", "dll",
+            "dmg", "doc", "docm", "docx", "dylib", "elf", "epub", "exe", "flac", "gif",
+            "gz", "heic", "ico", "iso", "jar", "jpeg", "jpg", "mov", "mp3", "mp4",
+            "msg", "msi", "odp", "ods", "odt", "ogg", "ole", "otf", "pdf", "png",
+            "ppt", "pptm", "pptx", "ps", "psd", "rar", "rtf", "so", "sqlite", "tar",
+            "tgz", "tif", "tiff", "ttf", "war", "wav", "webm", "webp", "wmv", "woff",
+            "woff2", "xls", "xlsm", "xlsx", "xz", "zip"
+        )
+
+        /** 已知的结构化文本格式后缀：内容实为普通文本时仍按冲突改成 `.txt`。 */
+        private val STRUCTURED_TEXT_FILE_EXTENSIONS = setOf(
+            "htm", "html", "java", "json", "plist", "properties", "props", "rss",
+            "sql", "svg", "xhtml", "xml", "xsd", "xsl", "xslt", "yaml", "yml"
+        )
+
+        /** 下载/备份临时后缀：保存时剥离，避免 `page.html.bak` 这类名称重写成重复后缀。 */
+        private val TRANSIENT_FILE_SUFFIXES = setOf(
+            "bak", "crdownload", "download", "old", "orig", "part", "partial", "temp", "tmp"
+        )
+
+        /** Windows 设备名不能作为文件名主干，统一加下划线前缀。 */
+        private val WINDOWS_RESERVED_FILE_NAMES = setOf(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        )
+
         /** 保存反馈的最短显示时间：避免小文件写入时动画一闪而过。 */
         private const val MIN_SAVE_FEEDBACK_MS = 300L
 
@@ -3940,9 +5016,10 @@ internal class DebugResultView(
         private const val MAX_FORMATTED_CACHE = 6
 
         /**
-         * 求值结果同步格式化的正文上限（字符）。
-         * 实测平台格式化 5KB 约 44ms、20KB 约 100ms；再大改用后台纯文本
-         * 美化（[PRETTY_JSON]），上屏即最终形态，EDT 不再二次替换正文。
+         * 平台格式化允许在 EDT 同步执行的正文上限（字符）。
+         * 实测平台格式化 5KB 约 44ms、20KB 约 100ms；再大改走后台/纯文本
+         * 美化（[PRETTY_JSON]）或跳过平台格式化，避免 JSON Schema 注入扫描
+         * 与整篇格式模型在 EDT 上占用数十秒。
          */
         private const val SYNC_FORMAT_CHARS = 20_000
 

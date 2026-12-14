@@ -1,5 +1,6 @@
 package com.luckyframework.idea.debug.invoke
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
@@ -9,6 +10,7 @@ import com.luckyframework.idea.debug.rpc.DebugTimeoutException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -203,6 +205,165 @@ class DebugCallExecutorTest {
         assertEquals("", outcome.body)
     }
 
+    @Test
+    fun `bundle result slices frame body into typed items`() {
+        val content = byteArrayOf(1, 2, 3, 4, 5)
+        val payload = JsonObject().apply {
+            addProperty("returnType", "java.util.List<byte[]>")
+            addProperty("resultKind", "bundle")
+            addProperty("count", 4)
+            addProperty("omittedCount", 1)
+            addProperty("bodyBytes", content.size)
+            add("items", JsonArray().apply {
+                add(bundleItem(0, "binary", "[0]", size = 3, offset = 0, length = 3))
+                add(bundleItem(1, "binary", "data.bin", size = 2, offset = 3, length = 2))
+                add(JsonObject().apply {
+                    addProperty("index", 2)
+                    addProperty("kind", "file")
+                    addProperty("name", "a.txt")
+                    addProperty("path", "/tmp/a.txt")
+                    addProperty("size", 12)
+                    addProperty("exists", true)
+                })
+                add(JsonObject().apply {
+                    addProperty("index", 3)
+                    addProperty("kind", "skipped")
+                    addProperty("name", "[3]")
+                    addProperty("reason", "item limit")
+                    addProperty("size", -1)
+                })
+            })
+        }
+        val executor = executorWith(payload, body = content)
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertEquals("bundle", outcome.kind)
+        assertEquals("", outcome.body)
+        assertNull(outcome.binary)
+        assertNull(outcome.file)
+        val bundle = requireNotNull(outcome.bundle)
+        assertEquals(5L, bundle.totalBytes)
+        assertEquals(1, bundle.omittedCount)
+        assertEquals(4, bundle.items.size)
+
+        val first = bundle.items[0] as DebugBundleItem.Binary
+        assertEquals(0, first.index)
+        assertEquals("[0]", first.name)
+        assertEquals(3L, first.size)
+        assertArrayEquals(byteArrayOf(1, 2, 3), first.bytes())
+
+        val second = bundle.items[1] as DebugBundleItem.Binary
+        assertEquals("data.bin", second.name)
+        assertArrayEquals(byteArrayOf(4, 5), second.bytes())
+
+        val file = bundle.items[2] as DebugBundleItem.File
+        assertEquals("/tmp/a.txt", file.path)
+        assertEquals(12L, file.size)
+        assertTrue(file.exists)
+
+        val skipped = bundle.items[3] as DebugBundleItem.Skipped
+        assertEquals("item limit", skipped.reason)
+        assertFalse("missing loadable flag defaults to false", skipped.loadable)
+        assertNull(outcome.resultId)
+    }
+
+    @Test
+    fun `bundle result parses resultId and lazy loadable flags`() {
+        val payload = JsonObject().apply {
+            addProperty("returnType", "java.util.List<byte[]>")
+            addProperty("resultKind", "bundle")
+            addProperty("resultId", "result-1")
+            addProperty("count", 2)
+            addProperty("omittedCount", 2)
+            add("items", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("index", 0)
+                    addProperty("kind", "skipped")
+                    addProperty("name", "[0]")
+                    addProperty("reason", "budget exhausted")
+                    addProperty("size", 10)
+                    addProperty("loadable", true)
+                })
+                add(JsonObject().apply {
+                    addProperty("index", 1)
+                    addProperty("kind", "skipped")
+                    addProperty("name", "[1]")
+                    addProperty("reason", "read exceeded budget")
+                    addProperty("size", 10)
+                })
+            })
+        }
+        val executor = executorWith(payload)
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertEquals("result-1", outcome.resultId)
+        val items = requireNotNull(outcome.bundle).items
+        assertTrue((items[0] as DebugBundleItem.Skipped).loadable)
+        assertFalse((items[1] as DebugBundleItem.Skipped).loadable)
+    }
+
+    @Test
+    fun `bundle binary items degrade when frame body or slice is missing`() {
+        val payload = JsonObject().apply {
+            addProperty("returnType", "java.util.List<byte[]>")
+            addProperty("resultKind", "bundle")
+            addProperty("bodyBytes", 2)
+            add("items", JsonArray().apply {
+                add(bundleItem(0, "binary", "[0]", size = 2, offset = 0, length = 2))
+                add(bundleItem(1, "binary", "[1]", size = 5, offset = 1, length = 5))
+            })
+        }
+
+        val valid = executorWith(payload, body = byteArrayOf(7, 8))
+            .invoke(target()) as DebugCallOutcome.Success
+        val bundle = requireNotNull(valid.bundle)
+        assertArrayEquals(byteArrayOf(7, 8), (bundle.items[0] as DebugBundleItem.Binary).bytes())
+        val outOfRange = bundle.items[1] as DebugBundleItem.Skipped
+        assertEquals("body unavailable", outOfRange.reason)
+
+        val withoutBody = executorWith(payload, body = null)
+            .invoke(target()) as DebugCallOutcome.Success
+        assertTrue(withoutBody.bundle!!.items[0] is DebugBundleItem.Skipped)
+    }
+
+    @Test
+    fun `bundle empty binary items do not require frame body`() {
+        val executor = executorWith(JsonObject().apply {
+            addProperty("returnType", "java.util.List<byte[]>")
+            addProperty("resultKind", "bundle")
+            addProperty("bodyBytes", 0)
+            add("items", JsonArray().apply {
+                add(bundleItem(0, "binary", "[0]", size = 0, offset = 0, length = 0))
+            })
+        }, body = null)
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        val item = requireNotNull(outcome.bundle).items[0] as DebugBundleItem.Binary
+        assertEquals(0L, item.size)
+        assertEquals(0, item.bytes().size)
+    }
+
+    @Test
+    fun `bundle without items is empty`() {
+        val executor = executorWith(JsonObject().apply {
+            addProperty("returnType", "java.util.List<byte[]>")
+            addProperty("resultKind", "bundle")
+            add("items", JsonArray())
+        })
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertEquals("bundle", outcome.kind)
+        assertEquals("", outcome.body)
+        val bundle = requireNotNull(outcome.bundle)
+        assertTrue(bundle.items.isEmpty())
+        assertEquals(0L, bundle.totalBytes)
+        assertEquals(0, bundle.omittedCount)
+    }
+
     private fun executorWith(payload: JsonObject, body: ByteArray? = null): DebugCallExecutor =
         DebugCallExecutor { _, _ -> okResponse(payload, body = body) }
 
@@ -243,6 +404,22 @@ class DebugCallExecutorTest {
         addProperty("returnType", "java.lang.String")
         addProperty("resultKind", "text")
         addProperty("result", "ok")
+    }
+
+    private fun bundleItem(
+        index: Int,
+        kind: String,
+        name: String,
+        size: Long,
+        offset: Long,
+        length: Long
+    ): JsonObject = JsonObject().apply {
+        addProperty("index", index)
+        addProperty("kind", kind)
+        addProperty("name", name)
+        addProperty("size", size)
+        addProperty("offset", offset)
+        addProperty("length", length)
     }
 
     private fun target(vararg parameters: DebugParameter): DebugTarget = DebugTarget(

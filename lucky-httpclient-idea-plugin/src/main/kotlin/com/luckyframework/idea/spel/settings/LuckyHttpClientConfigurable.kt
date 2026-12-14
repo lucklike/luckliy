@@ -14,11 +14,13 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.wm.WindowManager
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
+import com.intellij.ui.JBIntSpinner
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.IconUtil
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBUI
+import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
 import com.luckyframework.idea.spel.component.EditorTabIconRefresher
@@ -72,6 +74,17 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
 
     private val stdHint = hint("接口行标记与配置文件之间的双向跳转；缺失提示只影响行标记，不修改源码。")
 
+    private val bundleBudgetSpinner = JBIntSpinner(
+        DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES_MB,
+        DebugProtocol.MIN_BUNDLE_MAX_BYTES_MB,
+        DebugProtocol.MAX_BUNDLE_MAX_BYTES_MB
+    )
+
+    private val bundleBudgetHint = hint(
+        "集合结果（二进制资源列表）单次传输的总预算；超出后条目显示为未加载，单值结果不受影响。" +
+            "修改后需重启调试容器生效。"
+    )
+
     private val iconButtons = JPanel().apply {
         layout = BoxLayout(this, BoxLayout.X_AXIS)
         add(browseButton)
@@ -119,6 +132,11 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
             .addComponent(stdScopeBox)
             .addComponent(stdMissingBox)
             .addComponent(stdHint)
+            .addVerticalGap(16)
+            .addSeparator()
+            .addComponent(JLabel("调试容器"))
+            .addLabeledComponent("集合结果传输预算（MB）：", bundleBudgetSpinner)
+            .addComponent(bundleBudgetHint)
             .panel
             .apply { border = JBUI.Borders.empty(12) }
     }
@@ -130,7 +148,8 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
             iconEnabledBox.isSelected != settings.isComponentIconEnabled ||
             iconPathField.text.trim() != settings.componentIconPath ||
             selectedScope() != settings.stdConfigFileScope ||
-            stdMissingBox.isSelected != settings.stdConfigMissingHint
+            stdMissingBox.isSelected != settings.stdConfigMissingHint ||
+            bundleBudgetSpinner.number != settings.debugBundleMaxBytesMb
     }
 
     override fun apply() {
@@ -141,6 +160,7 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
         settings.componentIconPath = iconPathField.text.trim()
         settings.stdConfigFileScope = selectedScope()
         settings.stdConfigMissingHint = stdMissingBox.isSelected
+        settings.debugBundleMaxBytesMb = bundleBudgetSpinner.number
         ComponentIconResolver.invalidate()
         ProjectManager.getInstance().openProjects
             .filterNot { it.isDisposed }
@@ -160,6 +180,7 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
         stdScopeBox.selectedIndex =
             if (settings.stdConfigFileScope == LuckyHttpClientSettings.SCOPE_APPLICATION_ONLY) 1 else 0
         stdMissingBox.isSelected = settings.stdConfigMissingHint
+        bundleBudgetSpinner.number = settings.debugBundleMaxBytesMb
         updateIconControls()
     }
 

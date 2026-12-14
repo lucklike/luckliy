@@ -16,6 +16,8 @@ import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.ComboBox
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.psi.PsiDocumentManager
@@ -27,18 +29,26 @@ import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
+import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import com.luckyframework.idea.debug.ui.DebugResultEditorFolding
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
 import com.luckyframework.idea.debug.ui.ParameterTab
 import java.awt.BorderLayout
 import java.awt.CardLayout
+import java.awt.Color
+import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.Point
 import java.awt.datatransfer.StringSelection
+import java.awt.event.ItemEvent
+import java.io.File
+import java.util.Locale
+import javax.swing.DefaultComboBoxModel
 import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
@@ -125,7 +135,17 @@ internal class DebugCallHistoryDetailPanel(
 
     private val argumentsPage = ArgumentsPage()
     private val resultSection = CodeSection("Result")
+    private val bundleSection = BundleSection()
     private val scriptSection = CodeSection("Script")
+
+    /** Result 页的两种形态：普通只读代码页与可还原的 bundle 条目视图。 */
+    private val resultCards = JPanel(CardLayout()).apply {
+        add(resultSection.component, RESULT_CODE_CARD)
+        add(bundleSection.component, RESULT_BUNDLE_CARD)
+    }
+
+    /** Result 页当前是否展示 bundle 视图；供测试钩子判断当前形态。 */
+    private var resultShowsBundle = false
 
     private var currentRecord: DebugCallRecord? = null
 
@@ -142,7 +162,7 @@ internal class DebugCallHistoryDetailPanel(
 
     init {
         tabs.addTab("Args", argumentsPage.component)
-        tabs.addTab("Result", resultSection.component)
+        tabs.addTab("Result", resultCards)
         show(null)
     }
 
@@ -151,6 +171,8 @@ internal class DebugCallHistoryDetailPanel(
         currentRecord = record
         openButton.isEnabled = record != null
         if (record == null) {
+            resultShowsBundle = false
+            bundleSection.clear()
             (cards.layout as CardLayout).show(cards, EMPTY_CARD)
             return
         }
@@ -159,7 +181,7 @@ internal class DebugCallHistoryDetailPanel(
         headerScroll.viewport.viewPosition = Point(0, 0)
 
         argumentsPage.show(record)
-        resultSection.show(record.resultText, resultLanguage(record))
+        showResult(record)
 
         val script = record.scriptSource?.takeIf { it.isNotBlank() }
         ensureScriptTab(script != null)
@@ -186,6 +208,52 @@ internal class DebugCallHistoryDetailPanel(
 
     private fun resultLanguage(record: DebugCallRecord): DebugTextFormat =
         DebugTextFormatDetector.detect(record.resultKind.orEmpty(), record.resultText)
+
+    /** 展示 Result 页：能还原出 bundle 清单时切换到条目视图，否则回退只读代码页。 */
+    private fun showResult(record: DebugCallRecord) {
+        val bundle = DebugCallHistoryBundle.parse(record)
+        if (bundle != null) {
+            bundleSection.show(record, bundle)
+            resultShowsBundle = true
+            (resultCards.layout as CardLayout).show(resultCards, RESULT_BUNDLE_CARD)
+        } else {
+            // 离开 bundle 视图时清空旧记录/条目/动作，避免切回旧记录时沿用过期选中项
+            bundleSection.clear()
+            resultSection.show(record.resultText, resultLanguage(record))
+            resultShowsBundle = false
+            (resultCards.layout as CardLayout).show(resultCards, RESULT_CODE_CARD)
+        }
+        resultCards.revalidate()
+        resultCards.repaint()
+    }
+
+    /** 用系统默认程序打开本机文件；bundle 历史条目的 File 动作与调试页行为一致。 */
+    private fun openFile(file: File) {
+        runCatching {
+            if (!Desktop.isDesktopSupported()) {
+                error("Desktop API is not supported")
+            }
+            Desktop.getDesktop().open(file)
+        }.onFailure {
+            Messages.showErrorDialog(project, "Cannot open ${file.path}: ${it.message}", "Open File")
+        }
+    }
+
+    /** 在系统文件管理器中定位本机文件。 */
+    private fun showInFolder(file: File) {
+        runCatching {
+            if (!Desktop.isDesktopSupported()) {
+                error("Desktop API is not supported")
+            }
+            Desktop.getDesktop().browseFileDirectory(file)
+        }.onFailure {
+            Messages.showErrorDialog(
+                project,
+                "Cannot show ${file.path} in the file manager: ${it.message}",
+                "Show in Folder"
+            )
+        }
+    }
 
     /**
      * Args 页。
@@ -596,6 +664,390 @@ internal class DebugCallHistoryDetailPanel(
                 fileType.name.equals("UNKNOWN", ignoreCase = true)
     }
 
+    /** Bundle 条目下拉项：展示格式化后的标签，同时携带原始条目。 */
+    private data class BundleChoice(
+        val item: DebugBundleItem,
+        val label: String
+    ) {
+        override fun toString(): String = label
+    }
+
+    /**
+     * 历史 Bundle 结果页：摘要 + 条目切换 + 逐项详情与动作。
+     *
+     * 历史只保存 [DebugCallRecordFactory.describeResult] 的条目清单，不含二进制
+     * 内容。Binary 条目只展示名称与大小并说明内容未保存；File 条目保留调用时
+     * 的本地路径，仍可打开文件或在文件夹中显示；Skipped 条目展示跳过原因。
+     * 右上角工具栏提供 Copy，可复制原始清单快照。
+     */
+    private inner class BundleSection {
+
+        private var record: DebugCallRecord? = null
+        private var bundle: DebugResultBundle? = null
+        private var selectedIndex = -1
+        private var updatingSelection = false
+        private var lastDetailText = ""
+
+        private val summaryLabel = JBLabel().apply {
+            foreground = UIUtil.getLabelForeground()
+            border = JBUI.Borders.empty(4, 10, 4, 0)
+        }
+
+        private val copyAction = object : AnAction(
+            "Copy",
+            "Copy the result snapshot to the clipboard",
+            AllIcons.Actions.Copy
+        ) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun actionPerformed(e: AnActionEvent) = copyText()
+
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = record?.resultText?.isNotEmpty() == true
+            }
+        }
+
+        private val toolbar = ActionManager.getInstance()
+            .createActionToolbar(
+                "LuckyHttpClient.History.bundle",
+                DefaultActionGroup().apply { add(copyAction) },
+                false
+            )
+
+        private val combo = ComboBox<BundleChoice>().apply {
+            isFocusable = false
+            font = UIUtil.getLabelFont()
+            maximumRowCount = 16
+            isEnabled = false
+            val current = preferredSize
+            preferredSize = Dimension(JBUI.scale(320), current.height)
+            addItemListener { event ->
+                if (event.stateChange == ItemEvent.SELECTED && !updatingSelection) {
+                    (event.item as? BundleChoice)?.let { select(it.item.index) }
+                }
+            }
+        }
+
+        private val actions = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, JBUI.scale(8), 0, 0)
+        }
+
+        private val detailPane = JEditorPane().apply {
+            isEditable = false
+            contentType = "text/html"
+            putClientProperty(JEditorPane.HONOR_DISPLAY_PROPERTIES, true)
+            font = UIUtil.getLabelFont()
+            background = JBColor.PanelBackground
+            border = JBUI.Borders.empty(8, 10)
+        }
+
+        private val detailScroll = JBScrollPane(detailPane).apply {
+            border = JBUI.Borders.empty()
+            viewport.background = JBColor.PanelBackground
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+        }
+
+        private val selectorRow = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(0, 10, 6, 10)
+            add(combo, BorderLayout.WEST)
+            add(actions, BorderLayout.CENTER)
+        }
+
+        private val header = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(summaryLabel, BorderLayout.CENTER)
+            add(toolbar.component, BorderLayout.EAST)
+        }
+
+        val component: JComponent = JPanel(BorderLayout()).apply {
+            add(
+                JPanel(BorderLayout()).apply {
+                    isOpaque = false
+                    add(header, BorderLayout.NORTH)
+                    add(selectorRow, BorderLayout.SOUTH)
+                },
+                BorderLayout.NORTH
+            )
+            add(detailScroll, BorderLayout.CENTER)
+        }
+
+        init {
+            toolbar.setTargetComponent(component)
+        }
+
+        fun show(record: DebugCallRecord, bundle: DebugResultBundle) {
+            // 同一条记录重复展示（主题切换、服务刷新）时保留选中条目
+            val sameRecord = this.record?.id == record.id
+            val preferredIndex = if (sameRecord) selectedIndex else -1
+            this.record = record
+            this.bundle = bundle
+            summaryLabel.text = summaryText(bundle)
+            rebuildItems(bundle, preferredIndex)
+        }
+
+        /** 离开 bundle 视图后释放旧记录、下拉模型、动作与详情，不留存过期状态。 */
+        fun clear() {
+            record = null
+            bundle = null
+            selectedIndex = -1
+            lastDetailText = ""
+            summaryLabel.text = ""
+            updatingSelection = true
+            combo.model = DefaultComboBoxModel<BundleChoice>()
+            combo.isEnabled = false
+            combo.toolTipText = null
+            updatingSelection = false
+            actions.removeAll()
+            actions.revalidate()
+            actions.repaint()
+        }
+
+        private fun rebuildItems(current: DebugResultBundle, preferredIndex: Int) {
+            updatingSelection = true
+            val model = DefaultComboBoxModel<BundleChoice>()
+            current.items.forEach { model.addElement(BundleChoice(it, itemLabel(it))) }
+            combo.model = model
+            combo.isEnabled = current.items.isNotEmpty()
+            if (current.items.isEmpty()) {
+                selectedIndex = -1
+                combo.selectedIndex = -1
+                combo.toolTipText = null
+                updatingSelection = false
+                actions.removeAll()
+                actions.revalidate()
+                actions.repaint()
+                showEmptyDetail()
+                return
+            }
+            val target = current.items.firstOrNull { it.index == preferredIndex }
+                ?: current.items.first()
+            combo.selectedIndex = current.items.indexOf(target)
+            updatingSelection = false
+            select(target.index)
+        }
+
+        /** 切换当前条目：同步下拉与动作按钮，刷新详情。 */
+        private fun select(index: Int) {
+            val current = bundle ?: return
+            val item = current.items.firstOrNull { it.index == index } ?: return
+            selectedIndex = index
+            val position = (0 until combo.itemCount)
+                .firstOrNull { combo.getItemAt(it).item.index == index }
+            if (position != null && combo.selectedIndex != position) {
+                updatingSelection = true
+                combo.selectedIndex = position
+                updatingSelection = false
+            }
+            combo.toolTipText = itemTooltip(item)
+            rebuildActions(item)
+            showDetail(item)
+        }
+
+        /** 逐项动作：File 条目可在本机打开或定位；其余条目没有动作。 */
+        private fun rebuildActions(item: DebugBundleItem) {
+            actions.removeAll()
+            if (item is DebugBundleItem.File) {
+                val file = File(item.path)
+                val missingTip = "The file was missing when the call was recorded"
+                val open = JButton("Open").apply {
+                    isEnabled = item.exists
+                    toolTipText = if (item.exists) "Open ${item.path}" else missingTip
+                    addActionListener { openFile(file) }
+                }
+                val folder = JButton("Show in Folder").apply {
+                    isEnabled = item.exists
+                    toolTipText = if (item.exists) {
+                        "Show ${item.path} in the file manager"
+                    } else {
+                        missingTip
+                    }
+                    addActionListener { showInFolder(file) }
+                }
+                actions.add(open)
+                actions.add(folder)
+            }
+            actions.revalidate()
+            actions.repaint()
+        }
+
+        private fun showDetail(item: DebugBundleItem) {
+            val heading = "#${item.index}  ${item.name}"
+            val meta = when (item) {
+                is DebugBundleItem.Binary ->
+                    "Binary · Size: ${formatSize(item.size)}"
+
+                is DebugBundleItem.File ->
+                    "File · Size: ${formatSize(item.size)} · " +
+                        if (item.exists) "Exists" else "Missing"
+
+                is DebugBundleItem.Skipped ->
+                    "Skipped · Reason: ${item.reason}"
+            }
+            val note = when (item) {
+                is DebugBundleItem.Binary ->
+                    "Binary content is not stored in call history. " +
+                        "Re-run the call to preview or save it."
+
+                is DebugBundleItem.File -> if (item.exists) {
+                    "The file is on this machine. Use Open or Show in Folder to inspect it."
+                } else {
+                    "The file was missing when this call was recorded."
+                }
+
+                is DebugBundleItem.Skipped -> if (item.reason == "item limit" || item.reason == "budget exhausted") {
+                    // 历史记录只保存文本快照，没有结果会话：标注不可懒加载并引导重跑
+                    "This item was not transferred. Lazy loading is not available for history " +
+                        "records. Re-run the call to load it."
+                } else {
+                    "This item was not transferred, so there is no content to show."
+                }
+            }
+            val plain = buildString {
+                append(heading).append('\n')
+                append("Type: ").append(meta).append('\n')
+                if (item is DebugBundleItem.File) {
+                    append("Path: ").append(item.path).append('\n')
+                }
+                append(note)
+            }
+            val html = buildString {
+                append("<html><body style='color:")
+                    .append(hexOf(UIUtil.getLabelForeground()))
+                    .append(";'>")
+                append("<div style='font-weight:bold;'>")
+                    .append(escapeHtml(heading))
+                    .append("</div>")
+                append("<div style='margin-top:4px;'>")
+                    .append(escapeHtml("Type: $meta"))
+                    .append("</div>")
+                if (item is DebugBundleItem.File) {
+                    append("<div style='margin-top:2px;'>")
+                        .append(escapeHtml("Path: ${item.path}"))
+                        .append("</div>")
+                }
+                append("<div style='margin-top:8px;color:")
+                    .append(hexOf(UIUtil.getLabelDisabledForeground()))
+                    .append(";'>")
+                    .append(escapeHtml(note))
+                    .append("</div>")
+                append("</body></html>")
+            }
+            lastDetailText = plain
+            detailPane.text = html
+            detailPane.caretPosition = 0
+        }
+
+        private fun showEmptyDetail() {
+            lastDetailText = "This bundle is empty."
+            detailPane.text = "<html><body style='color:" +
+                hexOf(UIUtil.getLabelDisabledForeground()) +
+                ";'>This bundle is empty.</body></html>"
+            detailPane.caretPosition = 0
+        }
+
+        /** 摘要行：条目数、跳过数与还原出的二进制总大小。 */
+        private fun summaryText(current: DebugResultBundle): String {
+            val skipped = current.items.count { it is DebugBundleItem.Skipped }
+            return buildString {
+                append("Bundle · ")
+                    .append(current.items.size)
+                    .append(if (current.items.size == 1) " item" else " items")
+                if (skipped > 0) {
+                    append(" (").append(skipped).append(" skipped)")
+                }
+                if (current.items.any { it is DebugBundleItem.Binary }) {
+                    append(" · ").append(formatSize(current.totalBytes))
+                }
+            }
+        }
+
+        private fun itemLabel(item: DebugBundleItem): String = when (item) {
+            is DebugBundleItem.Binary ->
+                "#${item.index}  ${item.name} · Binary · ${formatSize(item.size)}"
+
+            is DebugBundleItem.File ->
+                "#${item.index}  ${item.name} · File · ${formatSize(item.size)}" +
+                    if (item.exists) "" else " · missing"
+
+            is DebugBundleItem.Skipped ->
+                "#${item.index}  ${item.name} · Skipped · ${item.reason}"
+        }
+
+        private fun itemTooltip(item: DebugBundleItem): String = when (item) {
+            is DebugBundleItem.Binary ->
+                "${item.name} · Binary · ${formatSize(item.size)}"
+
+            is DebugBundleItem.File -> "${item.name} · ${item.path}"
+            is DebugBundleItem.Skipped -> "${item.name} · Skipped · ${item.reason}"
+        }
+
+        private fun formatSize(size: Long): String = when {
+            size < 0 -> "unknown"
+            size < 1024 -> "$size B"
+            size < 1024 * 1024 -> String.format(Locale.ROOT, "%.1f KB", size / 1024.0)
+            else -> String.format(Locale.ROOT, "%.1f MB", size / (1024.0 * 1024.0))
+        }
+
+        private fun copyText() {
+            val text = record?.resultText.orEmpty()
+            if (text.isEmpty()) {
+                return
+            }
+            CopyPasteManager.getInstance().setContents(StringSelection(text))
+        }
+
+        private fun hexOf(color: Color): String =
+            String.format(Locale.ROOT, "#%06X", color.rgb and 0xFFFFFF)
+
+        private fun escapeHtml(text: String): String = buildString(text.length) {
+            text.forEach { char ->
+                when (char) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    else -> append(char)
+                }
+            }
+        }
+
+        fun summaryForTest(): String = summaryLabel.text.orEmpty()
+
+        fun itemLabelsForTest(): List<String> =
+            (0 until combo.itemCount).map { combo.getItemAt(it).label }
+
+        fun selectedIndexForTest(): Int = selectedIndex
+
+        fun comboEnabledForTest(): Boolean = combo.isEnabled
+
+        fun detailTextForTest(): String = lastDetailText
+
+        fun actionTextsForTest(): List<String> =
+            (0 until actions.componentCount).mapNotNull {
+                (actions.getComponent(it) as? JButton)?.text
+            }
+
+        fun actionEnabledForTest(): List<Boolean> =
+            (0 until actions.componentCount).mapNotNull {
+                (actions.getComponent(it) as? JButton)?.isEnabled
+            }
+
+        fun selectForTest(index: Int) {
+            val position = (0 until combo.itemCount)
+                .firstOrNull { combo.getItemAt(it).item.index == index } ?: return
+            combo.selectedIndex = position
+        }
+
+        fun copyActionForTest(): AnAction = copyAction
+
+        /** 内部是否仍保留旧记录/条目/动作状态；离开 bundle 视图后应为 false。 */
+        fun hasRetainedStateForTest(): Boolean =
+            record != null || bundle != null || selectedIndex != -1 ||
+                combo.itemCount > 0 || actions.componentCount > 0 || lastDetailText.isNotEmpty()
+    }
+
     internal fun tabTitlesForTest(): List<String> =
         (0 until tabs.tabCount).map { tabs.getTitleAt(it) }
 
@@ -656,6 +1108,52 @@ internal class DebugCallHistoryDetailPanel(
     /** 模拟点击代码页的 Copy 按钮。 */
     internal fun copyForTest(tabTitle: String) = sectionForTest(tabTitle)?.copyForTest()
 
+    /** Result 页当前是否展示可还原的 bundle 条目视图；否则展示只读代码页。 */
+    internal fun resultShowsBundleForTest(): Boolean = resultShowsBundle
+
+    /** bundle 摘要行；非 bundle 视图时为 null。 */
+    internal fun bundleSummaryForTest(): String? =
+        if (resultShowsBundle) bundleSection.summaryForTest() else null
+
+    /** bundle 条目下拉的全部标签；非 bundle 视图时为空。 */
+    internal fun bundleItemLabelsForTest(): List<String> =
+        if (resultShowsBundle) bundleSection.itemLabelsForTest() else emptyList()
+
+    /** 当前选中的 bundle 条目下标；非 bundle 视图或空集合时为 -1。 */
+    internal fun selectedBundleItemIndexForTest(): Int =
+        if (resultShowsBundle) bundleSection.selectedIndexForTest() else -1
+
+    /** 模拟在下拉中切换条目；非 bundle 视图时忽略。 */
+    internal fun selectBundleItemForTest(index: Int) {
+        if (resultShowsBundle) {
+            bundleSection.selectForTest(index)
+        }
+    }
+
+    /** 当前条目详情的纯文本快照；非 bundle 视图时为 null。 */
+    internal fun bundleDetailForTest(): String? =
+        if (resultShowsBundle) bundleSection.detailTextForTest() else null
+
+    /** 当前条目动作按钮的文案；非 File 条目为空。 */
+    internal fun bundleItemActionTextsForTest(): List<String> =
+        if (resultShowsBundle) bundleSection.actionTextsForTest() else emptyList()
+
+    /** 当前条目动作按钮是否可用；File 缺失时均为 false。 */
+    internal fun bundleItemActionEnabledForTest(): List<Boolean> =
+        if (resultShowsBundle) bundleSection.actionEnabledForTest() else emptyList()
+
+    /** bundle 条目下拉是否可用；空集合或非 bundle 视图时为 false。 */
+    internal fun bundleComboEnabledForTest(): Boolean =
+        resultShowsBundle && bundleSection.comboEnabledForTest()
+
+    /** bundle 工具栏的 Copy 动作本身；非 bundle 视图时为 null。 */
+    internal fun bundleCopyActionForTest(): AnAction? =
+        if (resultShowsBundle) bundleSection.copyActionForTest() else null
+
+    /** bundle 视图内部是否保留旧记录/条目/动作状态；离开视图后应复位为 false。 */
+    internal fun bundleHasRetainedStateForTest(): Boolean =
+        bundleSection.hasRetainedStateForTest()
+
     private fun sectionForTest(tabTitle: String): CodeSection? = when (tabTitle) {
         "Args" -> argumentsPage.currentSection()
         "Result" -> resultSection
@@ -669,5 +1167,8 @@ internal class DebugCallHistoryDetailPanel(
         /** 非 Label 模式整段编辑器在 Args 卡片中的名字。 */
         private const val SINGLE_CARD = "arguments"
         private const val PARAMETER_CARD_PREFIX = "argument:"
+        /** Result 页的只读代码页与 bundle 条目视图卡片名。 */
+        private const val RESULT_CODE_CARD = "result-code"
+        private const val RESULT_BUNDLE_CARD = "result-bundle"
     }
 }

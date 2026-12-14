@@ -114,6 +114,73 @@ class LuckyFavoritesServiceTest : BasePlatformTestCase() {
         assertEquals("bold,italic,underline", restoredFolder.fontStyle)
     }
 
+    fun testCreateFolderWithStyleOptionsIsSingleWriteAndPersists() {
+        val service = LuckyFavoritesService(project)
+        var notified = 0
+        service.addListener { notified++ }
+
+        val folder = service.createFolder(
+            name = "Styled",
+            color = "#3B82C4",
+            icon = "star",
+            fontStyle = "italic,underline",
+            fontColor = "#C9A227"
+        )!!
+
+        // 新建弹窗里的颜色/图标/字体与创建一次写入，只通知一次重建
+        assertEquals(1, notified)
+        val created = service.folder(folder.id)!!
+        assertEquals("#3B82C4", created.color)
+        assertEquals("star", created.icon)
+        assertEquals("italic,underline", created.fontStyle)
+        assertEquals("#C9A227", created.fontColor)
+
+        val element = XmlSerializer.serialize(service.getState())
+        val loaded = XmlSerializer.deserialize(element, LuckyFavoritesService.State::class.java)
+        val restored = LuckyFavoritesService(project)
+        restored.loadState(loaded)
+
+        val restoredFolder = restored.folders().single()
+        assertEquals("#3B82C4", restoredFolder.color)
+        assertEquals("star", restoredFolder.icon)
+        assertEquals("italic,underline", restoredFolder.fontStyle)
+        assertEquals("#C9A227", restoredFolder.fontColor)
+    }
+
+    fun testUpdateFolderDetailsIsSingleWriteAndPersists() {
+        val service = LuckyFavoritesService(project)
+        val folder = service.createFolder("Before")!!
+        var notified = 0
+        service.addListener { notified++ }
+
+        fun details(name: String = "After") = service.updateFolderDetails(
+            id = folder.id,
+            name = name,
+            color = "#3B82C4",
+            icon = "star",
+            fontStyle = "italic",
+            fontColor = "#C9A227"
+        )
+
+        assertTrue(details())
+        // 编辑弹窗一次提交全部属性，只通知一次重建
+        assertEquals(1, notified)
+        assertFalse(details())
+        assertEquals(1, notified)
+
+        val element = XmlSerializer.serialize(service.getState())
+        val loaded = XmlSerializer.deserialize(element, LuckyFavoritesService.State::class.java)
+        val restored = LuckyFavoritesService(project)
+        restored.loadState(loaded)
+
+        val restoredFolder = restored.folders().single()
+        assertEquals("After", restoredFolder.name)
+        assertEquals("#3B82C4", restoredFolder.color)
+        assertEquals("star", restoredFolder.icon)
+        assertEquals("italic", restoredFolder.fontStyle)
+        assertEquals("#C9A227", restoredFolder.fontColor)
+    }
+
     fun testDefaultFontStylesAreBoldAndTokenSerializationIsStable() {
         assertEquals(
             setOf(FavoriteFontStyles.Style.BOLD),
@@ -183,6 +250,121 @@ class LuckyFavoritesServiceTest : BasePlatformTestCase() {
         )
     }
 
+    fun testMoveItemsMovesSelectionAcrossFoldersInOrder() {
+        val service = LuckyFavoritesService(project)
+        val source = service.createFolder("Source")!!
+        val target = service.createFolder("Target")!!
+        val first = item("first")
+        val second = item("second")
+        service.addItem(source.id, first)
+        service.addItem(source.id, second)
+        service.addItem(target.id, item("existing"))
+        var notified = 0
+        service.addListener { notified++ }
+
+        assertTrue(
+            service.moveItems(
+                listOf(
+                    FavoriteItemRef(source.id, first.key),
+                    FavoriteItemRef(source.id, second.key)
+                ),
+                target.id
+            )
+        )
+
+        // 多选拖动整批一次写入，保持拖动顺序并只通知一次
+        assertEquals(1, notified)
+        assertTrue(service.folder(source.id)!!.items.isEmpty())
+        assertEquals(
+            listOf("existing", "first", "second"),
+            service.folder(target.id)!!.items.map { it.methodName }
+        )
+    }
+
+    fun testMoveItemsReordersSelectionWithinFolder() {
+        val service = LuckyFavoritesService(project)
+        val folder = service.createFolder("Ordered")!!
+        val items = listOf("a", "b", "c", "d").map { item(it) }
+        items.forEach { service.addItem(folder.id, it) }
+
+        // 选中前两项拖到 d 的位置：删除后目标下标前移，插入位置要修正偏移
+        assertTrue(
+            service.moveItems(
+                listOf(
+                    FavoriteItemRef(folder.id, items[0].key),
+                    FavoriteItemRef(folder.id, items[1].key)
+                ),
+                folder.id,
+                index = 3
+            )
+        )
+
+        assertEquals(
+            listOf("c", "a", "b", "d"),
+            service.folder(folder.id)!!.items.map { it.methodName }
+        )
+    }
+
+    fun testMoveItemsSkipsItemAlreadyInTargetFolder() {
+        val service = LuckyFavoritesService(project)
+        val source = service.createFolder("Source")!!
+        val target = service.createFolder("Target")!!
+        val shared = item("shared")
+        val only = item("only")
+        service.addItem(source.id, shared)
+        service.addItem(target.id, shared)
+        service.addItem(source.id, only)
+
+        assertTrue(
+            service.moveItems(
+                listOf(FavoriteItemRef(source.id, shared.key), FavoriteItemRef(source.id, only.key)),
+                target.id
+            )
+        )
+
+        // 目标已有同一接口：跳过该项（来源保留），其余项正常移入
+        assertEquals(
+            listOf("shared", "only"),
+            service.folder(target.id)!!.items.map { it.methodName }
+        )
+        assertEquals(listOf("shared"), service.folder(source.id)!!.items.map { it.methodName })
+    }
+
+    fun testMoveItemsFindsItemsInNestedFolders() {
+        val service = LuckyFavoritesService(project)
+        val root = service.createFolder("Root")!!
+        val nested = service.createFolder("Nested", parentId = root.id)!!
+        val target = service.createFolder("Target")!!
+        val deep = item("deep")
+        service.addItem(nested.id, deep)
+
+        assertTrue(service.moveItems(listOf(FavoriteItemRef(nested.id, deep.key)), target.id))
+
+        // 深层子收藏夹内的接口也能被批量删除
+        assertTrue(service.folder(nested.id)!!.items.isEmpty())
+        assertEquals(listOf("deep"), service.folder(target.id)!!.items.map { it.methodName })
+    }
+
+    fun testMoveFoldersMovesSelectionToRootInOrder() {
+        val service = LuckyFavoritesService(project)
+        val parent = service.createFolder("Parent")!!
+        val first = service.createFolder("First", parentId = parent.id)!!
+        val second = service.createFolder("Second", parentId = parent.id)!!
+        var notified = 0
+        service.addListener { notified++ }
+
+        assertTrue(service.moveFolders(listOf(first.id, second.id), null))
+
+        // 多选收藏夹整批移回根级，只通知一次并保持原顺序
+        assertEquals(1, notified)
+        assertEquals(listOf("Parent", "First", "Second"), service.folders().map { it.name })
+
+        // 移回收纳父级时按传入顺序排列
+        assertTrue(service.moveFolders(listOf(second.id, first.id), parent.id))
+        assertEquals(listOf(parent.id), service.folders().map { it.id })
+        assertEquals(listOf("Second", "First"), service.folder(parent.id)!!.folders.map { it.name })
+    }
+
     fun testItemMovesIntoSubfolderAndTagPersists() {
         val service = LuckyFavoritesService(project)
         val root = service.createFolder("Root")!!
@@ -218,6 +400,43 @@ class LuckyFavoritesServiceTest : BasePlatformTestCase() {
         assertTrue(service.deleteFolder(root.id))
         assertTrue(service.folders().isEmpty())
         assertNull(service.folder(child.id))
+    }
+
+    fun testComponentFavoritePersistsAndDedupes() {
+        val service = LuckyFavoritesService(project)
+        val folder = service.createFolder("Components")!!
+        val component = LuckyFavoriteItem(
+            className = "demo.UserComponent",
+            methodName = "",
+            parameterTypes = emptyList(),
+            componentTitle = "UserComponent",
+            path = "http://localhost:8080/users",
+            kind = LuckyFavoriteItem.KIND_COMPONENT,
+            addedAt = 2
+        )
+
+        assertTrue(service.addItem(folder.id, component))
+        assertFalse(service.addItem(folder.id, component))
+        // 组件与同类的接口方法使用不同的去重键，可以同时收藏
+        val method = item("getUser")
+        assertTrue(service.addItem(folder.id, method))
+        assertEquals("component:demo.UserComponent", component.key)
+        assertNotSame(component.key, method.key)
+
+        val element = XmlSerializer.serialize(service.getState())
+        val loaded = XmlSerializer.deserialize(element, LuckyFavoritesService.State::class.java)
+        val restored = LuckyFavoritesService(project)
+        restored.loadState(loaded)
+
+        val restoredItems = restored.folders().single().items
+        assertEquals(2, restoredItems.size)
+        val restoredComponent = restoredItems.single { it.isComponent }
+        assertEquals("demo.UserComponent", restoredComponent.className)
+        assertEquals("UserComponent", restoredComponent.componentTitle)
+        assertEquals("http://localhost:8080/users", restoredComponent.path)
+        assertTrue(restoredComponent.methodName.isEmpty())
+        // 旧版本记录没有 kind 字段，仍按接口方法读取
+        assertFalse(restoredItems.single { !it.isComponent }.isComponent)
     }
 
     fun testStateRoundTripKeepsFoldersColorsAndItems() {

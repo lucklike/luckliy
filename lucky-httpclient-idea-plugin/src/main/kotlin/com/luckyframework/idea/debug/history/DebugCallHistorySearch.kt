@@ -1,5 +1,6 @@
 package com.luckyframework.idea.debug.history
 
+import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import java.time.Instant
 import java.time.ZoneId
@@ -37,8 +38,80 @@ object DebugCallHistorySearch {
         COLUMN_TIME -> formatTimeOfDay(record.timestampMillis)
         COLUMN_METHOD -> shortMethodName(record)
         COLUMN_STATUS -> if (record.success) "SUCCESS" else record.status
-        COLUMN_DURATION -> "${record.elapsedMs} ms"
+        COLUMN_DURATION -> formatDuration(record)
         else -> ""
+    }
+
+    /**
+     * 准备阶段耗时达到该阈值才在 Duration 中展开方法执行耗时。
+     *
+     * 首次调用取工厂 bean/创建代理会触发容器初始化，准备耗时通常达数百毫秒；
+     * 之后的普通调用准备只有几毫秒，保持单值展示更紧凑。
+     */
+    private const val STAGE_DETAIL_MIN_MS = 50L
+
+    /** 容器启动耗时达到该阈值才在 Duration 中附带展示（低于 1 秒按普通调用处理）。 */
+    private const val STARTUP_DETAIL_MIN_MS = 1_000L
+
+    /** 该记录是否需要把准备阶段与方法执行区分开。 */
+    fun hasStageSplit(record: DebugCallRecord): Boolean =
+        record.prepareMs >= STAGE_DETAIL_MIN_MS && record.executeMs >= 0L
+
+    /** 该记录是否在调用前触发了容器启动（编译 + launcher 进程 + Spring 启动）。 */
+    fun hasStartup(record: DebugCallRecord): Boolean =
+        record.startupMs >= STARTUP_DETAIL_MIN_MS
+
+    /**
+     * Duration 括号内的补充信息（startup 在前，按发生顺序）；
+     * 没有值得展示的阶段时返回 null。
+     */
+    fun durationSuffix(record: DebugCallRecord): String? {
+        val parts = ArrayList<String>(2)
+        if (hasStartup(record)) {
+            parts += "startup ${DebugElapsedFormat.format(record.startupMs)}"
+        }
+        if (hasStageSplit(record)) {
+            parts += "exec ${DebugElapsedFormat.format(record.executeMs)}"
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+
+    /**
+     * Duration 列与详情共用的耗时文本。
+     *
+     * [DebugCallRecord.elapsedMs] 是方法调用本身的耗时（含首次准备）；
+     * 调用前触发了容器启动时用括号补上启动耗时，准备阶段明显时
+     * 再补充方法执行耗时，避免把“等容器”误读成方法本身慢。
+     * 数值按量级切换单位，见 [DebugElapsedFormat]。
+     */
+    fun formatDuration(record: DebugCallRecord): String {
+        val elapsed = DebugElapsedFormat.format(record.elapsedMs)
+        val suffix = durationSuffix(record) ?: return elapsed
+        return "$elapsed ($suffix)"
+    }
+
+    /**
+     * 列表悬停提示的阶段耗时拆分；没有任何阶段数据（旧记录）时返回 null。
+     *
+     * 容器启动不属于 [DebugCallRecord.elapsedMs]，单独列出才能解释
+     * “这次为什么等了很久”；准备阶段失败时 executeMs 为 -1，只显示已测部分。
+     */
+    fun durationTooltip(record: DebugCallRecord): String? {
+        val parts = ArrayList<String>(4)
+        if (record.startupMs >= 0L) {
+            parts += "Container startup ${DebugElapsedFormat.format(record.startupMs)}"
+        }
+        if (record.prepareMs >= 0L) {
+            parts += "Prepare ${DebugElapsedFormat.format(record.prepareMs)}"
+        }
+        if (record.executeMs >= 0L) {
+            parts += "Execute ${DebugElapsedFormat.format(record.executeMs)}"
+        }
+        if (parts.isEmpty()) {
+            return null
+        }
+        parts += "Total ${DebugElapsedFormat.format(record.elapsedMs)}"
+        return parts.joinToString(" · ")
     }
 
     /** 方法列短名：简单类名 + 方法名；完整类名放在 tooltip。 */
@@ -63,6 +136,10 @@ object DebugCallHistorySearch {
         }
         // Time 列只显示时分秒；仍允许按完整日期时间检索记录
         if (formatTimestamp(record.timestampMillis).contains(lower)) {
+            return true
+        }
+        // Duration 列已按量级切换单位；仍允许按原始毫秒值检索（如 3395、3395 ms）
+        if ("${record.elapsedMs} ms".contains(lower)) {
             return true
         }
         return record.searchText.contains(lower)

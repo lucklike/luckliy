@@ -5,6 +5,7 @@ import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.service
+import com.luckyframework.idea.debug.protocol.DebugProtocol
 
 /**
  * 插件全局设置。
@@ -39,7 +40,8 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         var environmentPreviewEnabled: Boolean = true,
         var showPackageNames: Boolean = true,
         var debugWebServerEnabled: Boolean = false,
-        var debugHeaderShowsMethodPath: Boolean = true
+        var debugHeaderShowsMethodPath: Boolean = true,
+        var debugBundleMaxBytesMb: Int = DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES_MB
     )
 
     private var state = State()
@@ -111,6 +113,24 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         get() = state.debugHeaderShowsMethodPath
         set(value) {
             state.debugHeaderShowsMethodPath = value
+        }
+
+    /**
+     * 集合结果（binary bundle）的传输预算（MB）。
+     *
+     * 修改只影响下一次启动的调试容器：预算通过 JVM 系统属性传给 launcher，
+     * 已运行的容器需要重启才会生效。越界值在读写时收敛到允许区间。
+     */
+    var debugBundleMaxBytesMb: Int
+        get() = state.debugBundleMaxBytesMb.coerceIn(
+            DebugProtocol.MIN_BUNDLE_MAX_BYTES_MB,
+            DebugProtocol.MAX_BUNDLE_MAX_BYTES_MB
+        )
+        set(value) {
+            state.debugBundleMaxBytesMb = value.coerceIn(
+                DebugProtocol.MIN_BUNDLE_MAX_BYTES_MB,
+                DebugProtocol.MAX_BUNDLE_MAX_BYTES_MB
+            )
         }
 
     companion object {

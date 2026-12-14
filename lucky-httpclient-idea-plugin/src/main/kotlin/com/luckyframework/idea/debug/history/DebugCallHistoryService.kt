@@ -62,6 +62,11 @@ class DebugCallHistoryService(private val project: Project) :
         var success: Boolean = false
         var status: String = ""
         var elapsedMs: Long = 0
+        /** 准备阶段与方法执行耗时；旧版本历史没有这两个字段，读取后为 -1。 */
+        var prepareMs: Long = -1
+        var executeMs: Long = -1
+        /** 本次调用前容器启动耗时；调用时容器已就绪或旧记录为 -1。 */
+        var startupMs: Long = -1
         var returnType: String? = null
         var resultKind: String? = null
         var resultText: String = ""
@@ -245,6 +250,9 @@ class DebugCallHistoryService(private val project: Project) :
         success = this@toPersisted.success
         status = this@toPersisted.status
         elapsedMs = this@toPersisted.elapsedMs
+        prepareMs = this@toPersisted.prepareMs
+        executeMs = this@toPersisted.executeMs
+        startupMs = this@toPersisted.startupMs
         returnType = this@toPersisted.returnType
         resultKind = this@toPersisted.resultKind
         resultText = this@toPersisted.resultText
@@ -279,6 +287,9 @@ class DebugCallHistoryService(private val project: Project) :
         success = success,
         status = status,
         elapsedMs = elapsedMs,
+        prepareMs = prepareMs,
+        executeMs = executeMs,
+        startupMs = startupMs,
         returnType = returnType,
         resultKind = resultKind,
         resultText = resultText,

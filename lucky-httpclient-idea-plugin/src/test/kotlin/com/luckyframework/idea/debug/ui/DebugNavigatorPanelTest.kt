@@ -32,6 +32,7 @@ import com.intellij.ui.JBSplitter
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.invoke.DebugBinaryResult
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugCodeArguments
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
@@ -40,6 +41,7 @@ import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterCollector
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
+import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import com.luckyframework.idea.debug.invoke.DebugResultScript
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugValidationKind
@@ -52,6 +54,7 @@ import java.awt.Color
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import javax.imageio.ImageIO
 import java.io.File
 import java.util.Base64
@@ -3729,6 +3732,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 assertEquals("Json", view.kindTextForTest())
                 assertTrue(view.jsonModeForTest())
                 assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+                assertEquals(
+                    "Binary result · Json · ${bytes.size} B",
+                    view.binarySummaryForTest()
+                )
+                assertEquals("debug-result.json", view.suggestedBinaryFileNameForTest())
             }
         } finally {
             Disposer.dispose(panel)
@@ -3753,9 +3761,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
-                assertEquals("Binary", view.kindTextForTest())
+                assertEquals("PDF", view.kindTextForTest())
                 assertTrue(view.messageModeForTest())
                 assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+                assertEquals(
+                    "Binary result · PDF · ${bytes.size} B",
+                    view.binarySummaryForTest()
+                )
+                assertEquals("debug-result.pdf", view.suggestedBinaryFileNameForTest())
             }
         } finally {
             Disposer.dispose(panel)
@@ -3783,13 +3796,1169 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
-                assertEquals("Binary", view.kindTextForTest())
+                assertEquals("PNG", view.kindTextForTest())
                 assertTrue(view.imageModeForTest())
                 assertTrue("Binary attachment should stay visible", view.attachmentVisibleForTest())
+                assertEquals(
+                    "Binary result · PNG · ${bytes.size} B",
+                    view.binarySummaryForTest()
+                )
+                assertEquals("debug-result.png", view.suggestedBinaryFileNameForTest())
             }
         } finally {
             Disposer.dispose(panel)
         }
+    }
+
+    /** Bundle 条目列表：摘要、标签、首项预览、逐项切换与动作按钮。 */
+    fun `test bundle shows item list and previews selected item`() {
+        val panel = panel()
+        val tempDir = Files.createTempDirectory("lucky-bundle-items").toFile()
+        try {
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val image = pngBytes(4, 2)
+            val pdf = "%PDF-1.4\n1 0 obj\n".toByteArray(StandardCharsets.UTF_8)
+            val body = json + image + pdf
+            val noteFile = File(tempDir, "note.txt").apply { writeText("hello bundle") }
+            val missingFile = File(tempDir, "missing.txt")
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "data.json", json.size.toLong(), body, 0, json.size),
+                    DebugBundleItem.Binary(1, "image.png", image.size.toLong(), body, json.size, image.size),
+                    DebugBundleItem.Binary(
+                        2, "doc.pdf", pdf.size.toLong(), body, json.size + image.size, pdf.size
+                    ),
+                    DebugBundleItem.File(3, "note.txt", noteFile.path, noteFile.length(), true),
+                    DebugBundleItem.File(4, "missing.txt", missingFile.path, 5L, false),
+                    DebugBundleItem.Skipped(5, "huge.bin", 1024L, "budget exhausted"),
+                    DebugBundleItem.Skipped(6, "broken.bin", -1L, "read failed: boom")
+                ),
+                totalBytes = body.size.toLong(),
+                omittedCount = 2
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("Bundle attachment should be visible", view.attachmentVisibleForTest())
+                assertEquals(
+                    "Bundle · 7 items (2 skipped) · ${body.size} B",
+                    view.bundleSummaryForTest()
+                )
+                assertEquals(
+                    listOf(
+                        "#0  data.json · Json · ${json.size} B",
+                        "#1  image.png · PNG · ${image.size} B",
+                        "#2  doc.pdf · PDF · ${pdf.size} B",
+                        "#3  note.txt · File · ${noteFile.length()} B",
+                        "#4  missing.txt · File · 5 B · missing",
+                        "#5  huge.bin · Not loaded · budget exhausted",
+                        "#6  broken.bin · Skipped · read failed: boom"
+                    ),
+                    view.bundleItemLabelsForTest()
+                )
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+                assertEquals(listOf("Save…"), view.bundleItemActionTextsForTest())
+                assertTrue(view.bundleSaveAllEnabledForTest())
+
+                // 图片条目走缩放图片卡片
+                view.selectBundleItemForTest(1)
+                assertEquals(1, view.selectedBundleItemIndexForTest())
+                assertEquals("PNG", view.kindTextForTest())
+                assertTrue(view.imageModeForTest())
+                assertEquals(listOf("Save…"), view.bundleItemActionTextsForTest())
+
+                // PDF 等不可渲染二进制显示提示，仍可 Save
+                view.selectBundleItemForTest(2)
+                assertEquals("PDF", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals(
+                    "No built-in preview for this binary content. Use Save… to save it locally.",
+                    view.messageTextForTest()
+                )
+                assertEquals(listOf("Save…"), view.bundleItemActionTextsForTest())
+
+                // 存在的 File 条目提供 Open / Show in Folder，内容异步读取
+                view.selectBundleItemForTest(3)
+                assertEquals("File", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("Loading file content…", view.messageTextForTest())
+                assertEquals(listOf("Open", "Show in Folder"), view.bundleItemActionTextsForTest())
+            }
+
+            // 等待后台读取文件完成：文本内容进入主编辑器
+            val deadline = System.currentTimeMillis() + 5000
+            var loaded = false
+            while (System.currentTimeMillis() < deadline && !loaded) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    UIUtil.dispatchAllInvocationEvents()
+                    loaded = panel.resultViewForTest().textForTest() == "hello bundle"
+                }
+                if (!loaded) {
+                    Thread.sleep(10)
+                }
+            }
+            assertTrue("Bundle file item should load its text preview", loaded)
+
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("File", view.kindTextForTest())
+                assertEquals("hello bundle", view.textForTest())
+
+                // 缺失的 File 条目显示路径提示，动作仍可用
+                view.selectBundleItemForTest(4)
+                assertEquals("File", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("File not found: ${missingFile.path}", view.messageTextForTest())
+                assertEquals(listOf("Open", "Show in Folder"), view.bundleItemActionTextsForTest())
+
+                // 预算/条目数限制显示未加载，读取异常才显示被跳过
+                view.selectBundleItemForTest(5)
+                assertEquals(5, view.selectedBundleItemIndexForTest())
+                assertEquals("Skipped", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+
+                view.selectBundleItemForTest(6)
+                assertEquals("Skipped", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("Item skipped: read failed: boom", view.messageTextForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+
+                // 切回文本条目恢复 JSON 预览
+                view.selectBundleItemForTest(0)
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+                assertTrue(view.textForTest().contains("\"a\""))
+            }
+        } finally {
+            Disposer.dispose(panel)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    /** 可懒加载条目：只有同时具备 resultId 与 loadable 标记时才显示 Load 按钮。 */
+    fun `test lazy load button follows result session and loadable flag`() {
+        val panel = panel()
+        try {
+            val loadableBundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Skipped(0, "lazy.bin", 16L, "budget exhausted", loadable = true)
+                ),
+                totalBytes = 0,
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(loadableBundle).copy(resultId = "result-1"))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
+                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
+            }
+
+            // 无 resultId（历史回放 / 旧 launcher）：即使条目标记 loadable 也不显示 Load
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(loadableBundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+            }
+
+            // 有 resultId 但条目不可加载（如读取失败）同样不显示 Load
+            val brokenBundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Skipped(0, "broken.bin", -1L, "read failed: boom")
+                ),
+                totalBytes = 0,
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(brokenBundle).copy(resultId = "result-2"))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 点击 Load：进入 Loading 状态，后台加载完成后替换为 Binary 条目并可预览与保存。 */
+    fun `test lazy bundle item load replaces skipped item with binary`() {
+        val panel = panel()
+        val tempDir = Files.createTempDirectory("lucky-bundle-lazy").toFile()
+        try {
+            val loadedJson = """{"loaded":true}""".toByteArray(StandardCharsets.UTF_8)
+            val known = "hello".toByteArray(StandardCharsets.UTF_8)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Skipped(0, "lazy.json", 16L, "budget exhausted", loadable = true),
+                    DebugBundleItem.Binary(1, "known.txt", known.size.toLong(), known, 0, known.size)
+                ),
+                totalBytes = known.size.toLong(),
+                omittedCount = 1
+            )
+            var requestedIndex: Int? = null
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.resultViewForTest().showSuccess(
+                    returnType = "java.util.List<byte[]>",
+                    kind = "bundle",
+                    body = "",
+                    elapsedMs = 1,
+                    bundle = bundle,
+                    bundleLoader = DebugBundleItemLoader { index ->
+                        requestedIndex = index
+                        loadedJson
+                    }
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertEquals(
+                    "#0  lazy.json · Not loaded · budget exhausted",
+                    view.bundleItemLabelsForTest()[0]
+                )
+                assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
+                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
+                assertTrue(view.clickBundleItemActionForTest("Load"))
+                // 后台线程尚未完成：按钮进入 Loading… 并禁用，重复点击不会再次发起请求
+                assertEquals(listOf("Loading…"), view.bundleItemActionTextsForTest())
+                assertEquals(setOf(0), view.loadingBundleItemIndexesForTest())
+            }
+
+            val deadline = System.currentTimeMillis() + 5000
+            var finished = false
+            while (System.currentTimeMillis() < deadline && !finished) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    UIUtil.dispatchAllInvocationEvents()
+                    finished = panel.resultViewForTest().loadingBundleItemIndexesForTest().isEmpty()
+                }
+                if (!finished) {
+                    Thread.sleep(10)
+                }
+            }
+            assertTrue("Lazy load should finish", finished)
+
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals(0, requestedIndex)
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertEquals(
+                    "#0  lazy.json · Json · ${loadedJson.size} B",
+                    view.bundleItemLabelsForTest()[0]
+                )
+                assertEquals(
+                    "Bundle · 2 items · ${known.size + loadedJson.size} B",
+                    view.bundleSummaryForTest()
+                )
+                assertEquals("Json", view.kindTextForTest())
+                assertTrue(view.jsonModeForTest())
+                assertTrue(view.textForTest().contains("\"loaded\""))
+                assertEquals(listOf("Save…"), view.bundleItemActionTextsForTest())
+                assertTrue(view.bundleSaveAllEnabledForTest())
+                val saved = File(tempDir, "lazy.json")
+                assertTrue(view.saveSelectedBundleItemToForTest(saved))
+                assertTrue(loadedJson.contentEquals(saved.readBytes()))
+            }
+        } finally {
+            Disposer.dispose(panel)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    /** 加载失败：保留 Skipped 条目与 Load 按钮，切到该条目展示失败原因。 */
+    fun `test lazy bundle item load failure keeps skipped item`() {
+        val panel = panel()
+        try {
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Skipped(0, "lazy.bin", 16L, "budget exhausted", loadable = true)
+                ),
+                totalBytes = 0,
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.resultViewForTest().showSuccess(
+                    returnType = "java.util.List<byte[]>",
+                    kind = "bundle",
+                    body = "",
+                    elapsedMs = 1,
+                    bundle = bundle,
+                    bundleLoader = DebugBundleItemLoader {
+                        throw IllegalStateException("Result session expired")
+                    }
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(view.clickBundleItemActionForTest("Load"))
+                assertEquals(listOf("Loading…"), view.bundleItemActionTextsForTest())
+                assertEquals(setOf(0), view.loadingBundleItemIndexesForTest())
+            }
+
+            val deadline = System.currentTimeMillis() + 5000
+            var finished = false
+            while (System.currentTimeMillis() < deadline && !finished) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    UIUtil.dispatchAllInvocationEvents()
+                    finished = panel.resultViewForTest().loadingBundleItemIndexesForTest().isEmpty()
+                }
+                if (!finished) {
+                    Thread.sleep(10)
+                }
+            }
+            assertTrue("Lazy load should finish", finished)
+
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals(
+                    "#0  lazy.bin · Not loaded · budget exhausted",
+                    view.bundleItemLabelsForTest()[0]
+                )
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals(
+                    "Cannot load item #0: Result session expired",
+                    view.messageTextForTest()
+                )
+                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 空 bundle 与仅含 File 的 bundle：提示、类型与 Save All 状态。 */
+    fun `test empty and file only bundle states`() {
+        val panel = panel()
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(DebugResultBundle(emptyList(), 0)))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(view.attachmentVisibleForTest())
+                assertEquals("Bundle · 0 items", view.bundleSummaryForTest())
+                assertTrue(view.bundleItemLabelsForTest().isEmpty())
+                assertEquals(-1, view.selectedBundleItemIndexForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertFalse(view.bundleSaveAllEnabledForTest())
+                assertEquals("Bundle", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("This bundle is empty.", view.messageTextForTest())
+            }
+
+            val fileOnly = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.File(0, "local.txt", "C:/tmp/local.txt", 12L, true)
+                ),
+                totalBytes = 0
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(fileOnly))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Bundle · 1 item", view.bundleSummaryForTest())
+                assertEquals(listOf("#0  local.txt · File · 12 B"), view.bundleItemLabelsForTest())
+                assertFalse("File-only bundle has nothing to save", view.bundleSaveAllEnabledForTest())
+                assertEquals(listOf("Open", "Show in Folder"), view.bundleItemActionTextsForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Bundle 单项保存与 Save All：文件名清洗、重名去重并跳过 File / Skipped 条目。 */
+    fun `test bundle save item and save all write binary items`() {
+        val panel = panel()
+        val tempDir = Files.createTempDirectory("lucky-bundle-save").toFile()
+        try {
+            val placeholder = "hello".toByteArray(StandardCharsets.UTF_8)
+            val report = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val invalid = "x".toByteArray(StandardCharsets.UTF_8)
+            // 同名条目内容也按 .json 声明保持一致，才能触发同名去重而不是被内容探测改写为 .txt
+            val duplicate = """{"b":2}""".toByteArray(StandardCharsets.UTF_8)
+            val body = placeholder + report + invalid + duplicate
+            val reportOffset = placeholder.size
+            val invalidOffset = reportOffset + report.size
+            val duplicateOffset = invalidOffset + invalid.size
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "[0]", placeholder.size.toLong(), body, 0, placeholder.size),
+                    DebugBundleItem.Binary(
+                        1, "sub/dir/报告.json", report.size.toLong(), body, reportOffset, report.size
+                    ),
+                    DebugBundleItem.Binary(
+                        2, "bad:name?.txt", invalid.size.toLong(), body, invalidOffset, invalid.size
+                    ),
+                    DebugBundleItem.Binary(3, "报告.json", duplicate.size.toLong(), body, duplicateOffset, duplicate.size),
+                    DebugBundleItem.File(4, "local.txt", File(tempDir, "local.txt").path, 1L, true),
+                    DebugBundleItem.Skipped(5, "skipped.bin", 10L, "budget exhausted")
+                ),
+                totalBytes = body.size.toLong(),
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // 占位名 [0] 按内容探测结果回退为 debug-result.txt
+                assertEquals("debug-result.txt", view.suggestedBundleFileNameForTest())
+                // 单项保存：写出的字节与所选条目一致
+                val single = File(tempDir, "single.bin")
+                assertTrue(view.saveSelectedBundleItemToForTest(single))
+                assertTrue(placeholder.contentEquals(single.readBytes()))
+
+                // File / Skipped 条目没有建议文件名，也不能走 Binary 保存
+                view.selectBundleItemForTest(4)
+                assertNull(view.suggestedBundleFileNameForTest())
+                assertFalse(view.saveSelectedBundleItemToForTest(File(tempDir, "never.bin")))
+                view.selectBundleItemForTest(5)
+                assertNull(view.suggestedBundleFileNameForTest())
+                assertFalse(view.saveSelectedBundleItemToForTest(File(tempDir, "never.bin")))
+                view.selectBundleItemForTest(1)
+                assertEquals("报告.json", view.suggestedBundleFileNameForTest())
+                view.selectBundleItemForTest(2)
+                assertEquals("bad_name_.txt", view.suggestedBundleFileNameForTest())
+            }
+
+            // Save All：预置同名文件不覆盖，目录内重名自动追加 -1 / -2
+            val existing = File(tempDir, "debug-result.txt")
+            existing.writeBytes("keep".toByteArray(StandardCharsets.UTF_8))
+            var saved: List<File> = emptyList()
+            ApplicationManager.getApplication().invokeAndWait {
+                saved = panel.resultViewForTest().saveAllBundleItemsToForTest(tempDir)
+            }
+            assertEquals(4, saved.size)
+            assertEquals(
+                listOf("debug-result-1.txt", "报告.json", "bad_name_.txt", "报告-1.json"),
+                saved.map { it.name }
+            )
+            assertEquals("keep", existing.readText())
+            assertTrue(placeholder.contentEquals(saved[0].readBytes()))
+            assertTrue(report.contentEquals(saved[1].readBytes()))
+            assertEquals("x", saved[2].readText())
+            assertEquals("""{"b":2}""", saved[3].readText())
+        } finally {
+            Disposer.dispose(panel)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    /** 普通结果替换 Bundle 时，附件条与条目状态一起清空。 */
+    fun `test regular result clears bundle attachment`() {
+        val panel = panel()
+        try {
+            val bytes = "hello".toByteArray(StandardCharsets.UTF_8)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "a.bin", bytes.size.toLong(), bytes, 0, bytes.size)
+                ),
+                totalBytes = bytes.size.toLong()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(view.attachmentVisibleForTest())
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "plain",
+                        elapsedMs = 1
+                    )
+                )
+                assertFalse(view.attachmentVisibleForTest())
+                assertNull(view.bundleSummaryForTest())
+                assertTrue(view.bundleItemLabelsForTest().isEmpty())
+                assertEquals(-1, view.selectedBundleItemIndexForTest())
+                assertFalse(view.bundleSaveAllEnabledForTest())
+                assertNull(view.binarySummaryForTest())
+                assertEquals("Txt", view.kindTextForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Bundle 内容探测：条目标签、选中条目类型胶囊与保存文件名都按内容推断。 */
+    fun `test bundle type inference drives labels kind and file names`() {
+        val panel = panel()
+        try {
+            val png = pngBytes(4, 2)
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val text = "notes".toByteArray(StandardCharsets.UTF_8)
+            val unknown = byteArrayOf(0, 1, 2, 3, 4)
+            val body = png + jpeg + jpeg + unknown + unknown + text
+            var offset = 0
+            fun slice(bytes: ByteArray): Pair<Int, Int> {
+                val start = offset
+                offset += bytes.size
+                return start to bytes.size
+            }
+            val (pngOffset, pngLength) = slice(png)
+            val (avatarOffset, avatarLength) = slice(jpeg)
+            val (photoOffset, photoLength) = slice(jpeg)
+            val (blobOffset, blobLength) = slice(unknown)
+            val (placeholderOffset, placeholderLength) = slice(unknown)
+            val (notesOffset, notesLength) = slice(text)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "[0]", pngLength.toLong(), body, pngOffset, pngLength),
+                    DebugBundleItem.Binary(
+                        1, "avatar", avatarLength.toLong(), body, avatarOffset, avatarLength
+                    ),
+                    DebugBundleItem.Binary(
+                        2, "photo.jpg", photoLength.toLong(), body, photoOffset, photoLength
+                    ),
+                    DebugBundleItem.Binary(
+                        3, "blob", blobLength.toLong(), body, blobOffset, blobLength
+                    ),
+                    DebugBundleItem.Binary(
+                        4, "[4]", placeholderLength.toLong(), body, placeholderOffset, placeholderLength
+                    ),
+                    DebugBundleItem.Binary(
+                        5, "notes", notesLength.toLong(), body, notesOffset, notesLength
+                    )
+                ),
+                totalBytes = body.size.toLong()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals(
+                    listOf(
+                        "#0  [0] · PNG · ${png.size} B",
+                        "#1  avatar · JPG · ${jpeg.size} B",
+                        "#2  photo.jpg · JPG · ${jpeg.size} B",
+                        "#3  blob · Binary · ${unknown.size} B",
+                        "#4  [4] · Binary · ${unknown.size} B",
+                        "#5  notes · Txt · ${text.size} B"
+                    ),
+                    view.bundleItemLabelsForTest()
+                )
+
+                // 首项占位名按 PNG 内容推断：胶囊 PNG、图片卡片、保存名回退 debug-result.png
+                assertEquals("PNG", view.kindTextForTest())
+                assertTrue(view.imageModeForTest())
+                assertEquals("debug-result.png", view.suggestedBundleFileNameForTest())
+
+                // 已有名称无扩展名：补上推断出的扩展名
+                view.selectBundleItemForTest(1)
+                assertEquals("JPG", view.kindTextForTest())
+                assertEquals("avatar.jpg", view.suggestedBundleFileNameForTest())
+
+                // 已有扩展名与内容类型一致：保留原扩展名
+                view.selectBundleItemForTest(2)
+                assertEquals("JPG", view.kindTextForTest())
+                assertEquals("photo.jpg", view.suggestedBundleFileNameForTest())
+
+                // 无法识别的内容回退 Binary，名称保持原样
+                view.selectBundleItemForTest(3)
+                assertEquals("Binary", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("blob", view.suggestedBundleFileNameForTest())
+
+                // 占位名且无法识别：回退 debug-result.bin
+                view.selectBundleItemForTest(4)
+                assertEquals("Binary", view.kindTextForTest())
+                assertEquals("debug-result.bin", view.suggestedBundleFileNameForTest())
+
+                // 文本条目：胶囊与保存名按文本格式推断
+                view.selectBundleItemForTest(5)
+                assertEquals("Txt", view.kindTextForTest())
+                assertEquals("notes.txt", view.suggestedBundleFileNameForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 单值 Binary 文本按内容推断类型胶囊、摘要与建议文件名；未知内容回退 Binary。 */
+    fun `test binary text and unknown content summaries`() {
+        val panel = panel()
+        try {
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(text, text.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Txt", view.kindTextForTest())
+                assertEquals("Binary result · Txt · ${text.size} B", view.binarySummaryForTest())
+                assertEquals("debug-result.txt", view.suggestedBinaryFileNameForTest())
+            }
+
+            val unknown = byteArrayOf(0, 1, 2, 3)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(unknown, unknown.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Binary", view.kindTextForTest())
+                assertTrue(view.messageModeForTest())
+                assertEquals("Binary result · ${unknown.size} B", view.binarySummaryForTest())
+                assertEquals("debug-result.bin", view.suggestedBinaryFileNameForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 截断前缀与完整正文使用同一类型，避免大 XML/日志的胶囊与预览口径不一致。 */
+    fun `test truncated binary text keeps detector type for kind and preview`() {
+        val panel = panel()
+        try {
+            val xmlBytes = ("<root><payload>" + "x".repeat(5000) + "</payload></root>")
+                .toByteArray(StandardCharsets.UTF_8)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(xmlBytes, xmlBytes.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Xml", view.kindTextForTest())
+                assertTrue("truncated XML should use the XML editor", view.xmlModeForTest())
+                assertTrue(
+                    "summary=${view.binarySummaryForTest()}",
+                    view.binarySummaryForTest()?.startsWith("Binary result · Xml · ") == true
+                )
+                assertEquals("debug-result.xml", view.suggestedBinaryFileNameForTest())
+            }
+
+            val logBytes = "[INFO] started\n".repeat(500).toByteArray(StandardCharsets.UTF_8)
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "byte[]",
+                        kind = "binary",
+                        body = "",
+                        elapsedMs = 1,
+                        binary = DebugBinaryResult(logBytes, logBytes.size.toLong())
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Txt", view.kindTextForTest())
+                assertFalse("log prefix must not become JSON", view.jsonModeForTest())
+                assertFalse("log prefix must not become XML", view.xmlModeForTest())
+                assertTrue(
+                    "summary=${view.binarySummaryForTest()}",
+                    view.binarySummaryForTest()?.startsWith("Binary result · Txt · ") == true
+                )
+                assertEquals("debug-result.txt", view.suggestedBinaryFileNameForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 保存命名：内容冲突时以探测类型为准，版本号后缀补扩展名，隐藏文件与保留名不被破坏。 */
+    fun `test bundle save names handle version hidden and reserved names`() {
+        val panel = panel()
+        try {
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            val png = pngBytes(4, 2)
+            val body = json + text + text + png
+            val jsonOffset = 0
+            val envOffset = json.size
+            val reservedOffset = envOffset + text.size
+            val photoOffset = reservedOffset + text.size
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "report.2026", json.size.toLong(), body, jsonOffset, json.size),
+                    DebugBundleItem.Binary(1, ".env", text.size.toLong(), body, envOffset, text.size),
+                    DebugBundleItem.Binary(2, "CON", text.size.toLong(), body, reservedOffset, text.size),
+                    DebugBundleItem.Binary(3, "photo.jpg", png.size.toLong(), body, photoOffset, png.size)
+                ),
+                totalBytes = body.size.toLong()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                view.selectBundleItemForTest(0)
+                assertEquals("Json", view.kindTextForTest())
+                assertEquals("report.2026.json", view.suggestedBundleFileNameForTest())
+
+                view.selectBundleItemForTest(1)
+                assertEquals("Txt", view.kindTextForTest())
+                assertEquals(".env", view.suggestedBundleFileNameForTest())
+
+                view.selectBundleItemForTest(2)
+                assertEquals("Txt", view.kindTextForTest())
+                assertEquals("_CON.txt", view.suggestedBundleFileNameForTest())
+
+                // 内容 PNG 与名称的 .jpg 冲突：保存名改用探测出的扩展名
+                view.selectBundleItemForTest(3)
+                assertEquals("PNG", view.kindTextForTest())
+                assertEquals("photo.png", view.suggestedBundleFileNameForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 保存命名以内容类型为准：冲突后缀换成探测结果，同族后缀与自定义文本后缀保持原样。 */
+    fun `test bundle save name prefers detected content type`() {
+        val panel = panel()
+        try {
+            val png = pngBytes(4, 2)
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val zip = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+            val ole = byteArrayOf(
+                0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte()
+            )
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            val unknown = byteArrayOf(0, 1, 2, 3)
+            val names = listOf(
+                "photo.jpg", "data.xml", "archive.docx", "legacy.doc",
+                "avatar.jpeg", "image.png", "readme.md", "blob.dat"
+            )
+            val parts = listOf(png, json, zip, ole, jpeg, text, text, unknown)
+            val body = parts.reduce { acc, bytes -> acc + bytes }
+            var offset = 0
+            val items = names.mapIndexed { index, name ->
+                val bytes = parts[index]
+                DebugBundleItem.Binary(index, name, bytes.size.toLong(), body, offset, bytes.size)
+                    .also { offset += bytes.size }
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    bundleOutcome(DebugResultBundle(items = items, totalBytes = body.size.toLong()))
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val expected = listOf(
+                    // 冲突：PNG / JSON 内容覆盖 .jpg / .xml
+                    "photo.png", "data.json",
+                    // 同族：ZIP 头无法区分 docx，OLE 复合文档保留 doc
+                    "archive.docx", "legacy.doc",
+                    // 别名后缀不算冲突
+                    "avatar.jpeg",
+                    // 普通文本覆盖二进制名称，自定义文本后缀保留
+                    "image.txt", "readme.md",
+                    // 无法识别的内容保留原名
+                    "blob.dat"
+                )
+                expected.forEachIndexed { index, name ->
+                    view.selectBundleItemForTest(index)
+                    assertEquals(name, view.suggestedBundleFileNameForTest())
+                }
+
+                // Save All 使用同一命名规则写出文件
+                val directory = Files.createTempDirectory("lucky-bundle-content-name").toFile()
+                try {
+                    val saved = view.saveAllBundleItemsToForTest(directory)
+                    assertEquals(expected, saved.map { it.name })
+                    assertTrue(png.contentEquals(saved[0].readBytes()))
+                } finally {
+                    directory.deleteRecursively()
+                }
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 单值 Binary 保存与 Bundle 保存共用同一命名规则：同一内容得到同样的回退名。 */
+    fun `test single binary and bundle saves share content first names`() {
+        val panel = panel()
+        try {
+            val cases = listOf(
+                pngBytes(4, 2) to "debug-result.png",
+                """{"a":1}""".toByteArray(StandardCharsets.UTF_8) to "debug-result.json",
+                byteArrayOf(0, 1, 2, 3) to "debug-result.bin"
+            )
+            for ((bytes, expected) in cases) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    panel.renderOutcomeForTest(
+                        DebugCallOutcome.Success(
+                            returnType = "byte[]",
+                            kind = "binary",
+                            body = "",
+                            elapsedMs = 1,
+                            binary = DebugBinaryResult(bytes, bytes.size.toLong())
+                        )
+                    )
+                }
+                val bundle = DebugResultBundle(
+                    items = listOf(
+                        DebugBundleItem.Binary(0, "[0]", bytes.size.toLong(), bytes, 0, bytes.size)
+                    ),
+                    totalBytes = bytes.size.toLong()
+                )
+                ApplicationManager.getApplication().invokeAndWait {
+                    val view = panel.resultViewForTest()
+                    assertEquals(expected, view.suggestedBinaryFileNameForTest())
+                    panel.renderOutcomeForTest(bundleOutcome(bundle))
+                    assertEquals(expected, view.suggestedBundleFileNameForTest())
+
+                    // Save All 与单值保存使用同一命名规则写盘
+                    val directory = Files.createTempDirectory("lucky-shared-name").toFile()
+                    try {
+                        val saved = view.saveAllBundleItemsToForTest(directory)
+                        assertEquals(listOf(expected), saved.map { it.name })
+                    } finally {
+                        directory.deleteRecursively()
+                    }
+                }
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 同族后缀例外表驱动：探测器给出粗粒度类型时保留原始后缀。 */
+    fun `test save names keep compatible extension families`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val tiff = byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00)
+            val html = "<!DOCTYPE html><html><body>hi</body></html>"
+                .toByteArray(StandardCharsets.UTF_8)
+            val xhtml = "<?xml version=\"1.0\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"></html>"
+                .toByteArray(StandardCharsets.UTF_8)
+            val yaml = "a: 1\nb: 2".toByteArray(StandardCharsets.UTF_8)
+            val properties = "a=1\nb=2".toByteArray(StandardCharsets.UTF_8)
+            val xml = "<?xml version=\"1.0\"?><root/>".toByteArray(StandardCharsets.UTF_8)
+            val gz = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00)
+            val zip = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+            val ole = byteArrayOf(
+                0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte()
+            )
+            val cases = listOf(
+                Triple("photo.jpeg", jpeg, "photo.jpeg"),
+                Triple("photo.jpg", jpeg, "photo.jpg"),
+                Triple("scan.tif", tiff, "scan.tif"),
+                Triple("scan.tiff", tiff, "scan.tiff"),
+                Triple("index.htm", html, "index.htm"),
+                Triple("index.xhtml", html, "index.xhtml"),
+                Triple("declared.xhtml", xhtml, "declared.xhtml"),
+                Triple("config.yml", yaml, "config.yml"),
+                Triple("config.yaml", yaml, "config.yaml"),
+                Triple("app.props", properties, "app.props"),
+                Triple("app.ini", properties, "app.ini"),
+                Triple("app.cfg", properties, "app.cfg"),
+                Triple("app.conf", properties, "app.conf"),
+                Triple("app.properties", properties, "app.properties"),
+                Triple("schema.xsd", xml, "schema.xsd"),
+                Triple("style.xsl", xml, "style.xsl"),
+                Triple("style.xslt", xml, "style.xslt"),
+                Triple("feed.rss", xml, "feed.rss"),
+                Triple("info.plist", xml, "info.plist"),
+                Triple("icon.svg", xml, "icon.svg"),
+                Triple("archive.tgz", gz, "archive.tgz"),
+                Triple("archive.gz", gz, "archive.gz"),
+                Triple("report.docx", zip, "report.docx"),
+                Triple("report.docm", zip, "report.docm"),
+                Triple("sheet.xlsx", zip, "sheet.xlsx"),
+                Triple("sheet.xlsm", zip, "sheet.xlsm"),
+                Triple("slides.pptx", zip, "slides.pptx"),
+                Triple("slides.pptm", zip, "slides.pptm"),
+                Triple("text.odt", zip, "text.odt"),
+                Triple("sheet.ods", zip, "sheet.ods"),
+                Triple("slides.odp", zip, "slides.odp"),
+                Triple("book.epub", zip, "book.epub"),
+                Triple("lib.jar", zip, "lib.jar"),
+                Triple("app.war", zip, "app.war"),
+                Triple("app.apk", zip, "app.apk"),
+                Triple("lib.aar", zip, "lib.aar"),
+                Triple("legacy.doc", ole, "legacy.doc"),
+                Triple("legacy.xls", ole, "legacy.xls"),
+                Triple("legacy.ppt", ole, "legacy.ppt"),
+                Triple("mail.msg", ole, "mail.msg")
+            )
+            cases.forEach { (name, bytes, expected) ->
+                assertEquals("name=$name", expected, view.saveFileNameForTest(name, bytes))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 大小写、未知内容与隐藏/保留名在内容优先命名下的边界。 */
+    fun `test save names handle case unknown and hidden names`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val png = pngBytes(4, 2)
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            val unknown = byteArrayOf(0, 1, 2, 3)
+            val cases = listOf(
+                // 大小写冲突：保留主名，改用探测扩展名的小写形式
+                Triple("PHOTO.JPG", png, "PHOTO.png"),
+                Triple("DATA.XML", text, "DATA.txt"),
+                // 大小写同族不冲突
+                Triple("AVATAR.JPEG", jpeg, "AVATAR.JPEG"),
+                // 未知内容保留原名，不补扩展名也不改后缀
+                Triple("blob.jpg", unknown, "blob.jpg"),
+                Triple("blob.dat", unknown, "blob.dat"),
+                Triple("blob", unknown, "blob"),
+                // 隐藏文件优先于内容冲突
+                Triple(".env", png, ".env"),
+                // Windows 保留名先加下划线，再按内容补扩展名
+                Triple("CON", png, "_CON.png")
+            )
+            cases.forEach { (name, bytes, expected) ->
+                assertEquals("name=$name", expected, view.saveFileNameForTest(name, bytes))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 普通文本与结构化文本/二进制后缀冲突时改成 .txt，自定义文本后缀保留。 */
+    fun `test save names handle text content conflicts`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            val cases = listOf(
+                // 结构化文本格式与普通文本冲突
+                "data.json" to "data.txt",
+                "data.JSON" to "data.txt",
+                "config.yaml" to "config.txt",
+                "config.yml" to "config.txt",
+                "page.html" to "page.txt",
+                "page.htm" to "page.txt",
+                "index.xhtml" to "index.txt",
+                "page.xml" to "page.txt",
+                "schema.xsd" to "schema.txt",
+                "icon.svg" to "icon.txt",
+                "app.properties" to "app.txt",
+                "app.props" to "app.txt",
+                "Main.java" to "Main.txt",
+                "query.sql" to "query.txt",
+                // 明确二进制后缀与普通文本冲突
+                "image.png" to "image.txt",
+                "report.bin" to "report.txt",
+                "program.elf" to "program.txt",
+                "archive.docx" to "archive.txt",
+                "sheet.xlsx" to "sheet.txt",
+                "legacy.doc" to "legacy.txt",
+                // 自定义文本后缀与普通文本兼容，保留原名
+                "readme.md" to "readme.md",
+                "app.log" to "app.log",
+                "server.conf" to "server.conf",
+                "notes.txt" to "notes.txt",
+                "notes.text" to "notes.text",
+                "blob.foo" to "blob.foo"
+            )
+            cases.forEach { (name, expected) ->
+                assertEquals("name=$name", expected, view.saveFileNameForTest(name, text))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 多后缀备份/下载临时名先剥离临时后缀，避免重写成重复后缀。 */
+    fun `test save names strip transient suffixes before rewriting`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val png = pngBytes(4, 2)
+            val html = "<!DOCTYPE html><html><body>hi</body></html>"
+                .toByteArray(StandardCharsets.UTF_8)
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val zip = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+            val text = "hello".toByteArray(StandardCharsets.UTF_8)
+            val unknown = byteArrayOf(0, 1, 2, 3)
+            val cases = listOf(
+                Triple("page.html.bak", html, "page.html"),
+                Triple("page.html.BAK", html, "page.html"),
+                Triple("photo.jpg.bak", png, "photo.png"),
+                Triple("file.zip.crdownload", zip, "file.zip"),
+                Triple("archive.zip.part", zip, "archive.zip"),
+                Triple("data.json.tmp", json, "data.json"),
+                Triple("notes.md.bak", text, "notes.md"),
+                Triple("layers.tmp.bak", png, "layers.png"),
+                Triple("blob.dat.bak", unknown, "blob.dat.bak")
+            )
+            cases.forEach { (name, bytes, expected) ->
+                assertEquals("name=$name", expected, view.saveFileNameForTest(name, bytes))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 内容优先改写出同名文件时，Save All 按 -N 去重并保留已有文件。 */
+    fun `test save all deduplicates rewritten names`() {
+        val panel = panel()
+        try {
+            val png = pngBytes(4, 2)
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val parts = listOf(png, png, json, json)
+            val names = listOf("photo.jpg", "photo.png", "data.xml", "data.json")
+            val body = parts.reduce { acc, bytes -> acc + bytes }
+            var offset = 0
+            val items = names.mapIndexed { index, name ->
+                val bytes = parts[index]
+                DebugBundleItem.Binary(index, name, bytes.size.toLong(), body, offset, bytes.size)
+                    .also { offset += bytes.size }
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    bundleOutcome(DebugResultBundle(items = items, totalBytes = body.size.toLong()))
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val directory = Files.createTempDirectory("lucky-bundle-dedupe-rewrite").toFile()
+                try {
+                    File(directory, "photo.png").writeText("keep")
+                    val saved = view.saveAllBundleItemsToForTest(directory)
+                    assertEquals(
+                        listOf("photo-1.png", "photo-2.png", "data.json", "data-1.json"),
+                        saved.map { it.name }
+                    )
+                    assertTrue(png.contentEquals(saved[0].readBytes()))
+                    assertTrue(json.contentEquals(saved[2].readBytes()))
+                    assertEquals("keep", File(directory, "photo.png").readText())
+                } finally {
+                    directory.deleteRecursively()
+                }
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 名称无扩展名且探测出类型时，补扩展名后仍遵守文件名长度上限。 */
+    fun `test bundle inferred extension respects file name limit`() {
+        val panel = panel()
+        try {
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val longName = "n".repeat(120)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, longName, json.size.toLong(), json, 0, json.size)
+                ),
+                totalBytes = json.size.toLong()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val suggested = view.suggestedBundleFileNameForTest().orEmpty()
+                assertEquals(120, suggested.length)
+                assertTrue("suggested=$suggested", suggested.endsWith(".json"))
+
+                // Save All 去重时先为 -N 预留空间，不能重新超过 120 字符。
+                val directory = Files.createTempDirectory("lucky-bundle-long-name").toFile()
+                try {
+                    File(directory, suggested).writeText("keep")
+                    val saved = view.saveAllBundleItemsToForTest(directory)
+                    assertEquals(1, saved.size)
+                    assertTrue(
+                        "saved=${saved[0].name}",
+                        saved[0].name.length <= 120 && saved[0].name.endsWith(".json")
+                    )
+                    assertFalse(
+                        "deduplicated name must differ: ${saved[0].name}",
+                        saved[0].name == suggested
+                    )
+                } finally {
+                    directory.deleteRecursively()
+                }
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 文件名同时受字符数与 UTF-8 字节数限制，扩展名保持完整。 */
+    fun `test bundle inferred extension respects utf8 byte limit`() {
+        val panel = panel()
+        try {
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val longName = "中".repeat(120)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, longName, json.size.toLong(), json, 0, json.size)
+                ),
+                totalBytes = json.size.toLong()
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(bundleOutcome(bundle))
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val suggested = view.suggestedBundleFileNameForTest().orEmpty()
+                assertTrue(suggested.endsWith(".json"))
+                assertTrue(suggested.length <= 120)
+                assertTrue(
+                    "utf8 bytes=${suggested.toByteArray(StandardCharsets.UTF_8).size}",
+                    suggested.toByteArray(StandardCharsets.UTF_8).size <= 200
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    private fun bundleOutcome(bundle: DebugResultBundle): DebugCallOutcome.Success =
+        DebugCallOutcome.Success(
+            returnType = "java.util.List<byte[]>",
+            kind = "bundle",
+            body = "",
+            elapsedMs = 1,
+            bundle = bundle
+        )
+
+    private fun pngBytes(width: Int, height: Int): ByteArray {
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val out = ByteArrayOutputStream()
+        ImageIO.write(image, "png", out)
+        return out.toByteArray()
     }
 
     private fun parameter(

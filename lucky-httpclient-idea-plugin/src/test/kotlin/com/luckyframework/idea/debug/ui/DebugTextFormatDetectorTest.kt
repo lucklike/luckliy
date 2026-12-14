@@ -95,6 +95,10 @@ class DebugTextFormatDetectorTest {
             DebugTextFormat.SQL,
             DebugTextFormatDetector.detect("file", "anything", "sql")
         )
+        assertEquals(
+            DebugTextFormat.TEXT,
+            DebugTextFormatDetector.detect("file", """{"a":1}""", "txt")
+        )
     }
 
     @Test

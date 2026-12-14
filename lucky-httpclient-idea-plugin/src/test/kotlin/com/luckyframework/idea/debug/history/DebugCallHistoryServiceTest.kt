@@ -228,6 +228,25 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
         assertEquals("https://openapi.youdo.com/api", record.fullRequestUrl)
     }
 
+    fun testStateRoundTripKeepsStageTimings() {
+        val original = DebugCallHistoryService(project)
+        original.record(
+            record(8).copy(elapsedMs = 1738, prepareMs = 1426, executeMs = 312, startupMs = 12_400)
+        )
+
+        val element = XmlSerializer.serialize(original.getState())
+        val loaded = XmlSerializer.deserialize(element, DebugCallHistoryService.State::class.java)
+        val restored = DebugCallHistoryService(project)
+        restored.loadState(loaded)
+
+        // 阶段拆分与容器启动耗时必须随项目 XML 保存，重启后 Duration 列才能继续展示构成
+        val record = restored.snapshot().single()
+        assertEquals(1738L, record.elapsedMs)
+        assertEquals(1426L, record.prepareMs)
+        assertEquals(312L, record.executeMs)
+        assertEquals(12_400L, record.startupMs)
+    }
+
     fun testStateRoundTripKeepsTag() {
         val original = DebugCallHistoryService(project)
         original.record(record(5))

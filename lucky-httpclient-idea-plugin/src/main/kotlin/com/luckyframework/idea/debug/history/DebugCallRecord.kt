@@ -1,7 +1,9 @@
 package com.luckyframework.idea.debug.history
 
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugLabelInput
+import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import com.luckyframework.idea.debug.invoke.DebugTarget
 
 /** 调用时使用的参数输入方式；回填调试页时按该模式恢复对应控件。 */
@@ -85,7 +87,22 @@ data class DebugCallRecord(
      * 继承方法在这里是展开后的类型（`selectList(User)`），比声明视角的
      * `selectList(Object)` 更易读；旧版本记录没有该字段，展示时回退 [parameterTypes]。
      */
-    val parameterDisplayTypes: List<String> = emptyList()
+    val parameterDisplayTypes: List<String> = emptyList(),
+    /**
+     * 方法执行前的准备耗时（首次取工厂 bean/创建代理会触发容器初始化、
+     * 类加载与参数绑定）。-1 表示旧记录或旧 launcher 未回传。
+     * [elapsedMs] 是包含准备阶段的总耗时，两者结合才能看出耗时构成。
+     */
+    val prepareMs: Long = -1L,
+    /** 方法执行耗时（含结果脚本）；-1 表示未知。 */
+    val executeMs: Long = -1L,
+    /**
+     * 本次调用前容器启动耗时：点击执行时容器未就绪，先编译并启动
+     * launcher 进程与 Spring Boot 容器，就绪后自动执行了这次调用。
+     * -1 表示容器在调用前已就绪（或旧记录未采集）。它不属于
+     * [elapsedMs]，只有单独展示才能解释“为什么这次等得久”。
+     */
+    val startupMs: Long = -1L
 ) {
 
     /** 方法全名；不同类的同名方法在列表中仍可区分。 */
@@ -181,7 +198,8 @@ object DebugCallRecordFactory {
         scriptSource: String? = null,
         outcome: DebugCallOutcome,
         id: Long,
-        timestampMillis: Long = System.currentTimeMillis()
+        timestampMillis: Long = System.currentTimeMillis(),
+        startupMs: Long = -1L
     ): DebugCallRecord {
         val mode = when {
             labelArguments != null -> DebugCallArgumentMode.LABEL
@@ -234,6 +252,15 @@ object DebugCallRecordFactory {
                 is DebugCallOutcome.Success -> outcome.elapsedMs
                 is DebugCallOutcome.Failure -> outcome.elapsedMs
             },
+            prepareMs = when (outcome) {
+                is DebugCallOutcome.Success -> outcome.prepareMs
+                is DebugCallOutcome.Failure -> outcome.prepareMs
+            },
+            executeMs = when (outcome) {
+                is DebugCallOutcome.Success -> outcome.executeMs
+                is DebugCallOutcome.Failure -> outcome.executeMs
+            },
+            startupMs = startupMs,
             returnType = returnType,
             resultKind = (outcome as? DebugCallOutcome.Success)?.kind,
             resultText = result,
@@ -273,7 +300,7 @@ object DebugCallRecordFactory {
         }
     }
 
-    /** 结果快照：成功取正文（二进制/文件只展示元信息），失败拼错误与堆栈。 */
+    /** 结果快照：成功取正文（二进制/文件/集合只展示元信息），失败拼错误与堆栈。 */
     internal fun describeResult(outcome: DebugCallOutcome): String = when (outcome) {
         is DebugCallOutcome.Success -> when (outcome.kind) {
             "binary" -> "Binary result: ${outcome.binary?.size ?: 0} bytes"
@@ -281,6 +308,7 @@ object DebugCallRecordFactory {
                 "File result: ${file.path} (${file.size} bytes${if (file.exists) "" else ", missing"})"
             }.orEmpty()
 
+            "bundle" -> describeBundle(outcome.bundle)
             "void" -> outcome.body
             "null" -> "null"
             else -> outcome.body.ifBlank { "<empty>" }
@@ -289,6 +317,38 @@ object DebugCallRecordFactory {
         is DebugCallOutcome.Failure -> buildString {
             append(outcome.message)
             outcome.detail?.takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
+        }
+    }
+
+    /** 集合结果快照：只记录条目数量与每项元信息，二进制内容本身不进历史。 */
+    private fun describeBundle(bundle: DebugResultBundle?): String {
+        if (bundle == null || bundle.items.isEmpty()) {
+            return "Bundle result: <empty>"
+        }
+        return buildString {
+            append("Bundle result: ").append(bundle.items.size).append(" items")
+            if (bundle.omittedCount > 0) {
+                append(" (").append(bundle.omittedCount).append(" skipped)")
+            }
+            bundle.items.forEach { item ->
+                append('\n')
+                append('#').append(item.index).append(' ')
+                when (item) {
+                    is DebugBundleItem.Binary -> append("binary ")
+                        .append(item.name)
+                        .append(" (").append(item.size).append(" bytes)")
+
+                    is DebugBundleItem.File -> append("file ")
+                        .append(item.path)
+                        .append(" (").append(item.size).append(" bytes")
+                        .append(if (item.exists) "" else ", missing")
+                        .append(')')
+
+                    is DebugBundleItem.Skipped -> append("skipped ")
+                        .append(item.name)
+                        .append(": ").append(item.reason)
+                }
+            }
         }
     }
 }

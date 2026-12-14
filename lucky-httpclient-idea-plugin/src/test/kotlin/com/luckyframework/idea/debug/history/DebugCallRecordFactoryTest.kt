@@ -1,10 +1,12 @@
 package com.luckyframework.idea.debug.history
 
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugLabelInput
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
+import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import org.junit.Assert.assertEquals
@@ -180,6 +182,51 @@ class DebugCallRecordFactoryTest {
     }
 
     @Test
+    fun `bundle results describe each item without binary content`() {
+        val record = DebugCallRecordFactory.create(
+            target = target(),
+            outcome = DebugCallOutcome.Success(
+                returnType = "java.util.List<byte[]>",
+                kind = "bundle",
+                body = "",
+                elapsedMs = 3,
+                bundle = DebugResultBundle(
+                    items = listOf(
+                        DebugBundleItem.Binary(0, "[0]", 3, byteArrayOf(1, 2, 3), 0, 3),
+                        DebugBundleItem.Binary(1, "data.bin", 2, null, 0, 0),
+                        DebugBundleItem.File(2, "a.txt", "/tmp/a.txt", 12, exists = false),
+                        DebugBundleItem.Skipped(3, "[3]", -1, "item limit")
+                    ),
+                    totalBytes = 5,
+                    omittedCount = 1
+                )
+            ),
+            id = 14
+        )
+
+        assertEquals("bundle", record.resultKind)
+        assertEquals(
+            "Bundle result: 4 items (1 skipped)\n" +
+                "#0 binary [0] (3 bytes)\n" +
+                "#1 binary data.bin (2 bytes)\n" +
+                "#2 file /tmp/a.txt (12 bytes, missing)\n" +
+                "#3 skipped [3]: item limit",
+            record.resultText
+        )
+
+        val empty = DebugCallRecordFactory.describeResult(
+            DebugCallOutcome.Success(
+                returnType = "java.util.List<byte[]>",
+                kind = "bundle",
+                body = "",
+                elapsedMs = 1,
+                bundle = DebugResultBundle(emptyList(), 0)
+            )
+        )
+        assertEquals("Bundle result: <empty>", empty)
+    }
+
+    @Test
     fun `large texts are kept as is`() {
         val large = "x".repeat(30_000)
         val record = DebugCallRecordFactory.create(
@@ -252,6 +299,84 @@ class DebugCallRecordFactoryTest {
         )
         // 脚本结果与 API 声明无关，保留 launcher 回传的类型
         assertEquals("java.util.List<E>", scripted.returnType)
+    }
+
+    @Test
+    fun `stage timings pass from outcome to record`() {
+        val success = DebugCallRecordFactory.create(
+            target = target(),
+            jsonArguments = "{}",
+            outcome = DebugCallOutcome.Success(
+                returnType = "void",
+                kind = "void",
+                body = "void（方法没有返回值）",
+                elapsedMs = 1738,
+                prepareMs = 1426,
+                executeMs = 312,
+                encodeMs = 4
+            ),
+            id = 10
+        )
+        // 总耗时包含首次容器初始化，阶段拆分必须随记录一起保存
+        assertEquals(1738L, success.elapsedMs)
+        assertEquals(1426L, success.prepareMs)
+        assertEquals(312L, success.executeMs)
+
+        val failure = DebugCallRecordFactory.create(
+            target = target(),
+            jsonArguments = "{}",
+            outcome = DebugCallOutcome.Failure(
+                code = DebugErrorCode.TIMEOUT,
+                message = "执行超时",
+                elapsedMs = 30_000,
+                prepareMs = 20_000,
+                executeMs = 10_000
+            ),
+            id = 11
+        )
+        assertEquals(20_000L, failure.prepareMs)
+        assertEquals(10_000L, failure.executeMs)
+    }
+
+    @Test
+    fun `stage timings default to minus one for old outcomes`() {
+        val record = DebugCallRecordFactory.create(
+            target = target(),
+            jsonArguments = "{}",
+            outcome = DebugCallOutcome.Success(
+                returnType = "void",
+                kind = "void",
+                body = "void（方法没有返回值）",
+                elapsedMs = 5
+            ),
+            id = 12
+        )
+        // 未回传阶段耗时时保持 -1，UI 据此回退为只显示总耗时
+        assertEquals(-1L, record.prepareMs)
+        assertEquals(-1L, record.executeMs)
+        // 容器已就绪时没有启动耗时
+        assertEquals(-1L, record.startupMs)
+    }
+
+    @Test
+    fun `container startup passes to record`() {
+        val record = DebugCallRecordFactory.create(
+            target = target(),
+            jsonArguments = "{}",
+            outcome = DebugCallOutcome.Success(
+                returnType = "void",
+                kind = "void",
+                body = "void（方法没有返回值）",
+                elapsedMs = 1730,
+                prepareMs = 0,
+                executeMs = 1717
+            ),
+            id = 13,
+            startupMs = 12_400
+        )
+        // 启动后自动执行的首次调用：启动耗时独立于方法耗时保存
+        assertEquals(12_400L, record.startupMs)
+        assertEquals(1730L, record.elapsedMs)
     }
 
     private fun target(returnType: DebugParameter? = null): DebugTarget = DebugTarget(

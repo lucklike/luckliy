@@ -19,6 +19,7 @@ import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.ui.DividerGripSplitter
 import java.awt.BasicStroke
@@ -149,7 +150,11 @@ class DebugCallHistoryPanel(
                     append(DebugCallHistorySearch.formatTimestamp(item.record.timestampMillis))
                         .append(" · ")
                     append(item.record.status).append(" · ")
-                    append(item.record.elapsedMs).append(" ms")
+                    append(DebugElapsedFormat.format(item.record.elapsedMs))
+                    // 调用前触发过容器启动或准备阶段明显时补充耗时构成，
+                    // 避免把“等容器”误读成方法本身慢
+                    DebugCallHistorySearch.durationTooltip(item.record)
+                        ?.let { append('\n').append(it) }
                     // tooltip 显示完整地址，列表列宽不足时也能确认请求目标
                     item.record.fullRequestUrl.takeIf { it.isNotBlank() }
                         ?.let { append('\n').append(it) }
@@ -196,7 +201,8 @@ class DebugCallHistoryPanel(
             cellRenderer = StatusRenderer()
         }
         columnModel.getColumn(DebugCallHistorySearch.COLUMN_DURATION).apply {
-            preferredWidth = JBUI.scale(84)
+            // 容器启动/准备阶段明显时括号补充耗时构成，列宽留出两段文本的常用宽度
+            preferredWidth = JBUI.scale(190)
             cellRenderer = DurationRenderer()
         }
         selectionModel.addListSelectionListener { event ->
@@ -1056,7 +1062,11 @@ class DebugCallHistoryPanel(
         }
     }
 
-    /** 耗时列：右对齐，方便纵向比较。 */
+    /**
+     * 耗时列：右对齐，方便纵向比较；调用前触发过容器启动或准备阶段
+     * （首次容器/代理初始化）明显时，用次要色括号补充耗时构成（
+     * startup / exec），总耗时保持原有展示语义。
+     */
     private inner class DurationRenderer : DefaultTableCellRenderer() {
         override fun getTableCellRendererComponent(
             table: JTable,
@@ -1068,14 +1078,39 @@ class DebugCallHistoryPanel(
         ): Component {
             super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
             if (renderGroupRow(table, row, column)) return this
-            text = highlighted(value)
+            val record = (visibleRows.getOrNull(row) as? DebugCallHistoryRow.Call)?.record
+            text = durationCellText(record, highlighted(value), table, isSelected)
             horizontalAlignment = SwingConstants.RIGHT
             foreground = if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
             border = JBUI.Borders.empty(0, 8)
             return this
         }
+
+        /**
+         * 无过滤命中时把括号部分画成次要色；命中过滤词或不需要拆分时
+         * 沿用统一的纯文本/高亮文本，避免与搜索高亮互相覆盖。
+         */
+        private fun durationCellText(
+            record: DebugCallRecord?,
+            richText: String,
+            table: JTable,
+            isSelected: Boolean
+        ): String {
+            val suffix = record?.let { DebugCallHistorySearch.durationSuffix(it) }
+            if (record == null || suffix == null) {
+                return richText
+            }
+            if (richText != DebugCallHistorySearch.formatDuration(record)) {
+                return richText
+            }
+            val secondary = if (isSelected) table.selectionForeground else UIUtil.getLabelDisabledForeground()
+            return "<html>${DebugElapsedFormat.format(record.elapsedMs)}&nbsp;" +
+                "<span style='color:${hex(secondary)};'>($suffix)</span></html>"
+        }
     }
+
+    private fun hex(color: Color): String = String.format("#%06X", color.rgb and 0xFFFFFF)
 
     override fun dispose() {
         disposed = true

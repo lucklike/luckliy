@@ -71,6 +71,7 @@ import com.luckyframework.idea.debug.history.DebugCallHistoryService
 import com.luckyframework.idea.debug.history.DebugCallRecord
 import com.luckyframework.idea.debug.history.DebugCallRecordFactory
 import com.luckyframework.idea.debug.invoke.DebugArgumentCodec
+import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugCallExecutor
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
 import com.luckyframework.idea.debug.invoke.DebugCodeArguments
@@ -2346,6 +2347,14 @@ class DebugNavigatorPanel(
     /** busy 期间的进度文案；失败时 [refreshSnapshot] 会优先展示失败提示。 */
     private var busyMessage = ""
 
+    /**
+     * 本次调用前刚完成（或正在等待）的容器启动耗时。
+     *
+     * 点击执行时容器未就绪会先启动，就绪后自动执行当前方法；这个值
+     * 归属启动后的第一次真实调用，写入历史后清空。-1 表示容器已就绪。
+     */
+    private var pendingStartupMs = -1L
+
     @Volatile
     private var disposed = false
 
@@ -3942,6 +3951,9 @@ class DebugNavigatorPanel(
         }
 
         // 每次执行只展示本次请求的日志：先丢弃上一轮窗口与输出，再开本次窗口
+        // 容器启动后自动执行的首次调用归属于启动耗时；取走后不影响后续调用
+        val startupMs = pendingStartupMs
+        pendingStartupMs = -1L
         clearLogs()
         val logWindow = openLogWindow()
         setBusy(true, "Invoking…")
@@ -3959,7 +3971,7 @@ class DebugNavigatorPanel(
                 )
                 ui {
                     closeLogWindow(logWindow)
-                    recordCallHistory(values, jsonText, labelInputs, scriptSource, outcome)
+                    recordCallHistory(values, jsonText, labelInputs, scriptSource, outcome, startupMs)
                     renderOutcome(outcome)
                     refreshSnapshot()
                     setBusy(false, "")
@@ -3971,7 +3983,7 @@ class DebugNavigatorPanel(
                 )
                 ui {
                     closeLogWindow(logWindow)
-                    recordCallHistory(values, jsonText, labelInputs, scriptSource, failure)
+                    recordCallHistory(values, jsonText, labelInputs, scriptSource, failure, startupMs)
                     showMessage("Unexpected error: ${e.message ?: e.javaClass.name}")
                     setBusy(false, "")
                 }
@@ -4026,17 +4038,21 @@ class DebugNavigatorPanel(
         setBusy(true, message)
         resultView.showLoading(message, current.name)
         AppExecutorUtil.getAppExecutorService().execute {
+            // 用户感知的“启动容器”包含停旧容器、编译与 Spring 启动，整段计时
+            val startedNs = System.nanoTime()
             val result = try {
                 service.start(current, programArgs = DebugContainerService.programArgsFor(webServer))
             } catch (e: Throwable) {
                 DebugContainerService.StartResult.Failed(e.message ?: e.javaClass.name, emptyList())
             }
+            val startupMs = (System.nanoTime() - startedNs) / 1_000_000L
             ui {
                 setBusy(false, "")
                 refreshSnapshot()
                 tabs.selectedIndex = 0
                 if (result is DebugContainerService.StartResult.Ready) {
-                    // 启动成功后直接运行当前方法，无需用户再点一次执行
+                    // 启动成功后直接运行当前方法；启动耗时随这次调用写入历史
+                    pendingStartupMs = startupMs
                     execute()
                 } else {
                     resultView.showMessage(describeStartFailure(result))
@@ -4088,7 +4104,8 @@ class DebugNavigatorPanel(
         jsonArguments: String?,
         labelArguments: List<DebugLabelInput>?,
         scriptSource: String?,
-        outcome: DebugCallOutcome
+        outcome: DebugCallOutcome,
+        startupMs: Long
     ) {
         if (disposed) {
             return
@@ -4101,7 +4118,8 @@ class DebugNavigatorPanel(
                 labelArguments = labelArguments,
                 scriptSource = scriptSource,
                 outcome = outcome,
-                id = historyService.newRecordId()
+                id = historyService.newRecordId(),
+                startupMs = startupMs
             )
         )
     }
@@ -4235,6 +4253,33 @@ class DebugNavigatorPanel(
         }
     }
 
+    /**
+     * 为含可懒加载条目的 bundle 结果组装加载器。
+     *
+     * 闭包捕获发出该结果的模块与 resultId；历史回放、旧 launcher 或结果
+     * 中已没有可加载条目时返回 null，视图不显示 Load 按钮。
+     */
+    private fun bundleLoaderFor(outcome: DebugCallOutcome.Success): DebugBundleItemLoader? {
+        val bundle = outcome.bundle ?: return null
+        if (bundle.items.none { it is DebugBundleItem.Skipped && it.loadable }) {
+            return null
+        }
+        val resultId = outcome.resultId ?: return null
+        return DebugBundleItemLoader { index ->
+            val current = module
+                ?: throw IllegalStateException("Module not found: ${target.moduleName}")
+            val response = service.loadBundleItem(current, resultId, index)
+            if (!response.ok) {
+                throw IllegalStateException(
+                    response.errorMessage?.takeIf { it.isNotBlank() }
+                        ?: response.errorCode
+                        ?: "Load failed"
+                )
+            }
+            response.body ?: ByteArray(0)
+        }
+    }
+
     private fun renderOutcome(outcome: DebugCallOutcome) {
         // 方法执行结束（成功或失败）后统一回到 Result 页，
         // 用户即使停留在 Script/Logs 也不会错过本次结果
@@ -4259,7 +4304,9 @@ class DebugNavigatorPanel(
                     .first.takeIf { it.isNotBlank() },
                 scripted = outcome.scripted,
                 binary = outcome.binary,
-                file = outcome.file
+                file = outcome.file,
+                bundle = outcome.bundle,
+                bundleLoader = bundleLoaderFor(outcome)
             )
 
             is DebugCallOutcome.Failure -> {
