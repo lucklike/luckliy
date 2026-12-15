@@ -405,7 +405,7 @@ internal class EntityGenerateDialog(
         }
         packageField.document.addDocumentListener(onFieldsChanged)
         classNameField.document.addDocumentListener(onFieldsChanged)
-        codePreviewField.document.addDocumentListener(
+        codePreviewField.addDocumentListener(
             object : com.intellij.openapi.editor.event.DocumentListener {
                 override fun documentChanged(event: com.intellij.openapi.editor.event.DocumentEvent) {
                     onCodeEdited()
@@ -799,6 +799,10 @@ internal class EntityGenerateDialog(
 
     private fun setCodePreviewText(fileName: String?, text: String) {
         currentPreviewFile = fileName
+        // 虚拟文件名与当前预览的生成文件保持一致，否则 public 顶层类会被报文件名不匹配
+        if (fileName != null && codeDocument.rename(fileName)) {
+            codePreviewField.setNewDocumentAndFileType(codeDocument.fileType, codeDocument.document)
+        }
         if (codePreviewField.document.text != text) {
             suppressCodeChanges = true
             try {

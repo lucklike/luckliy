@@ -6,6 +6,7 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.FoldRegion
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.util.Computable
+import com.intellij.psi.PsiDocumentManager
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.ui.DebugDataFormat
@@ -80,6 +81,33 @@ class EntityGenerateDialogTest : BasePlatformTestCase() {
                 dialog.close(0)
             }
         }
+    }
+
+    fun testCodePreviewVirtualFileNameMatchesGeneratedClassName() {
+        ApplicationManager.getApplication().invokeAndWait {
+            val dialog = newDialog(sampleJson)
+            try {
+                // public 顶层类要求文件名与类名一致，预览虚拟文件不能固定为占位名
+                assertEquals("GetUserResponse.java", codePreviewPsiFileName(dialog))
+
+                // 独立文件模式下切换预览文件，虚拟文件名随之切换
+                dialog.setNestedModeForTest(NestedClassMode.SEPARATE_CLASS)
+                val nestedFile = dialog.plan!!.outcome.files.first { it.className != "GetUserResponse" }
+                dialog.selectPreviewFileForTest(nestedFile.fileName)
+                assertEquals(nestedFile.fileName, codePreviewPsiFileName(dialog))
+            } finally {
+                dialog.close(0)
+            }
+        }
+    }
+
+    private fun codePreviewPsiFileName(dialog: EntityGenerateDialog): String? {
+        val editor = dialog.codePreviewEditorForTest() ?: return null
+        return ApplicationManager.getApplication().runReadAction(
+            Computable {
+                PsiDocumentManager.getInstance(project).getPsiFile(editor.document)?.name
+            }
+        )
     }
 
     fun testXmlDataPreviewUsesXmlEditorAndFolds() {

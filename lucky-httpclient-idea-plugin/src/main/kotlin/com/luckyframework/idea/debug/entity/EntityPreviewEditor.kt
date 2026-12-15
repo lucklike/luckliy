@@ -105,20 +105,49 @@ private fun fileTypeByExtension(extension: String): FileType {
  * 也无法让 PsiDocumentManager 提交文档与构建折叠区。
  */
 internal class EntityPreviewDocument(
-    project: Project,
+    private val project: Project,
     val syntax: PreviewSyntax,
-    val fileName: String
+    fileName: String
 ) {
     val fileType: FileType = previewFileType(syntax)
-    val psiFile: PsiFile
-    val document: Document
+
+    var fileName: String = fileName
+        private set
+    var psiFile: PsiFile
+        private set
+    var document: Document
+        private set
 
     init {
+        val created = createPsiFile(fileName)
+        psiFile = created.first
+        document = created.second
+    }
+
+    /**
+     * 切换虚拟文件名并重建 PSI 文件与文档。
+     *
+     * Java 的 public 顶层类要求文件名与类名一致，预览若固定使用占位文件名，
+     * 编辑器会误报 "Class 'X' is public, should be declared in a file named 'X.java'"。
+     * 返回文档是否被替换，调用方需把新文档重新绑定到编辑器。
+     */
+    fun rename(newFileName: String): Boolean {
+        if (newFileName == fileName) {
+            return false
+        }
+        fileName = newFileName
+        val created = createPsiFile(newFileName)
+        psiFile = created.first
+        document = created.second
+        return true
+    }
+
+    private fun createPsiFile(name: String): Pair<PsiFile, Document> {
         val app = ApplicationManager.getApplication()
-        psiFile = app.runReadAction(
+        val file = app.runReadAction(
             Computable {
                 PsiFileFactory.getInstance(project).createFileFromText(
-                    fileName,
+                    name,
                     fileType,
                     "",
                     System.currentTimeMillis(),
@@ -126,8 +155,9 @@ internal class EntityPreviewDocument(
                 )
             }
         )
-        document = app.runReadAction(Computable { psiFile.viewProvider.document })
+        val doc = app.runReadAction(Computable { file.viewProvider.document })
             ?: EditorFactory.getInstance().createDocument("")
+        return file to doc
     }
 }
 
