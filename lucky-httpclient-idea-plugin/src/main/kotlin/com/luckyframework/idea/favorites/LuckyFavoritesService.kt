@@ -307,6 +307,32 @@ class LuckyFavoritesService(private val project: Project) :
         return true
     }
 
+    /**
+     * 批量删除收藏夹（连同其中的子收藏夹与收藏项）。
+     *
+     * 整批一次写回、只通知一次；不存在的收藏夹跳过，父收藏夹已删除时
+     * 同时选中的子收藏夹也随之消失，返回实际删除的收藏夹数量。
+     */
+    fun deleteFolders(folderIds: List<String>): Int {
+        if (folderIds.isEmpty()) {
+            return 0
+        }
+        var removed = 0
+        synchronized(lock) {
+            var next = folders
+            folderIds.distinct().forEach { folderId ->
+                val result = removeFolder(next, folderId) ?: return@forEach
+                next = result.first
+                removed++
+            }
+            folders = next
+        }
+        if (removed > 0) {
+            notifyListeners()
+        }
+        return removed
+    }
+
     /** 把接口加入收藏夹；同一收藏夹内相同方法只保留一份。 */
     fun addItem(folderId: String, item: LuckyFavoriteItem): Boolean {
         var added = false
@@ -326,6 +352,37 @@ class LuckyFavoritesService(private val project: Project) :
         }
         notifyListeners()
         return true
+    }
+
+    /**
+     * 批量把接口加入收藏夹；同一收藏夹内已存在的 key 跳过。
+     *
+     * 整批一次写回、只通知一次，避免一次收藏多个接口时收藏树反复重建；
+     * 返回实际新增的数量。
+     */
+    fun addItems(folderId: String, items: List<LuckyFavoriteItem>): Int {
+        if (items.isEmpty()) {
+            return 0
+        }
+        var added = 0
+        synchronized(lock) {
+            val next = updateFolder(folders, folderId) { folder ->
+                val existing = folder.items.mapTo(HashSet()) { it.key }
+                val fresh = items.filter { existing.add(it.key) }
+                if (fresh.isEmpty()) {
+                    folder
+                } else {
+                    added = fresh.size
+                    folder.copy(items = folder.items + fresh)
+                }
+            } ?: return 0
+            if (added == 0) {
+                return 0
+            }
+            folders = next
+        }
+        notifyListeners()
+        return added
     }
 
     /** 从收藏夹移除接口；返回是否实际删除。 */
@@ -348,6 +405,44 @@ class LuckyFavoritesService(private val project: Project) :
         }
         notifyListeners()
         return true
+    }
+
+    /**
+     * 批量移除收藏项；可跨多个收藏夹。
+     *
+     * 已不存在的收藏夹/收藏项与重复引用直接跳过；整批一次写回、只通知
+     * 一次，返回实际移除的收藏项数量。
+     */
+    fun removeItems(refs: List<FavoriteItemRef>): Int {
+        if (refs.isEmpty()) {
+            return 0
+        }
+        var removed = 0
+        synchronized(lock) {
+            var next = folders
+            refs.groupBy { it.folderId }.forEach { (folderId, folderRefs) ->
+                val keys = folderRefs.mapTo(HashSet()) { it.itemKey }
+                var count = 0
+                val updated = updateFolder(next, folderId) { folder ->
+                    val items = folder.items.filterNot { it.key in keys }
+                    if (items.size == folder.items.size) {
+                        folder
+                    } else {
+                        count = folder.items.size - items.size
+                        folder.copy(items = items)
+                    }
+                }
+                if (updated != null) {
+                    next = updated
+                    removed += count
+                }
+            }
+            folders = next
+        }
+        if (removed > 0) {
+            notifyListeners()
+        }
+        return removed
     }
 
     /** 设置或清除收藏项的标记；[tag] 为 null 表示移除标记。 */

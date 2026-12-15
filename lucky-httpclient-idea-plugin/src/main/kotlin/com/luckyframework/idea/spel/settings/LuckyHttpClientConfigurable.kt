@@ -26,6 +26,7 @@ import com.luckyframework.idea.spel.component.ComponentIconResolver
 import com.luckyframework.idea.spel.component.EditorTabIconRefresher
 import com.luckyframework.idea.std.StdHttpClientIndex
 import java.awt.BorderLayout
+import java.awt.FlowLayout
 import java.io.File
 import javax.swing.Box
 import javax.swing.BoxLayout
@@ -47,32 +48,43 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
 
     private val log = Logger.getInstance(LuckyHttpClientConfigurable::class.java)
 
-    private val enabledBox = JBCheckBox("启用 lucky-httpclient 的 SpEL 编辑支持")
+    private val enabledBox = JBCheckBox("Enable SpEL editor support for lucky-httpclient")
 
-    private val enabledHint = hint("关闭后高亮、补全、跳转与检查立即失效，不会修改任何源码。")
+    private val enabledHint = hint(
+        "When disabled, highlighting, completion, navigation and inspections stop working immediately. " +
+            "No source files are modified."
+    )
 
-    private val environmentPreviewBox = JBCheckBox("将 ${'$'}{key} 折叠显示为当前配置值")
+    private val environmentPreviewBox = JBCheckBox("Fold ${'$'}{key} to the resolved configuration value")
 
-    private val environmentPreviewHint =
-        hint("仅对依赖 lucky-httpclient-spring-boot-starter 的模块生效；点击折叠区域可展开原表达式。")
+    private val environmentPreviewHint = hint(
+        "Only applies to modules that depend on lucky-httpclient-spring-boot-starter. " +
+            "Click the folded region to expand the original expression."
+    )
 
-    private val iconEnabledBox = JBCheckBox("替换 @LuckyComponent 组件类的图标")
+    private val iconEnabledBox = JBCheckBox("Replace icons of @LuckyComponent classes")
 
     private val iconPathField = JBTextField()
 
-    private val browseButton = JButton("选择图标文件…")
+    private val browseButton = JButton("Choose Icon File…")
 
-    private val resetIconButton = JButton("恢复默认")
+    private val resetIconButton = JButton("Restore Default")
 
     private val previewLabel = JLabel()
 
-    private val iconHint = hint("留空使用插件内置图标（也可点「恢复默认」）；支持 SVG、PNG、JPG 文件。")
+    private val iconHint = hint(
+        "Leave empty to use the plugin's built-in icon (or click \"Restore Default\"); " +
+            "supports SVG, PNG and JPG files."
+    )
 
     private val stdScopeBox = JComboBox(arrayOf(SCOPE_LABEL_ALL, SCOPE_LABEL_APPLICATION))
 
-    private val stdMissingBox = JBCheckBox("提示未找到关联的接口或配置")
+    private val stdMissingBox = JBCheckBox("Show hints for missing linked APIs or configurations")
 
-    private val stdHint = hint("接口行标记与配置文件之间的双向跳转；缺失提示只影响行标记，不修改源码。")
+    private val stdHint = hint(
+        "Bidirectional navigation between API line markers and configuration files; " +
+            "missing-link hints only affect line markers and never modify source files."
+    )
 
     private val bundleBudgetSpinner = JBIntSpinner(
         DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES_MB,
@@ -81,8 +93,9 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
     )
 
     private val bundleBudgetHint = hint(
-        "集合结果（二进制资源列表）单次传输的总预算；超出后条目显示为未加载，单值结果不受影响。" +
-            "修改后需重启调试容器生效。"
+        "Total single-transfer budget for collection results (binary resource lists); " +
+            "entries beyond the budget are shown as not loaded, while single-value results are unaffected. " +
+            "Restart the debug container to apply changes."
     )
 
     private val iconButtons = JPanel().apply {
@@ -92,15 +105,17 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
         add(resetIconButton)
     }
 
+    /** 输入框与按钮整行限定宽度，避免在宽设置页里被拉得过长。 */
     private val iconPathRow = JPanel(BorderLayout()).apply {
         add(iconPathField, BorderLayout.CENTER)
         add(iconButtons, BorderLayout.EAST)
+        preferredSize = JBUI.size(ICON_PATH_ROW_WIDTH, preferredSize.height)
     }
 
     init {
         iconEnabledBox.addActionListener { updateIconControls() }
         browseButton.addActionListener { chooseIconFile() }
-        resetIconButton.toolTipText = "清空自定义图标，使用插件内置图标"
+        resetIconButton.toolTipText = "Clear the custom icon and use the built-in icon"
         resetIconButton.addActionListener { restoreDefaultIcon() }
         iconPathField.document.addDocumentListener(object : DocumentAdapter() {
             override fun textChanged(e: DocumentEvent) {
@@ -123,19 +138,19 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
             .addComponent(environmentPreviewHint)
             .addVerticalGap(16)
             .addComponent(iconEnabledBox)
-            .addLabeledComponent("图标文件：", iconPathRow)
-            .addLabeledComponent("预览：", previewLabel)
+            .addComponent(labeledRow("Icon file:", leftAligned(iconPathRow)))
+            .addComponent(labeledRow("Preview:", previewLabel))
             .addComponent(iconHint)
             .addVerticalGap(16)
             .addSeparator()
-            .addComponent(JLabel("StdHttpClient 配置关联"))
+            .addComponent(JLabel("StdHttpClient Configuration Links"))
             .addComponent(stdScopeBox)
             .addComponent(stdMissingBox)
             .addComponent(stdHint)
             .addVerticalGap(16)
             .addSeparator()
-            .addComponent(JLabel("调试容器"))
-            .addLabeledComponent("集合结果传输预算（MB）：", bundleBudgetSpinner)
+            .addComponent(JLabel("Debug Container"))
+            .addLabeledComponent("Collection result transfer budget (MB):", bundleBudgetSpinner)
             .addComponent(bundleBudgetHint)
             .panel
             .apply { border = JBUI.Borders.empty(12) }
@@ -201,18 +216,18 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
     private fun updatePreview() {
         if (!iconEnabledBox.isSelected) {
             previewLabel.icon = null
-            previewLabel.text = "已关闭：使用平台默认类图标"
+            previewLabel.text = "Disabled: using the platform default class icon"
             return
         }
         val path = iconPathField.text.trim()
         if (path.isEmpty()) {
-            showPreview(LuckyIcons.Component, "内置图标")
+            showPreview(LuckyIcons.Component, "Built-in icon")
             return
         }
         val custom = ComponentIconResolver.preview(path)
         showPreview(
             custom ?: LuckyIcons.Component,
-            if (custom == null) "无法读取该图标文件，将回退内置图标" else File(path).name
+            if (custom == null) "Cannot read this icon file; falling back to the built-in icon" else File(path).name
         )
     }
 
@@ -244,7 +259,7 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
 
     private fun chooseIconFile() {
         val descriptor = FileChooserDescriptor(true, false, false, false, false, false)
-            .withTitle("选择组件类图标")
+            .withTitle("Choose Component Class Icon")
             .withFileFilter { it.extension?.lowercase() in ICON_EXTENSIONS }
         val file = FileChooser.chooseFile(descriptor, null, null) ?: return
         iconPathField.text = file.path
@@ -310,14 +325,31 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
         foreground = JBColor.GRAY
     }
 
+    /** 左对齐包裹层：让子组件保持自身首选宽度，不被父容器横向拉伸。 */
+    private fun leftAligned(component: JComponent): JPanel =
+        JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply { add(component) }
+
+    /** 自定义标签行：值紧随标签展示，不受 FormBuilder 全局标签列宽对齐影响。 */
+    private fun labeledRow(text: String, component: JComponent): JPanel = JPanel(BorderLayout()).apply {
+        add(
+            JLabel(text).apply {
+                border = JBUI.Borders.emptyRight(JBUI.scale(8))
+            },
+            BorderLayout.WEST
+        )
+        add(component, BorderLayout.CENTER)
+    }
+
     companion object {
         const val ID = "lucky.httpclient.spel.settings"
 
         private const val PREVIEW_SIZE = 32
 
-        private const val SCOPE_LABEL_ALL = "全部 YAML 文件"
+        private const val ICON_PATH_ROW_WIDTH = 480
 
-        private const val SCOPE_LABEL_APPLICATION = "仅 application/bootstrap"
+        private const val SCOPE_LABEL_ALL = "All YAML files"
+
+        private const val SCOPE_LABEL_APPLICATION = "application/bootstrap only"
 
         private val ICON_EXTENSIONS = setOf("svg", "png", "jpg", "jpeg", "gif")
     }

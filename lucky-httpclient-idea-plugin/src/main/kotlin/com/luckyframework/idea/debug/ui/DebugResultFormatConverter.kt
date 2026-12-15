@@ -365,7 +365,7 @@ internal object DebugResultFormatConverter {
 
     // ===== XML → JSON =====
 
-    private fun parseXml(text: String): JsonElement? = runCatching {
+    internal fun parseXml(text: String): JsonElement? = runCatching {
         val factory = DocumentBuilderFactory.newInstance()
         // 禁止外部实体与 DTD，避免解析不可信结果时读取本地/网络资源
         runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }

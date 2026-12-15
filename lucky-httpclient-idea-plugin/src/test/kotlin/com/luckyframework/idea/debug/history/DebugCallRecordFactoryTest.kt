@@ -21,7 +21,7 @@ import org.junit.Test
  * - 成功调用记录 SUCCESS、耗时与返回类型，失败调用记录错误码；
  * - 三种传参模式分别生成可读的参数文本；
  * - 大文本原样保留，不做长度截断；
- * - 搜索文本覆盖方法、路径、参数与状态且不区分大小写。
+ * - 列表搜索可命中方法、路径与状态且不区分大小写，隐藏的参数/结果不参与。
  */
 class DebugCallRecordFactoryTest {
 
@@ -249,7 +249,7 @@ class DebugCallRecordFactoryTest {
     }
 
     @Test
-    fun `search text matches method path status and arguments case insensitively`() {
+    fun `list search matches method path and status but not hidden arguments`() {
         val record = DebugCallRecordFactory.create(
             target = target(),
             jsonArguments = """{"Name":"Lucky"}""",
@@ -262,10 +262,11 @@ class DebugCallRecordFactoryTest {
             id = 4
         )
 
-        assertTrue(record.searchText.contains("demo.userapi#getuser"))
-        assertTrue(record.searchText.contains("get /users/1"))
-        assertTrue(record.searchText.contains("success"))
-        assertTrue(record.searchText.contains("lucky"))
+        assertTrue(DebugCallHistorySearch.matches(record, "demo.userapi#getuser"))
+        assertTrue(DebugCallHistorySearch.matches(record, "get /users/1"))
+        assertTrue(DebugCallHistorySearch.matches(record, "success"))
+        // 参数与结果不参与列表过滤
+        assertFalse(DebugCallHistorySearch.matches(record, "lucky"))
     }
 
     @Test
@@ -321,6 +322,7 @@ class DebugCallRecordFactoryTest {
         assertEquals(1738L, success.elapsedMs)
         assertEquals(1426L, success.prepareMs)
         assertEquals(312L, success.executeMs)
+        assertEquals(4L, success.encodeMs)
 
         val failure = DebugCallRecordFactory.create(
             target = target(),
@@ -336,6 +338,7 @@ class DebugCallRecordFactoryTest {
         )
         assertEquals(20_000L, failure.prepareMs)
         assertEquals(10_000L, failure.executeMs)
+        assertEquals(-1L, failure.encodeMs)
     }
 
     @Test
@@ -354,6 +357,7 @@ class DebugCallRecordFactoryTest {
         // 未回传阶段耗时时保持 -1，UI 据此回退为只显示总耗时
         assertEquals(-1L, record.prepareMs)
         assertEquals(-1L, record.executeMs)
+        assertEquals(-1L, record.encodeMs)
         // 容器已就绪时没有启动耗时
         assertEquals(-1L, record.startupMs)
     }

@@ -2,6 +2,8 @@ package com.luckyframework.idea.navigator
 
 import com.intellij.icons.AllIcons
 import com.intellij.ide.util.PsiNavigationSupport
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -20,6 +22,9 @@ import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.module.ModuleUtilCore
+import com.intellij.openapi.options.Configurable
+import com.intellij.openapi.options.SearchableConfigurable
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
@@ -39,7 +44,6 @@ import com.intellij.psi.PsiMethod
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.ui.ColoredTreeCellRenderer
 import com.intellij.ui.JBColor
-import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.scale.JBUIScale
 import com.intellij.ui.tabs.JBTabPainter
@@ -80,9 +84,12 @@ import com.luckyframework.idea.favorites.LuckyFavoritesService
 import com.luckyframework.idea.favorites.addFolderChooser
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
+import com.luckyframework.idea.spel.highlight.SpelColorSettingsPage
+import com.luckyframework.idea.spel.settings.LuckyHttpClientConfigurable
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.std.StdHttpClientIndex
+import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.AWTEvent
 import java.awt.BasicStroke
 import java.awt.BorderLayout
@@ -131,14 +138,13 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
 import javax.swing.border.EmptyBorder
-import javax.swing.event.DocumentEvent
-import javax.swing.event.DocumentListener
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreeModel
 import javax.swing.tree.TreePath
 import javax.swing.tree.TreeSelectionModel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.function.Predicate
 import java.util.function.Supplier
 import kotlin.math.sin
 
@@ -152,6 +158,14 @@ private const val DEBUG_TAB_POPUP_PLACE = "LuckyDebugTabPopup"
 
 /** 导航面板齿轮菜单的动作位置；与右键菜单区分，便于平台定位菜单来源。 */
 private const val SETTINGS_POPUP_PLACE = "LuckyNavigatorSettingsPopup"
+
+/**
+ * 颜色方案子页配置项的 ID 前缀（`ColorAndFontOptions.getPageConfigurableId`）。
+ *
+ * 平台各版本的子页 ID 拼接规则不同（2024.1 拼显示名，2026.3 拼页面 ID），
+ * 但前缀始终固定，与显示名一起能在设置树中唯一锁定本插件的颜色设置页。
+ */
+private const val COLOR_PAGE_CONFIGURABLE_ID_PREFIX = "reference.settingsdialog.IDE.editor.colors."
 
 /** Navigator 右键「Add to Favorites」收藏夹选择菜单的动作位置。 */
 private const val ADD_TO_FAVORITES_POPUP_PLACE = "LuckyAddToFavoritesPopup"
@@ -167,9 +181,9 @@ private val LOG = Logger.getInstance(LuckyNavigatorPanel::class.java)
  * 打开独立调试页。
  * PSI 版本变化后重建，
  * 展开状态按节点 key 恢复。首次渲染只展开项目模块，分组与包保持折叠；
- * 顶部搜索框只保留命中关键字的组件并高亮命中文本：组件的方法也命中时
- * 默认展开组件，只有组件自身命中时保持折叠但仍可手动展开查看全部方法，
- * 清空搜索后还原完整树。
+ * 顶部搜索框只保留命中关键字的组件并高亮命中文本：组件行自身可见信息已
+ * 满足全部条件时保留全部方法并保持折叠；仍有条件需要由方法满足时只保留
+ * 同时命中全部条件的方法并默认展开，清空搜索后还原完整树。
  * 标题栏齿轮菜单可关闭包名展示、设置全局调试超时。
  */
 class LuckyNavigatorPanel(
@@ -249,8 +263,8 @@ class LuckyNavigatorPanel(
     @Volatile
     private var lastRootsStamp = -1L
 
-    /** 顶部搜索框：输入后只展示匹配的组件/接口。 */
-    private val searchField = SearchTextField()
+    /** 顶部搜索框：支持回车固化搜索词为条件胶囊的多级搜索。 */
+    private val searchField = TieredSearchField()
 
     /** 是否已经应用并记录过默认展开状态：未应用前，首个带数据的渲染只展开项目模块。 */
     private var defaultExpansionApplied = false
@@ -263,8 +277,8 @@ class LuckyNavigatorPanel(
      */
     private var expandedKeys: Set<String> = emptySet()
 
-    /** 上一次渲染时的搜索词，用于区分「刚清空搜索」和普通的空搜索渲染。 */
-    private var lastQuery = ""
+    /** 上一次渲染时的搜索条件列表，用于区分「刚清空搜索」和普通的空搜索渲染。 */
+    private var lastQueries: List<String> = emptyList()
 
     /** 最近一次完整模型；过滤始终基于它，清空搜索框即可还原。 */
     private var lastModel = LuckyNavigatorModel(emptyList())
@@ -510,7 +524,8 @@ class LuckyNavigatorPanel(
         selectTopPage(TopPage.NAVIGATOR)
         tree.isRootVisible = false
         tree.showsRootHandles = true
-        tree.selectionModel.selectionMode = TreeSelectionModel.SINGLE_TREE_SELECTION
+        // Ctrl/Shift 多选：右键收藏可一次加入多个组件/接口
+        tree.selectionModel.selectionMode = TreeSelectionModel.DISCONTIGUOUS_TREE_SELECTION
         tree.cellRenderer = renderer
         tree.toolTipText = ""
         // 行尾图标可能超出树默认的选中背景，选择变化时整树重绘以补足选区
@@ -518,15 +533,7 @@ class LuckyNavigatorPanel(
         ToolTipManager.sharedInstance().registerComponent(tree)
         searchField.textEditor.emptyText.text = "Search components, APIs, paths, comments, or packages"
         searchField.toolTipText = "Filter Lucky components and APIs by name, path, or comment"
-        searchField.addDocumentListener(
-            object : DocumentListener {
-                override fun insertUpdate(event: DocumentEvent) = renderFiltered()
-
-                override fun removeUpdate(event: DocumentEvent) = renderFiltered()
-
-                override fun changedUpdate(event: DocumentEvent) = Unit
-            }
-        )
+        searchField.addSearchListener { renderFiltered() }
         installMouseHandler()
         installKeyboardHandler()
         installCloseIconTracking()
@@ -755,7 +762,7 @@ class LuckyNavigatorPanel(
 
     private fun render(model: LuckyNavigatorModel) {
         lastModel = model
-        val query = searchField.text.trim()
+        val queries = searchField.queries
         val signature = model.contentSignature()
         // 刷新开始时可能已经把树替换成 "Scanning…" 占位提示；此时即使模型
         // 签名与上次相同也必须重绘，否则界面会一直停留在提示节点上
@@ -764,7 +771,7 @@ class LuckyNavigatorPanel(
             (root.getChildAt(0) as? DefaultMutableTreeNode)?.userObject is NodeData.Message
         // 普通态内容未变时保留现有树与展开/滚动状态，跳过整棵 JTree 重建；
         // 搜索态必须按新模型重新过滤。
-        if (query.isEmpty() && lastQuery.isEmpty() && signature == lastRenderedSignature && !showingPlaceholder) {
+        if (queries.isEmpty() && lastQueries.isEmpty() && signature == lastRenderedSignature && !showingPlaceholder) {
             return
         }
         lastRenderedSignature = signature
@@ -774,22 +781,23 @@ class LuckyNavigatorPanel(
     /**
      * 按当前搜索词过滤 [lastModel] 并重建树。
      *
-     * 命中的组件保留全部方法：方法也命中时默认展开组件，只有组件自身命中
-     * 时保持折叠，但组件行仍带展开箭头，可以手动展开查看全部方法。
+     * 组件行自身可见信息已满足全部条件时保留全部方法并保持折叠；仍有
+     * 条件需要由方法满足时只保留同时命中全部条件的方法，并默认展开组件。
      */
     private fun renderFiltered() {
-        val query = searchField.text.trim()
+        val queries = searchField.queries
+        val searching = queries.isNotEmpty()
         // 普通渲染先读取用户当前的展开状态；搜索渲染不覆盖它，清空搜索后再还原
-        val expanded = if (query.isEmpty() && lastQuery.isEmpty()) {
+        val expanded = if (!searching && lastQueries.isEmpty()) {
             collectExpandedKeys().also { expandedKeys = it }
         } else {
             expandedKeys
         }
-        val visible = if (query.isEmpty()) lastModel else LuckyNavigatorFilter.filter(lastModel, query)
-        val autoExpanded = if (query.isEmpty()) {
+        val visible = if (!searching) lastModel else LuckyNavigatorFilter.filter(lastModel, queries)
+        val autoExpanded = if (!searching) {
             emptySet()
         } else {
-            LuckyNavigatorFilter.autoExpandedComponents(visible, query)
+            LuckyNavigatorFilter.autoExpandedComponents(visible, queries)
         }
         root.removeAllChildren()
         when {
@@ -800,19 +808,23 @@ class LuckyNavigatorPanel(
                 root.add(DefaultMutableTreeNode(NodeData.Message(emptyMessage())))
 
             visible.projects.isEmpty() ->
-                root.add(DefaultMutableTreeNode(NodeData.Message("No Lucky components match \"$query\"")))
+                root.add(
+                    DefaultMutableTreeNode(
+                        NodeData.Message("No Lucky components match \"${queries.joinToString(" ")}\"")
+                    )
+                )
 
             else -> addProjects(visible)
         }
         treeModel.reload()
         val firstRender = !defaultExpansionApplied && visible.projects.isNotEmpty()
-        restoreExpanded(expanded, autoExpanded, searching = query.isNotEmpty(), firstRender = firstRender)
+        restoreExpanded(expanded, autoExpanded, searching = searching, firstRender = firstRender)
         // 默认展开发生在本次渲染中，需要立即记住；搜索渲染不记录，清空后再应用默认展开
-        if (query.isEmpty() && visible.projects.isNotEmpty()) {
+        if (!searching && visible.projects.isNotEmpty()) {
             defaultExpansionApplied = true
             expandedKeys = collectExpandedKeys()
         }
-        lastQuery = query
+        lastQueries = queries
         ensureSpinnerRunning()
     }
 
@@ -920,8 +932,8 @@ class LuckyNavigatorPanel(
     }
 
     /**
-     * 搜索渲染的默认展开：模块/分组/包全部展开；组件只在自身方法命中时展开，
-     * 只有组件命中时保持折叠，但保留展开箭头供手动查看全部方法。
+     * 搜索渲染的默认展开：模块/分组/包全部展开；组件只在仍有条件需要
+     * 方法满足且存在命中方法时展开，组件自身已覆盖全部条件时保持折叠。
      */
     private fun isExpandedBySearch(node: DefaultMutableTreeNode?, autoExpanded: Set<String>): Boolean =
         when (val data = node?.userObject) {
@@ -957,6 +969,10 @@ class LuckyNavigatorPanel(
 
             override fun mouseClicked(event: MouseEvent) {
                 if (!SwingUtilities.isLeftMouseButton(event)) {
+                    return
+                }
+                // 修饰键用于多选行，不触发行内注释/路径/双击激活
+                if (event.isControlDown || event.isShiftDown) {
                     return
                 }
                 // 行尾容器动作优先于节点选中/双击激活
@@ -1018,7 +1034,8 @@ class LuckyNavigatorPanel(
         val component = (node.userObject as? NodeData.Component)?.node
         if (component != null) {
             tree.requestFocusInWindow()
-            tree.selectionPath = path
+            selectContextRow(path)
+            val targets = selectedFavoriteTargets()
             val menu = JPopupMenu()
             val jumpItem = JMenuItem("Jump to Source", AllIcons.General.Locate)
             jumpItem.addActionListener {
@@ -1029,53 +1046,128 @@ class LuckyNavigatorPanel(
                 }
             }
             menu.add(jumpItem)
-            menu.addSeparator()
-            val addFavorite = JMenuItem(ADD_TO_FAVORITES, LuckyIcons.Favorites)
-            addFavorite.toolTipText = "Organize this component into a favorite folder"
-            addFavorite.addActionListener { showAddComponentToFavoritesMenu(component, event) }
-            menu.add(addFavorite)
+            appendFavoriteMenuItem(menu, targets, event)
             menu.show(tree, event.x, event.y)
             return true
         }
         val item = debugItemOf(node) ?: return false
         val method = item.element as? PsiMethod ?: return false
         tree.requestFocusInWindow()
-        tree.selectionPath = path
+        selectContextRow(path)
+        val targets = selectedFavoriteTargets()
         val menu = JPopupMenu()
         if (projectNodeFor(path)?.kind == LuckyProjectKind.MODULE) {
             val debugMenuItem = JMenuItem(DEBUG_METHOD_TOOLTIP, DEBUG_ICON)
             debugMenuItem.addActionListener { openDebug(item) }
             menu.add(debugMenuItem)
-            appendFavoriteMenuItem(menu, item, event)
+            appendFavoriteMenuItem(menu, targets, event)
         } else {
             // 依赖 jar 方法：先显示标题与加载态，候选模块在后台解析后填入；
             // 收藏入口由 populateDebugWithModules 在重建菜单时补回
             menu.add(debugWithHeader())
             menu.add(disabledMenuItem(MODULES_LOADING))
-            populateDebugWithModules(menu, item, event)
+            populateDebugWithModules(menu, item, event, targets)
         }
         menu.show(tree, event.x, event.y)
         return true
     }
 
+    /**
+     * 右键点击行时更新选区。
+     *
+     * 点击行已在当前多选集合内时保留选区，让右键收藏应用到全部选中项；
+     * 点击未选中行则回到单选该行，与平台树行为保持一致。
+     */
+    private fun selectContextRow(path: TreePath) {
+        if (!tree.selectionModel.isPathSelected(path)) {
+            tree.selectionPath = path
+        }
+    }
+
+    /**
+     * 当前选区里可收藏的目标：组件行与接口方法行。
+     *
+     * 项目/分组/包/函数行等不支持收藏的节点直接忽略，避免多选时因为
+     * 夹带不可收藏行导致整批失败。
+     */
+    private fun selectedFavoriteTargets(): List<FavoriteTarget> {
+        val paths = tree.selectionPaths ?: return emptyList()
+        val targets = ArrayList<FavoriteTarget>()
+        for (path in paths) {
+            val node = path.lastPathComponent as? DefaultMutableTreeNode ?: continue
+            when (val data = node.userObject) {
+                is NodeData.Component -> targets += FavoriteTarget.Component(data.node)
+                is NodeData.Item -> {
+                    val api = data.node as? LuckyItemNode.Api ?: continue
+                    targets += FavoriteTarget.Api(api)
+                }
+                else -> Unit
+            }
+        }
+        return targets
+    }
+
     /** 右键菜单末尾的收藏入口；异步重建菜单后也要重新追加。 */
-    private fun appendFavoriteMenuItem(menu: JPopupMenu, item: LuckyItemNode.Api, event: MouseEvent) {
+    private fun appendFavoriteMenuItem(
+        menu: JPopupMenu,
+        targets: List<FavoriteTarget>,
+        event: MouseEvent
+    ) {
         menu.addSeparator()
         val addFavorite = JMenuItem(ADD_TO_FAVORITES, LuckyIcons.Favorites)
-        addFavorite.toolTipText = "Organize this API into a favorite folder"
-        addFavorite.addActionListener { showAddToFavoritesMenu(item, event) }
+        addFavorite.toolTipText = when {
+            targets.size > 1 -> "Organize the selected ${targets.size} items into a favorite folder"
+            targets.singleOrNull() is FavoriteTarget.Component ->
+                "Organize this component into a favorite folder"
+            else -> "Organize this API into a favorite folder"
+        }
+        addFavorite.addActionListener { showAddToFavoritesMenu(targets, event.component, Point(event.x, event.y)) }
         menu.add(addFavorite)
     }
 
     /**
-     * 组件行「Add to Favorites...」：整类收藏。
+     * 把选中的组件/接口解析为可持久化收藏项后弹收藏夹选择菜单。
      *
-     * 组件收藏只需类全限定名；展示用的简称与 baseUrl 一并保存，避免收藏页
-     * 为了显示而扫描索引。收藏夹选择菜单与方法收藏共用，已收藏的收藏夹置灰。
+     * 多选时逐项转换并去重；参数类型 `canonicalText` 要解析类型引用（查索引），
+     * 启动期索引未就绪时在 EDT 上同步读会卡在索引等待（SlowOperations 报错），
+     * 因此先在后台读操作转换，再回到 EDT 弹菜单，锚点沿用本次点击的位置。
      */
-    private fun showAddComponentToFavoritesMenu(component: LuckyComponentNode, event: MouseEvent) {
-        val className = component.qualifiedName.takeIf { it.isNotBlank() } ?: return
-        val favorite = LuckyFavoriteItem(
+    private fun showAddToFavoritesMenu(
+        targets: List<FavoriteTarget>,
+        anchor: Component,
+        point: Point?
+    ) {
+        if (targets.isEmpty() || disposed || project.isDisposed) {
+            return
+        }
+        ReadAction.nonBlocking<List<LuckyFavoriteItem>> { favoritesOf(targets) }
+            .finishOnUiThread(ModalityState.nonModal()) { favorites ->
+                if (disposed || project.isDisposed || favorites.isEmpty()) {
+                    return@finishOnUiThread
+                }
+                showFolderChoiceMenu(favorites, anchor, point)
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 把目标节点转换为收藏项；组件行只依赖模型字段，方法行需要声明视角的参数类型。 */
+    private fun favoritesOf(targets: List<FavoriteTarget>): List<LuckyFavoriteItem> =
+        targets.mapNotNull { target ->
+            when (target) {
+                is FavoriteTarget.Component -> componentFavoriteOf(target.component)
+                is FavoriteTarget.Api -> favoriteOf(target.item)
+            }
+        }.distinctBy { it.key }
+
+    /**
+     * 组件收藏项：整类收藏。
+     *
+     * 只需类全限定名；展示用的简称与 baseUrl 一并保存，避免收藏页为了
+     * 显示而扫描索引。
+     */
+    private fun componentFavoriteOf(component: LuckyComponentNode): LuckyFavoriteItem? {
+        val className = component.qualifiedName.takeIf { it.isNotBlank() } ?: return null
+        return LuckyFavoriteItem(
             className = className,
             methodName = "",
             parameterTypes = emptyList(),
@@ -1086,30 +1178,6 @@ class LuckyNavigatorPanel(
             kind = LuckyFavoriteItem.KIND_COMPONENT,
             addedAt = System.currentTimeMillis()
         )
-        showAddToFavoritesMenu(favorite, event.component, Point(event.x, event.y))
-    }
-
-    /**
-     * 将当前接口加入收藏夹的二级菜单。
-     *
-     * 列出全部收藏夹；已存在同一方法的收藏夹置灰，避免重复。末尾提供
-     * 「New Folder...」直接新建收藏夹并收藏当前接口。
-     *
-     * 参数类型 `canonicalText` 要解析类型引用（查索引）：启动期索引未就绪时
-     * 在 EDT 上同步读会卡在索引等待（SlowOperations 报错），因此改到后台
-     * 读操作，解析完成后回到 EDT 弹菜单，锚点沿用本次点击的位置。
-     */
-    private fun showAddToFavoritesMenu(item: LuckyItemNode.Api, event: MouseEvent) {
-        val anchor = event.component
-        val point = Point(event.x, event.y)
-        ReadAction.nonBlocking<LuckyFavoriteItem?> { favoriteOf(item) }
-            .finishOnUiThread(ModalityState.nonModal()) { favorite ->
-                if (disposed || project.isDisposed || favorite == null) {
-                    return@finishOnUiThread
-                }
-                showAddToFavoritesMenu(favorite, anchor, point)
-            }
-            .submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /**
@@ -1145,20 +1213,25 @@ class LuckyNavigatorPanel(
                 return@finishOnUiThread
             }
             val anchor = debugPageTabs.component
-            showAddToFavoritesMenu(favorite, anchor, pointerPoint(anchor))
+            showFolderChoiceMenu(listOf(favorite), anchor, pointerPoint(anchor))
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
-    /** 收藏夹选择菜单；[point] 为空时显示在锚点中心。 */
-    private fun showAddToFavoritesMenu(
-        favorite: LuckyFavoriteItem,
+    /**
+     * 收藏夹选择菜单；[point] 为空时显示在锚点中心。
+     *
+     * 支持一次收藏多个目标：只要收藏夹里还有未收藏的条目就可选，全部已存在
+     * 时置灰；末尾「New Folder...」新建收藏夹后把整批目标写进去。
+     */
+    private fun showFolderChoiceMenu(
+        favorites: List<LuckyFavoriteItem>,
         anchor: Component,
         point: Point?
     ) {
         val service = LuckyFavoritesService.getInstance(project)
         // 收藏夹选择使用平台 ActionPopupMenu：勾选列、快捷键列、悬停样式与 IDE 原生菜单一致
         val group = DefaultActionGroup()
-        // 嵌套收藏夹用级联子菜单展示；接口已经在某收藏夹中时该项置灰
+        // 嵌套收藏夹用级联子菜单展示；所有目标都已经在某收藏夹中时该项置灰
         val folders = service.folders()
         if (folders.isEmpty()) {
             group.add(platformAction("No favorite folders yet", enabled = false) {})
@@ -1166,15 +1239,17 @@ class LuckyNavigatorPanel(
             addFolderChooser(
                 parent = group,
                 folders = folders,
-                selectable = { folder -> folder.items.none { it.key == favorite.key } },
-                onChosen = { folder -> addFavoriteToFolder(service, folder.id, favorite) }
+                selectable = { folder ->
+                    favorites.any { favorite -> folder.items.none { it.key == favorite.key } }
+                },
+                onChosen = { folder -> addFavoritesToFolder(service, folder.id, favorites) }
             )
         }
         group.add(Separator.getInstance())
         group.add(
             platformAction("New Folder...", icon = AllIcons.General.Add) {
                 val folder = createFavoriteFolder(service) ?: return@platformAction
-                addFavoriteToFolder(service, folder.id, favorite)
+                addFavoritesToFolder(service, folder.id, favorites)
             }
         )
         if (!anchor.isShowing) {
@@ -1196,18 +1271,61 @@ class LuckyNavigatorPanel(
         return Point(pointer).also { SwingUtilities.convertPointFromScreen(it, anchor) }
     }
 
-    /** 把接口写入收藏夹并切到收藏页定位到该收藏项。 */
-    private fun addFavoriteToFolder(
+    /**
+     * 把收藏项写入收藏夹并弹出成功通知。
+     *
+     * 不再切到收藏页定位：收藏是导航过程中的辅助操作，跳页会打断当前上下文；
+     * 收藏页监听服务变化，之后切过去即可看到新收藏。
+     */
+    private fun addFavoritesToFolder(
         service: LuckyFavoritesService,
         folderId: String,
-        favorite: LuckyFavoriteItem
+        favorites: List<LuckyFavoriteItem>
     ) {
-        if (!service.addItem(folderId, favorite)) {
+        val added = service.addItems(folderId, favorites)
+        if (added <= 0) {
             return
         }
-        favoritesPanel.revealItem(folderId, favorite.key)
-        selectTopPage(TopPage.FAVORITES)
+        val folderName = service.folder(folderId)?.name ?: return
+        notifyFavoritesAdded(folderName, favorites, added)
     }
+
+    /** 右下角气泡告知收藏成功；多选时汇总新增数量与被跳过的重复项。 */
+    private fun notifyFavoritesAdded(
+        folderName: String,
+        favorites: List<LuckyFavoriteItem>,
+        added: Int
+    ) {
+        val skipped = favorites.size - added
+        val message = when {
+            favorites.size == 1 -> "Added \"${favoriteLabel(favorites.single())}\" to \"$folderName\""
+            skipped > 0 ->
+                "Added $added ${itemCountLabel(added)} to \"$folderName\" ($skipped already in folder)"
+            else -> "Added $added ${itemCountLabel(added)} to \"$folderName\""
+        }
+        NotificationGroupManager.getInstance()
+            .getNotificationGroup(NOTIFICATION_GROUP_ID)
+            .createNotification("Added to Favorites", message, NotificationType.INFORMATION)
+            .notify(project)
+    }
+
+    /** 通知中展示的收藏项名称：接口优先展示 HTTP 方法与路径，组件展示类简称。 */
+    private fun favoriteLabel(favorite: LuckyFavoriteItem): String {
+        if (favorite.isComponent) {
+            return favorite.componentTitle?.takeIf { it.isNotBlank() }
+                ?: favorite.className.substringAfterLast('.')
+        }
+        val request = listOfNotNull(favorite.httpMethod, favorite.path)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+        if (request.isNotBlank()) {
+            return request
+        }
+        return favorite.signature?.takeIf { it.isNotBlank() }
+            ?: "${favorite.className.substringAfterLast('.')}#${favorite.methodName}"
+    }
+
+    private fun itemCountLabel(count: Int): String = if (count == 1) "item" else "items"
 
     /** 新建收藏夹；取消输入或名称为空时返回 null。 */
     private fun createFavoriteFolder(service: LuckyFavoritesService): LuckyFavoriteFolder? {
@@ -1370,7 +1488,8 @@ class LuckyNavigatorPanel(
     private fun populateDebugWithModules(
         menu: JPopupMenu,
         item: LuckyItemNode.Api,
-        event: MouseEvent
+        event: MouseEvent,
+        favoriteTargets: List<FavoriteTarget>
     ) {
         val method = item.element as? PsiMethod ?: return
         // 继承方法按展示它的组件类反查依赖，代理对象也按组件类创建
@@ -1384,7 +1503,7 @@ class LuckyNavigatorPanel(
             menu.removeAll()
             menu.add(debugWithHeader())
             addModuleItems(menu, method, moduleNames, prefill = null, ownerClass = owner)
-            appendFavoriteMenuItem(menu, item, event)
+            appendFavoriteMenuItem(menu, favoriteTargets, event)
             // 菜单已经显示时，内容变化不会自动调整尺寸，重新 pack 才能看到新项
             menu.pack()
             menu.revalidate()
@@ -3690,7 +3809,7 @@ class LuckyNavigatorPanel(
     }
 
     /**
-     * 齿轮菜单：包名展示开关与全局调试超时。
+     * 齿轮菜单：包名展示开关、全局调试超时与本插件设置页入口。
      *
      * 使用平台 [DefaultActionGroup] + [ActionManager] 生成弹出菜单，勾选开关
      * 用 [ToggleAction] 呈现，与 IDE 原生菜单的勾选列和悬停样式一致。
@@ -3722,10 +3841,47 @@ class LuckyNavigatorPanel(
                 "Set Global Debug Timeout... (${timeoutStore.globalTimeoutSeconds()}s)"
             ) { editGlobalDebugTimeout() }
         )
+        group.add(Separator.getInstance())
+        group.add(
+            platformAction("Lucky HttpClient Settings...") { openLuckyHttpClientSettings() }
+        )
+        group.add(
+            platformAction("Lucky HttpClient Color Settings...") { openLuckyColorSettings() }
+        )
         val popup = ActionManager.getInstance()
             .createActionPopupMenu(SETTINGS_POPUP_PLACE, group)
         popup.setTargetComponent(component)
         popup.component.show(anchor, 0, anchor.height)
+    }
+
+    /** 齿轮菜单「Lucky HttpClient Settings...」：打开 Settings | Tools | Lucky HttpClient。 */
+    private fun openLuckyHttpClientSettings() {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        ShowSettingsUtil.getInstance()
+            .showSettingsDialog(project, LuckyHttpClientConfigurable::class.java)
+    }
+
+    /**
+     * 齿轮菜单「Lucky HttpClient Color Settings...」：打开
+     * Settings | Editor | Color Scheme | Lucky HttpClient。
+     *
+     * 颜色方案子页是平台 `ColorAndFontOptions` 的动态子配置项，不能按显示名
+     * 打开：Tools 页与本页显示名相同，且 2024.1 按对象身份选中树节点，必须
+     * 拿到设置树中的真实实例。平台公开的谓词重载会遍历真实配置项树定位
+     * 实例并交给对话框选中，不依赖平台内部类的版本差异。
+     */
+    private fun openLuckyColorSettings() {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        val target = Predicate<Configurable> { configurable ->
+            configurable is SearchableConfigurable &&
+                configurable.displayName == SpelColorSettingsPage.DISPLAY_NAME &&
+                configurable.id.startsWith(COLOR_PAGE_CONFIGURABLE_ID_PREFIX)
+        }
+        ShowSettingsUtil.getInstance().showSettingsDialog(project, target, null)
     }
 
     /**
@@ -3765,6 +3921,12 @@ class LuckyNavigatorPanel(
     private fun containerStateForIcon(moduleName: String): DebugContainerService.State? =
         containerService.statuses().firstOrNull { it.moduleName == moduleName }?.state
 
+    /** 导航树右键收藏的目标节点：组件行或接口方法行。 */
+    private sealed interface FavoriteTarget {
+        data class Component(val component: LuckyComponentNode) : FavoriteTarget
+        data class Api(val item: LuckyItemNode.Api) : FavoriteTarget
+    }
+
     private sealed class NodeData {
         data class Project(val node: LuckyProjectNode) : NodeData()
         data class Group(val project: String, val group: LuckyGroupNode) : NodeData()
@@ -3785,7 +3947,7 @@ class LuckyNavigatorPanel(
 
         override val collapsedComments: Set<String> get() = this@LuckyNavigatorPanel.collapsedComments
 
-        override val searchText: String get() = searchField.text
+        override val searchTerms: List<String> get() = searchField.queries
 
         override fun customizeCellRenderer(
             tree: JTree,
@@ -3923,6 +4085,9 @@ class LuckyNavigatorPanel(
         /** 方法行右键菜单项的文字。 */
         private const val DEBUG_METHOD_TOOLTIP = "Debug Method"
         private const val ADD_TO_FAVORITES = "Add to Favorites..."
+
+        /** 收藏成功通知组；与 plugin.xml 中 notificationGroup 的 id 保持一致。 */
+        private const val NOTIFICATION_GROUP_ID = "Lucky.HttpClient.Notifications"
 
         /** 依赖 jar 方法的模块菜单标题与加载/空状态文案。 */
         private const val RUN_WITH_TOOLTIP = "Run With..."
@@ -4359,5 +4524,30 @@ internal object LuckySearchHighlight {
             cursor = hit + needle.length
         }
         return result
+    }
+
+    /**
+     * 多级搜索：收集全部搜索词的命中区间，重叠或相邻的区间合并为一段，
+     * 命中片段只高亮一次。
+     */
+    fun rangesOf(text: String, queries: Collection<String>): List<IntRange> {
+        val ranges = ArrayList<IntRange>()
+        for (query in queries) {
+            ranges += rangesOf(text, query)
+        }
+        if (ranges.size <= 1) {
+            return ranges
+        }
+        ranges.sortBy { it.first }
+        val merged = ArrayList<IntRange>()
+        for (range in ranges) {
+            val last = merged.lastOrNull()
+            if (last != null && range.first <= last.last + 1) {
+                merged[merged.lastIndex] = last.first..maxOf(last.last, range.last)
+            } else {
+                merged += range
+            }
+        }
+        return merged
     }
 }

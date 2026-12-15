@@ -1,8 +1,10 @@
 package com.luckyframework.idea.debug.history
 
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 
 /**
  * 历史列表中的一行：分组标题或实际调用记录。
@@ -58,12 +60,33 @@ internal object DebugCallHistoryGrouping {
 
     private val DAY_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
+    private val WEEKDAY_LABELS = listOf("W1", "W2", "W3", "W4", "W5", "W6", "W7")
+
     fun moduleOf(record: DebugCallRecord): String =
         record.moduleName.ifBlank { UNKNOWN_MODULE }
 
     /** 记录发生日期（系统时区），用于日期分组与按天删除。 */
     fun dayOf(record: DebugCallRecord): String =
         DAY_FORMAT.format(Instant.ofEpochMilli(record.timestampMillis).atZone(ZoneId.systemDefault()))
+
+    /** 日期对应的星期序号（周一为 0、周日为 6）；非法日期返回 null。 */
+    fun weekdayIndex(day: String): Int? {
+        val date = try {
+            LocalDate.parse(day)
+        } catch (_: DateTimeParseException) {
+            return null
+        }
+        return date.dayOfWeek.value - 1
+    }
+
+    /** 星期序号对应的 W 编码（W1=周一 … W7=周日；越界时返回空字符串）。 */
+    fun weekdayLabel(index: Int): String = WEEKDAY_LABELS.getOrElse(index) { "" }
+
+    /** 日期分组标题：日期后附星期编码，如 `2026-12-15 W2`。 */
+    fun dayTitle(day: String): String {
+        val index = weekdayIndex(day) ?: return day
+        return "$day ${weekdayLabel(index)}"
+    }
 
     fun rows(
         records: List<DebugCallRecord>,

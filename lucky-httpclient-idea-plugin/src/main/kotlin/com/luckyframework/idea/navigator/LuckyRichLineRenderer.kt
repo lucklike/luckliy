@@ -42,6 +42,10 @@ internal abstract class LuckyRichLineRenderer : ColoredTreeCellRenderer() {
     /** 当前搜索词；命中片段用高亮颜色显示，没有搜索的视图返回空串。 */
     protected open val searchText: String get() = ""
 
+    /** 多级搜索的全部搜索条件；默认由 [searchText] 推导，命中任一条件的片段都高亮。 */
+    protected open val searchTerms: List<String>
+        get() = searchText.takeIf { it.isNotBlank() }?.let(::listOf) ?: emptyList()
+
     /** 每行渲染前的重置；子类 customizeCellRenderer 开头必须调用。 */
     protected fun resetRichLine() {
         pathSegments = emptyList()
@@ -55,7 +59,7 @@ internal abstract class LuckyRichLineRenderer : ColoredTreeCellRenderer() {
         attributes: SimpleTextAttributes,
         tag: Any? = null
     ) {
-        val ranges = LuckySearchHighlight.rangesOf(text, searchText)
+        val ranges = LuckySearchHighlight.rangesOf(text, searchTerms)
         if (ranges.isEmpty()) {
             append(text, attributes, tag)
             return
@@ -129,7 +133,7 @@ internal abstract class LuckyRichLineRenderer : ColoredTreeCellRenderer() {
         if (text.length <= COMMENT_PREVIEW_MAX_CHARS) {
             text
         } else {
-            text.take(COMMENT_PREVIEW_MAX_CHARS).trimEnd() + "…"
+            visibleCommentText(text) + "…"
         }
 
     /**
@@ -277,9 +281,6 @@ internal abstract class LuckyRichLineRenderer : ColoredTreeCellRenderer() {
         /** path 圆角底色：浅色主题淡灰、深色主题略亮的灰。 */
         private val PATH_BACKGROUND = JBColor(Color(0xEBECEF), Color(0x4A4E52))
 
-        /** 行尾注释预览（组件与方法共用）：固定字符数，超出截断；灰色斜体与 path、签名区分。 */
-        private const val COMMENT_PREVIEW_MAX_CHARS = 50
-
         private val COMMENT_ATTRIBUTES = SimpleTextAttributes(
             SimpleTextAttributes.STYLE_ITALIC,
             JBColor(Color(0x7A828E), Color(0x9AA4B0))
@@ -304,6 +305,20 @@ internal abstract class LuckyRichLineRenderer : ColoredTreeCellRenderer() {
         private val GRAYED_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.GRAYED_ATTRIBUTES
     }
 }
+
+/** 行尾注释预览（组件与方法共用）的最大字符数，超出截断。 */
+internal const val COMMENT_PREVIEW_MAX_CHARS = 50
+
+/**
+ * 行内实际展示的注释文本（不含省略号）：超出预览上限的尾部不参与展示，
+ * 搜索过滤同样只匹配这部分文本，避免命中行内看不到的注释内容。
+ */
+internal fun visibleCommentText(text: String): String =
+    if (text.length <= COMMENT_PREVIEW_MAX_CHARS) {
+        text
+    } else {
+        text.take(COMMENT_PREVIEW_MAX_CHARS).trimEnd()
+    }
 
 /** path 实际渲染的一段文本与样式，用于测量圆角背景宽度。 */
 private class RenderedPathFragment(val text: String, val attributes: SimpleTextAttributes)

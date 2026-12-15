@@ -51,6 +51,8 @@ import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Point
+import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -1166,6 +1168,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 listOf(
                     "SpEL Expression",
                     "Show as Table",
+                    "Generate Entity Class",
                     "Preview HTML",
                     "Show Field Comments",
                     "Format Result",
@@ -3941,8 +3944,140 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    /** 可懒加载条目：只有同时具备 resultId 与 loadable 标记时才显示 Load 按钮。 */
-    fun `test lazy load button follows result session and loadable flag`() {
+    /** 条目下拉自定义弹层：点击选项不自动关闭，指针离开弹出列表与下拉框后才关闭。 */
+    fun `test bundle popup stays open on item click and closes when pointer leaves`() {
+        val panel = panel()
+        try {
+            val first = "hello".toByteArray(StandardCharsets.UTF_8)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "first.txt", first.size.toLong(), first, 0, first.size),
+                    DebugBundleItem.Skipped(1, "lazy.bin", 16L, "budget exhausted", loadable = true)
+                ),
+                totalBytes = first.size.toLong(),
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.resultViewForTest().showSuccess(
+                    returnType = "java.util.List<byte[]>",
+                    kind = "bundle",
+                    body = "",
+                    elapsedMs = 1,
+                    bundle = bundle,
+                    bundleLoader = DebugBundleItemLoader {
+                        throw IllegalStateException("should not load in this test")
+                    }
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("应使用自定义弹层而不是平台自动关闭弹层", view.bundlePopupUsesCustomListForTest())
+                assertTrue(
+                    "下拉弹层应比平台默认（8 行）更长",
+                    view.bundlePopupMaxRowsForTest() > 16
+                )
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertEquals(0, view.selectedBundlePopupItemIndexForTest())
+                // 点击其他条目：切换选中与预览，弹层由同一自定义列表持续托管
+                assertTrue(view.clickBundlePopupItemForTest(1))
+                assertEquals(1, view.selectedBundleItemIndexForTest())
+                assertEquals(1, view.selectedBundlePopupItemIndexForTest())
+                assertTrue(view.bundlePopupUsesCustomListForTest())
+                assertTrue(view.clickBundlePopupItemForTest(0))
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertEquals(0, view.selectedBundlePopupItemIndexForTest())
+                // 指针在弹出列表或触发下拉框内保持打开，离开两者后才自动关闭
+                val popupBounds = Rectangle(10, 120, 320, 240)
+                val comboBounds = Rectangle(10, 90, 320, 28)
+                assertTrue(bundlePopupPointerInside(Point(20, 140), popupBounds, comboBounds))
+                assertTrue(bundlePopupPointerInside(Point(20, 100), popupBounds, comboBounds))
+                assertFalse(bundlePopupPointerInside(Point(500, 500), popupBounds, comboBounds))
+                assertTrue(
+                    "读不到指针或边界时不应主动关闭",
+                    bundlePopupPointerInside(null, popupBounds, comboBounds)
+                )
+                assertTrue(
+                    "没有弹出列表边界时不应主动关闭",
+                    bundlePopupPointerInside(Point(500, 500), null, comboBounds)
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 条目弹出列表展示更多行，并按条目数与屏幕可用高度收敛。 */
+    fun `test bundle popup shows more rows and respects screen height`() {
+        assertEquals(0, bundlePopupVisibleRows(0, 18, 28, 800))
+        assertEquals(5, bundlePopupVisibleRows(5, 18, 28, 800))
+        assertEquals(18, bundlePopupVisibleRows(100, 18, 28, 800))
+        assertEquals(10, bundlePopupVisibleRows(100, 18, 28, 280))
+        assertEquals(1, bundlePopupVisibleRows(100, 18, 28, 10))
+        assertEquals(18, bundlePopupVisibleRows(100, 18, 28, null))
+    }
+
+    /** 自建弹出列表不再被平台弹层监听绕过：真实左键点击行首刷新图标会同步选中并触发加载。 */
+    fun `test bundle popup leading refresh icon handles real mouse press`() {
+        val panel = panel()
+        try {
+            val first = "hello".toByteArray(StandardCharsets.UTF_8)
+            val bundle = DebugResultBundle(
+                items = listOf(
+                    DebugBundleItem.Binary(0, "first.txt", first.size.toLong(), first, 0, first.size),
+                    DebugBundleItem.Skipped(1, "lazy.bin", 16L, "budget exhausted", loadable = true)
+                ),
+                totalBytes = first.size.toLong(),
+                omittedCount = 1
+            )
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.resultViewForTest().showSuccess(
+                    returnType = "java.util.List<byte[]>",
+                    kind = "bundle",
+                    body = "",
+                    elapsedMs = 1,
+                    bundle = bundle,
+                    bundleLoader = DebugBundleItemLoader { ByteArray(4) }
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue(
+                    "平台弹层鼠标监听必须摘掉，否则点击会打开平台原生弹层",
+                    view.bundleComboDetachedFromPlatformPopupForTest()
+                )
+                assertEquals(0, view.selectedBundleItemIndexForTest())
+                assertTrue(view.dispatchBundlePopupMousePressForTest(1, onLoadIcon = true))
+                assertEquals(
+                    "点击行首刷新图标应同步选中该条目",
+                    1,
+                    view.selectedBundleItemIndexForTest()
+                )
+                assertEquals(
+                    "点击行首刷新图标应进入加载态",
+                    setOf(1),
+                    view.loadingBundleItemIndexesForTest()
+                )
+            }
+
+            val deadline = System.currentTimeMillis() + 5000
+            var finished = false
+            while (System.currentTimeMillis() < deadline && !finished) {
+                ApplicationManager.getApplication().invokeAndWait {
+                    UIUtil.dispatchAllInvocationEvents()
+                    finished = panel.resultViewForTest().loadingBundleItemIndexesForTest().isEmpty()
+                }
+                if (!finished) {
+                    Thread.sleep(10)
+                }
+            }
+            assertTrue("Lazy load should finish", finished)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 可懒加载条目：只有同时具备 resultId 与 loadable 标记时才在行首显示刷新图标。 */
+    fun `test lazy load icon follows result session and loadable flag`() {
         val panel = panel()
         try {
             val loadableBundle = DebugResultBundle(
@@ -3958,10 +4093,12 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
                 assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
-                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertTrue(view.bundleItemShowsLoadIconForTest(0))
+                assertEquals(listOf(0), view.bundleLoadableItemIndexesForTest())
             }
 
-            // 无 resultId（历史回放 / 旧 launcher）：即使条目标记 loadable 也不显示 Load
+            // 无 resultId（历史回放 / 旧 launcher）：即使条目标记 loadable 也不显示刷新图标
             ApplicationManager.getApplication().invokeAndWait {
                 panel.renderOutcomeForTest(bundleOutcome(loadableBundle))
             }
@@ -3969,9 +4106,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 val view = panel.resultViewForTest()
                 assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
                 assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertFalse(view.bundleItemShowsLoadIconForTest(0))
+                assertTrue(view.bundleLoadableItemIndexesForTest().isEmpty())
             }
 
-            // 有 resultId 但条目不可加载（如读取失败）同样不显示 Load
+            // 有 resultId 但条目不可加载（如读取失败）同样不显示刷新图标
             val brokenBundle = DebugResultBundle(
                 items = listOf(
                     DebugBundleItem.Skipped(0, "broken.bin", -1L, "read failed: boom")
@@ -3985,13 +4124,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
                 assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertFalse(view.bundleItemShowsLoadIconForTest(0))
             }
         } finally {
             Disposer.dispose(panel)
         }
     }
 
-    /** 点击 Load：进入 Loading 状态，后台加载完成后替换为 Binary 条目并可预览与保存。 */
+    /** 点击行首刷新图标：进入加载态，后台加载完成后替换为 Binary 条目并可预览与保存。 */
     fun `test lazy bundle item load replaces skipped item with binary`() {
         val panel = panel()
         val tempDir = Files.createTempDirectory("lucky-bundle-lazy").toFile()
@@ -4028,11 +4168,15 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     view.bundleItemLabelsForTest()[0]
                 )
                 assertEquals("Item not loaded: budget exhausted", view.messageTextForTest())
-                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
-                assertTrue(view.clickBundleItemActionForTest("Load"))
-                // 后台线程尚未完成：按钮进入 Loading… 并禁用，重复点击不会再次发起请求
-                assertEquals(listOf("Loading…"), view.bundleItemActionTextsForTest())
+                // Load 入口是条目行首的刷新图标，不再占用动作按钮
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertTrue(view.bundleItemShowsLoadIconForTest(0))
+                assertFalse(view.bundleItemShowsLoadIconForTest(1))
+                assertTrue(view.clickBundleItemLoadIconForTest(0))
+                // 后台线程尚未完成：图标进入禁用态，重复点击不会再次发起请求
                 assertEquals(setOf(0), view.loadingBundleItemIndexesForTest())
+                assertFalse(view.clickBundleItemLoadIconForTest(0))
+                assertTrue(view.bundleItemShowsLoadIconForTest(0))
             }
 
             val deadline = System.currentTimeMillis() + 5000
@@ -4063,6 +4207,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 assertEquals("Json", view.kindTextForTest())
                 assertTrue(view.jsonModeForTest())
                 assertTrue(view.textForTest().contains("\"loaded\""))
+                assertFalse(view.bundleItemShowsLoadIconForTest(0))
+                assertTrue(view.bundleLoadableItemIndexesForTest().isEmpty())
                 assertEquals(listOf("Save…"), view.bundleItemActionTextsForTest())
                 assertTrue(view.bundleSaveAllEnabledForTest())
                 val saved = File(tempDir, "lazy.json")
@@ -4075,7 +4221,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    /** 加载失败：保留 Skipped 条目与 Load 按钮，切到该条目展示失败原因。 */
+    /** 加载失败：保留 Skipped 条目并恢复行首刷新图标，切到该条目展示失败原因。 */
     fun `test lazy bundle item load failure keeps skipped item`() {
         val panel = panel()
         try {
@@ -4100,9 +4246,10 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
             ApplicationManager.getApplication().invokeAndWait {
                 val view = panel.resultViewForTest()
-                assertTrue(view.clickBundleItemActionForTest("Load"))
-                assertEquals(listOf("Loading…"), view.bundleItemActionTextsForTest())
+                assertTrue(view.clickBundleItemLoadIconForTest(0))
                 assertEquals(setOf(0), view.loadingBundleItemIndexesForTest())
+                assertFalse(view.clickBundleItemLoadIconForTest(0))
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
             }
 
             val deadline = System.currentTimeMillis() + 5000
@@ -4130,7 +4277,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                     "Cannot load item #0: Result session expired",
                     view.messageTextForTest()
                 )
-                assertEquals(listOf("Load"), view.bundleItemActionTextsForTest())
+                assertTrue(view.bundleItemActionTextsForTest().isEmpty())
+                assertTrue(view.bundleItemShowsLoadIconForTest(0))
+                assertEquals(listOf(0), view.bundleLoadableItemIndexesForTest())
             }
         } finally {
             Disposer.dispose(panel)
@@ -4694,6 +4843,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 Triple("icon.svg", xml, "icon.svg"),
                 Triple("archive.tgz", gz, "archive.tgz"),
                 Triple("archive.gz", gz, "archive.gz"),
+                Triple("icon.svgz", gz, "icon.svgz"),
                 Triple("report.docx", zip, "report.docx"),
                 Triple("report.docm", zip, "report.docm"),
                 Triple("sheet.xlsx", zip, "sheet.xlsx"),
@@ -4708,6 +4858,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 Triple("app.war", zip, "app.war"),
                 Triple("app.apk", zip, "app.apk"),
                 Triple("lib.aar", zip, "lib.aar"),
+                Triple("app.ear", zip, "app.ear"),
+                Triple("map.kmz", zip, "map.kmz"),
+                Triple("app.ipa", zip, "app.ipa"),
+                Triple("pkg.egg", zip, "pkg.egg"),
+                Triple("pkg.nupkg", zip, "pkg.nupkg"),
+                Triple("ext.vsix", zip, "ext.vsix"),
+                Triple("pkg.whl", zip, "pkg.whl"),
+                Triple("ext.xpi", zip, "ext.xpi"),
                 Triple("legacy.doc", ole, "legacy.doc"),
                 Triple("legacy.xls", ole, "legacy.xls"),
                 Triple("legacy.ppt", ole, "legacy.ppt"),
@@ -4721,6 +4879,48 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    /** 同族映射的 key 必须是探测器实际输出的规范扩展名，防止新增别名时写错 key。 */
+    fun `test extension family keys are canonical detected extensions`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val tiff = byteArrayOf(0x49, 0x49, 0x2A, 0x00, 0x08, 0x00)
+            val html = "<!DOCTYPE html><html><body>hi</body></html>"
+                .toByteArray(StandardCharsets.UTF_8)
+            val yaml = "a: 1\nb: 2".toByteArray(StandardCharsets.UTF_8)
+            val properties = "a=1\nb=2".toByteArray(StandardCharsets.UTF_8)
+            val xml = "<?xml version=\"1.0\"?><root/>".toByteArray(StandardCharsets.UTF_8)
+            val gz = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00)
+            val zip = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00)
+            val ole = byteArrayOf(
+                0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte()
+            )
+            val samples = linkedMapOf(
+                "jpg" to jpeg,
+                "tiff" to tiff,
+                "html" to html,
+                "yaml" to yaml,
+                "properties" to properties,
+                "xml" to xml,
+                "gz" to gz,
+                "zip" to zip,
+                "ole" to ole
+            )
+            val keys = view.extensionFamilyKeysForTest()
+            assertEquals(samples.keys, keys)
+            keys.forEach { key ->
+                assertEquals(
+                    "key=$key",
+                    key,
+                    DebugContentTypeDetector.detect(samples.getValue(key))?.extension
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     /** 大小写、未知内容与隐藏/保留名在内容优先命名下的边界。 */
     fun `test save names handle case unknown and hidden names`() {
         val panel = panel()
@@ -4728,6 +4928,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val view = panel.resultViewForTest()
             val png = pngBytes(4, 2)
             val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
             val text = "hello".toByteArray(StandardCharsets.UTF_8)
             val unknown = byteArrayOf(0, 1, 2, 3)
             val cases = listOf(
@@ -4742,6 +4943,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 Triple("blob", unknown, "blob"),
                 // 隐藏文件优先于内容冲突
                 Triple(".env", png, ".env"),
+                // 带内部点的隐藏点文件仍按带扩展名的名称参与内容冲突判定
+                Triple(".config.json", json, ".config.json"),
+                Triple(".config.json", png, ".config.png"),
                 // Windows 保留名先加下划线，再按内容补扩展名
                 Triple("CON", png, "_CON.png")
             )
@@ -4772,7 +4976,6 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 "schema.xsd" to "schema.txt",
                 "icon.svg" to "icon.txt",
                 "app.properties" to "app.txt",
-                "app.props" to "app.txt",
                 "Main.java" to "Main.txt",
                 "query.sql" to "query.txt",
                 // 明确二进制后缀与普通文本冲突
@@ -4782,7 +4985,24 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 "archive.docx" to "archive.txt",
                 "sheet.xlsx" to "sheet.txt",
                 "legacy.doc" to "legacy.txt",
-                // 自定义文本后缀与普通文本兼容，保留原名
+                "icon.svgz" to "icon.txt",
+                "pkg.whl" to "pkg.txt",
+                "app.ear" to "app.txt",
+                "map.kmz" to "map.txt",
+                "app.ipa" to "app.txt",
+                "lib.jar" to "lib.txt",
+                "app.war" to "app.txt",
+                "app.apk" to "app.txt",
+                "lib.aar" to "lib.txt",
+                "pkg.egg" to "pkg.txt",
+                "pkg.nupkg" to "pkg.txt",
+                "ext.vsix" to "ext.txt",
+                "ext.xpi" to "ext.txt",
+                // 自定义文本后缀与 properties 别名保持一致：普通文本保留原名
+                "app.props" to "app.props",
+                "app.ini" to "app.ini",
+                "app.cfg" to "app.cfg",
+                "app.conf" to "app.conf",
                 "readme.md" to "readme.md",
                 "app.log" to "app.log",
                 "server.conf" to "server.conf",
@@ -4819,9 +5039,124 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 Triple("data.json.tmp", json, "data.json"),
                 Triple("notes.md.bak", text, "notes.md"),
                 Triple("layers.tmp.bak", png, "layers.png"),
-                Triple("blob.dat.bak", unknown, "blob.dat.bak")
+                Triple("blob.dat.bak", unknown, "blob.dat.bak"),
+                // 纯文本冲突：先剥离临时后缀，再按内容改名
+                Triple("page.html.bak", text, "page.txt"),
+                Triple("image.png.tmp", text, "image.txt"),
+                Triple("app.properties.bak", text, "app.txt"),
+                // 隐藏备份保留原备份名，避免把配置备份直接保存成隐藏原文件
+                Triple(".env.bak", text, ".env.bak"),
+                Triple(".env.bak", png, ".env.bak"),
+                Triple(".gitignore.bak", html, ".gitignore.bak"),
+                Triple(".env.bak.tmp", text, ".env.bak.tmp"),
+                // 带扩展名的隐藏点文件备份同样保留原备份名
+                Triple(".config.json.bak", json, ".config.json.bak"),
+                Triple(".config.json.bak", text, ".config.json.bak"),
+                Triple(".config.json.bak.tmp", text, ".config.json.bak.tmp"),
+                Triple(".config.json.bak.tmp", png, ".config.json.bak.tmp"),
+                Triple(".config.json.tmp", text, ".config.json.tmp"),
+                Triple(".config.json.tmp", png, ".config.json.tmp"),
+                Triple(".env.local.bak", html, ".env.local.bak"),
+                Triple(".env.local.bak", text, ".env.local.bak"),
+                Triple(".env.local.tmp", png, ".env.local.tmp"),
+                // 大小写不同的隐藏备份同样保护
+                Triple(".ENV.BAK", text, ".ENV.BAK"),
+                Triple(".CONFIG.JSON.TMP", png, ".CONFIG.JSON.TMP"),
+                // 未知内容在剥离临时后缀之前直接保留原名
+                Triple(".env.bak", unknown, ".env.bak"),
+                // Windows 保留名先加下划线，再剥离临时后缀并按内容补扩展名
+                Triple("CON.bak", text, "_CON.txt")
             )
             cases.forEach { (name, bytes, expected) ->
+                assertEquals("name=$name", expected, view.saveFileNameForTest(name, bytes))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 声明格式的 YAML / Properties 单行与多行合法内容，探测降级或被抢识后仍保留格式后缀。 */
+    fun `test save names keep declared yaml and properties`() {
+        val panel = panel()
+        try {
+            val view = panel.resultViewForTest()
+            val cases = listOf(
+                Triple("config.yaml", "a: 1", "config.yaml"),
+                Triple("config.yml", "a: 1\n", "config.yml"),
+                Triple("config.yaml", "- item", "config.yaml"),
+                Triple("config.yaml", "[a, b]", "config.yaml"),
+                Triple("config.yaml", "# comment\na: 1\n# tail", "config.yaml"),
+                Triple("config.yaml", "# only comment", "config.yaml"),
+                Triple("config.yaml", "warning: disk full", "config.yaml"),
+                Triple("config.yaml", "http://example.com", "config.txt"),
+                Triple("config.yaml", "a:1", "config.txt"),
+                Triple("config.yaml", "hello", "config.txt"),
+                Triple("config.yaml", "a: 1\nhello", "config.txt"),
+                Triple("config.yaml", "create: 1", "config.yaml"),
+                Triple("config.yaml", "delete: true", "config.yaml"),
+                Triple("config.yaml", "update: 1", "config.yaml"),
+                Triple("config.yaml", "- a\n- b", "config.yaml"),
+                Triple("config.yaml", "[a, b]\n[c, d]", "config.yaml"),
+                Triple("config.yaml", "a:\n  b", "config.yaml"),
+                Triple("config.yaml", "a: 1\n  continued", "config.yaml"),
+                Triple("config.yaml", "[[a], [b]]", "config.yaml"),
+                Triple("config.yaml", "[a, b] # note", "config.yaml"),
+                Triple("config.yaml", "{a: 1}", "config.yaml"),
+                Triple("config.yaml", "---\na: 1", "config.yaml"),
+                Triple("config.YAML", "a: 1", "config.YAML"),
+                Triple("config.yml", "# c\r\na: 1\r\n", "config.yml"),
+                Triple("app.properties", "a=1", "app.properties"),
+                Triple("app.properties", "a: 1", "app.properties"),
+                Triple("app.properties", "a 1", "app.properties"),
+                Triple("app.properties", "update=true", "app.properties"),
+                Triple("app.properties", "select=1", "app.properties"),
+                Triple("app.properties", "update = true", "app.properties"),
+                Triple("app.properties", "UPDATE true", "app.properties"),
+                Triple("app.properties", "class 1", "app.properties"),
+                Triple("app.properties", "a: 1\nb: 2", "app.properties"),
+                Triple("app.properties", "a: 1\n# c\nb: 2", "app.properties"),
+                Triple("app.properties", "a 1\nb 2", "app.properties"),
+                Triple("app.properties", "a=1\\\n  2", "app.properties"),
+                Triple("app.properties", "a 1\\\n  2", "app.properties"),
+                Triple("app.properties", "# db\na=1\n! tail", "app.properties"),
+                Triple("app.properties", "warning: disk full", "app.properties"),
+                Triple("app.PROPERTIES", "a=1", "app.PROPERTIES"),
+                Triple("app.properties", "hello", "app.txt"),
+                Triple("app.properties", "a=1\nhello", "app.txt"),
+                Triple("app.properties", "a: 1\nhello", "app.txt"),
+                Triple("app.properties.bak", "a=1", "app.properties")
+            )
+            cases.forEach { (name, content, expected) ->
+                assertEquals(
+                    "name=$name content=$content",
+                    expected,
+                    view.saveFileNameForTest(name, content.toByteArray(StandardCharsets.UTF_8))
+                )
+            }
+            val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+            val byteCases = listOf(
+                Triple(
+                    "config.yaml",
+                    bom + "a: 1".toByteArray(StandardCharsets.UTF_8),
+                    "config.yaml"
+                ),
+                Triple(
+                    "app.properties",
+                    bom + "a=1".toByteArray(StandardCharsets.UTF_8),
+                    "app.properties"
+                ),
+                Triple(
+                    "config.yaml",
+                    "   \n".toByteArray(StandardCharsets.UTF_8),
+                    "config.yaml"
+                ),
+                Triple(
+                    "app.properties",
+                    "# only comment\n! tail".toByteArray(StandardCharsets.UTF_8),
+                    "app.properties"
+                )
+            )
+            byteCases.forEach { (name, bytes, expected) ->
                 assertEquals("name=$name", expected, view.saveFileNameForTest(name, bytes))
             }
         } finally {
@@ -4859,9 +5194,75 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                         listOf("photo-1.png", "photo-2.png", "data.json", "data-1.json"),
                         saved.map { it.name }
                     )
-                    assertTrue(png.contentEquals(saved[0].readBytes()))
-                    assertTrue(json.contentEquals(saved[2].readBytes()))
+                    assertTrue("saved[0]", png.contentEquals(saved[0].readBytes()))
+                    assertTrue("saved[1]", png.contentEquals(saved[1].readBytes()))
+                    assertTrue("saved[2]", json.contentEquals(saved[2].readBytes()))
+                    assertTrue("saved[3]", json.contentEquals(saved[3].readBytes()))
                     assertEquals("keep", File(directory, "photo.png").readText())
+                } finally {
+                    directory.deleteRecursively()
+                }
+
+                // 已有大写同名文件时仍按大小写不敏感去重
+                val upperDirectory = Files.createTempDirectory("lucky-bundle-dedupe-case").toFile()
+                try {
+                    File(upperDirectory, "PHOTO.PNG").writeText("keep")
+                    val saved = view.saveAllBundleItemsToForTest(upperDirectory)
+                    assertEquals(
+                        listOf("photo-1.png", "photo-2.png", "data.json", "data-1.json"),
+                        saved.map { it.name }
+                    )
+                    assertTrue("saved[0]", png.contentEquals(saved[0].readBytes()))
+                    assertTrue("saved[1]", png.contentEquals(saved[1].readBytes()))
+                    assertTrue("saved[2]", json.contentEquals(saved[2].readBytes()))
+                    assertTrue("saved[3]", json.contentEquals(saved[3].readBytes()))
+                    assertEquals("keep", File(upperDirectory, "PHOTO.PNG").readText())
+                } finally {
+                    upperDirectory.deleteRecursively()
+                }
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** Save All 保留隐藏点文件备份与声明格式 YAML/Properties 的名称，并写入对应内容。 */
+    fun `test save all keeps hidden backups and declared structured names`() {
+        val panel = panel()
+        try {
+            val png = pngBytes(4, 2)
+            val json = """{"a":1}""".toByteArray(StandardCharsets.UTF_8)
+            val yaml = "- a\n- b".toByteArray(StandardCharsets.UTF_8)
+            val props = "a: 1\nb: 2".toByteArray(StandardCharsets.UTF_8)
+            val parts = listOf(png, json, png, yaml, props)
+            val names = listOf(
+                ".env.bak",
+                ".config.json.bak",
+                ".config.json.bak.tmp",
+                "config.yaml",
+                "app.properties"
+            )
+            val body = parts.reduce { acc, bytes -> acc + bytes }
+            var offset = 0
+            val items = names.mapIndexed { index, name ->
+                val bytes = parts[index]
+                DebugBundleItem.Binary(index, name, bytes.size.toLong(), body, offset, bytes.size)
+                    .also { offset += bytes.size }
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    bundleOutcome(DebugResultBundle(items = items, totalBytes = body.size.toLong()))
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                val directory = Files.createTempDirectory("lucky-bundle-hidden-single-line").toFile()
+                try {
+                    val saved = view.saveAllBundleItemsToForTest(directory)
+                    assertEquals(names, saved.map { it.name })
+                    parts.forEachIndexed { index, bytes ->
+                        assertTrue("saved[$index]", bytes.contentEquals(saved[index].readBytes()))
+                    }
                 } finally {
                     directory.deleteRecursively()
                 }

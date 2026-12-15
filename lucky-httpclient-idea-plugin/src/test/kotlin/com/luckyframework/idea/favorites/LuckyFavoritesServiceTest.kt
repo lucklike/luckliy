@@ -402,6 +402,61 @@ class LuckyFavoritesServiceTest : BasePlatformTestCase() {
         assertNull(service.folder(child.id))
     }
 
+    fun testRemoveItemsRemovesBatchOnceAndSkipsMissing() {
+        val service = LuckyFavoritesService(project)
+        val first = service.createFolder("First")!!
+        val second = service.createFolder("Second")!!
+        val a = item("a")
+        val b = item("b")
+        val c = item("c")
+        service.addItem(first.id, a)
+        service.addItem(first.id, b)
+        service.addItem(second.id, c)
+        var notified = 0
+        service.addListener { notified++ }
+
+        val removed = service.removeItems(
+            listOf(
+                FavoriteItemRef(first.id, a.key),
+                FavoriteItemRef(first.id, a.key),
+                FavoriteItemRef(second.id, c.key),
+                FavoriteItemRef(second.id, item("missing").key),
+                FavoriteItemRef("missing-folder", b.key)
+            )
+        )
+
+        // 跨收藏夹批量移除：重复引用与不存在的目标自动跳过，整批一次写回、只通知一次
+        assertEquals(2, removed)
+        assertEquals(1, notified)
+        assertEquals(listOf("b"), service.folder(first.id)!!.items.map { it.methodName })
+        assertTrue(service.folder(second.id)!!.items.isEmpty())
+
+        // 没有实际移除时不通知
+        assertEquals(0, service.removeItems(listOf(FavoriteItemRef(first.id, a.key))))
+        assertEquals(1, notified)
+        assertEquals(0, service.removeItems(emptyList()))
+    }
+
+    fun testDeleteFoldersDeletesBatchOnceAndSkipsMissing() {
+        val service = LuckyFavoritesService(project)
+        val first = service.createFolder("First")!!
+        val child = service.createFolder("Child", parentId = first.id)!!
+        val second = service.createFolder("Second")!!
+        val third = service.createFolder("Third")!!
+        var notified = 0
+        service.addListener { notified++ }
+
+        val deleted = service.deleteFolders(listOf(second.id, "missing", first.id, child.id))
+
+        // 父收藏夹删除后子收藏夹随之消失，重复/不存在的 id 跳过；整批只通知一次
+        assertEquals(2, deleted)
+        assertEquals(1, notified)
+        assertEquals(listOf(third.id), service.folders().map { it.id })
+        assertNull(service.folder(child.id))
+        assertEquals(0, service.deleteFolders(listOf("missing")))
+        assertEquals(1, notified)
+    }
+
     fun testComponentFavoritePersistsAndDedupes() {
         val service = LuckyFavoritesService(project)
         val folder = service.createFolder("Components")!!

@@ -77,7 +77,7 @@ class DebugCallHistorySearchTest {
     fun `duration tooltip splits stages in occurrence order`() {
         val split = record().copy(elapsedMs = 1738, prepareMs = 1426, executeMs = 312)
         assertEquals(
-            "Prepare 1.4 s · Execute 312 ms · Total 1.7 s",
+            "Prepare 1.4 s · Execute 312 ms · Call total 1.7 s",
             DebugCallHistorySearch.durationTooltip(split)
         )
 
@@ -85,10 +85,28 @@ class DebugCallHistorySearchTest {
         assertNull(DebugCallHistorySearch.durationTooltip(record()))
         // 准备阶段失败时 executeMs 为 -1，只展示已测部分
         assertEquals(
-            "Prepare 500 ms · Total 500 ms",
+            "Prepare 500 ms · Call total 500 ms",
             DebugCallHistorySearch.durationTooltip(
                 record().copy(elapsedMs = 500, prepareMs = 500, executeMs = -1)
             )
+        )
+    }
+
+    @Test
+    fun `duration tooltip separates encode time from call total and startup`() {
+        val record = record().copy(
+            elapsedMs = 1500,
+            startupMs = 8500,
+            prepareMs = 1,
+            executeMs = 41,
+            encodeMs = 1432
+        )
+
+        // 1.5 s 是调用本身耗时（含结果编码），容器启动在调用之前，二者合计才是用户总等待
+        assertEquals(
+            "Container startup 8.5 s\n" +
+                "Prepare 1 ms · Execute 41 ms · Encode 1.4 s · Call total 1.5 s · Overall 10 s",
+            DebugCallHistorySearch.durationTooltip(record)
         )
     }
 
@@ -113,7 +131,8 @@ class DebugCallHistorySearchTest {
             DebugCallHistorySearch.cellText(record, DebugCallHistorySearch.COLUMN_DURATION)
         )
         assertEquals(
-            "Container startup 12.4 s · Prepare 1.4 s · Execute 312 ms · Total 1.7 s",
+            "Container startup 12.4 s\n" +
+                "Prepare 1.4 s · Execute 312 ms · Call total 1.7 s · Overall 14.1 s",
             DebugCallHistorySearch.durationTooltip(record)
         )
     }
@@ -140,12 +159,14 @@ class DebugCallHistorySearchTest {
     }
 
     @Test
-    fun `keeps searching raw record information`() {
+    fun `searches row identity information but ignores hidden arguments and result`() {
         val record = record()
 
         assertTrue(DebugCallHistorySearch.matches(record, "demo.api.db.dbuserapi"))
         assertTrue(DebugCallHistorySearch.matches(record, "/users"))
-        assertTrue(DebugCallHistorySearch.matches(record, "lucky"))
+        // 参数与结果只在详情面板展示，不能作为列表过滤命中依据
+        assertFalse(DebugCallHistorySearch.matches(record, "lucky"))
+        assertFalse(DebugCallHistorySearch.matches(record, "done"))
         assertFalse(DebugCallHistorySearch.matches(record, "not-present"))
     }
 
@@ -169,6 +190,42 @@ class DebugCallHistorySearchTest {
     @Test
     fun `blank query keeps every record`() {
         assertTrue(DebugCallHistorySearch.matches(record(), "   "))
+    }
+
+    @Test
+    fun `matches all queries with and semantics`() {
+        val record = record()
+
+        assertTrue(DebugCallHistorySearch.matches(record, listOf("dbuserapi", "success")))
+        assertFalse(DebugCallHistorySearch.matches(record, listOf("dbuserapi", "not-present")))
+        // 空条件列表等同于不过滤
+        assertTrue(DebugCallHistorySearch.matches(record, emptyList()))
+    }
+
+    @Test
+    fun `single and multi query both match only row visible information`() {
+        // 参数与结果只在详情面板展示，不能作为单条件或多条件的命中依据
+        val mockApi = record().copy(
+            className = "org.example.api.MockApi",
+            methodName = "handler",
+            httpMethod = "POST",
+            requestPath = "/handler",
+            baseUrl = "http://localhost:8080",
+            argumentsText = "@Value(\"\${lucky.http-client.standard-client-configs.StdBaiduApi.url}\")",
+            resultText = "StdBaiduApi result"
+        )
+        assertFalse(DebugCallHistorySearch.matches(mockApi, "StdBaiduApi"))
+        assertFalse(DebugCallHistorySearch.matches(mockApi, listOf("StdBaiduApi")))
+        assertFalse(DebugCallHistorySearch.matches(mockApi, listOf("Std", "Api")))
+
+        // 真正命中行内可见文本的记录仍然保留
+        val stdBaiduApi = record().copy(
+            className = "org.example.api.StdBaiduApi",
+            methodName = "index0",
+            requestPath = "/index0"
+        )
+        assertTrue(DebugCallHistorySearch.matches(stdBaiduApi, "StdBaiduApi"))
+        assertTrue(DebugCallHistorySearch.matches(stdBaiduApi, listOf("Std", "Api")))
     }
 
     @Test
@@ -213,6 +270,35 @@ class DebugCallHistorySearchTest {
         val html = DebugCallHistorySearch.highlight("1 ms 11 ms", "ms", "#FFE58A", "#1F2328")
 
         assertEquals(2, Regex("background-color:").findAll(html).count())
+    }
+
+    @Test
+    fun `highlight wraps matches of every query and merges overlaps`() {
+        val html = DebugCallHistorySearch.highlight(
+            "getUser success",
+            listOf("get", "success"),
+            "#FFE58A",
+            "#1F2328"
+        )
+        assertEquals(2, Regex("background-color:").findAll(html).count())
+        assertTrue(html.contains(">get</span>"))
+        assertTrue(html.contains(">success</span>"))
+
+        // 重叠命中合并成一段，只包裹一次
+        val merged = DebugCallHistorySearch.highlight(
+            "abcdef",
+            listOf("bcd", "cde"),
+            "#FFE58A",
+            "#1F2328"
+        )
+        assertEquals(1, Regex("background-color:").findAll(merged).count())
+        assertTrue(merged.contains(">bcde</span>"))
+
+        // 没有有效条件时返回纯文本
+        assertEquals(
+            "abcdef",
+            DebugCallHistorySearch.highlight("abcdef", listOf(" ", ""), "#FFE58A", "#1F2328")
+        )
     }
 
     private fun record(): DebugCallRecord = DebugCallRecord(

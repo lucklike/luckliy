@@ -69,6 +69,8 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.DebugRenderLimits
+import com.luckyframework.idea.debug.entity.EntityGenerateIcon
+import com.luckyframework.idea.debug.entity.EntityGenerationService
 import com.luckyframework.idea.debug.expr.ResultExpressionEvaluator
 import com.luckyframework.idea.debug.expr.ResultExpressionOutcome
 import com.luckyframework.idea.debug.expr.ResultExpressionRegistry
@@ -80,6 +82,8 @@ import com.luckyframework.idea.debug.invoke.DebugFileResult
 import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugResultBundle
+import com.luckyframework.idea.debug.invoke.DebugTarget
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -93,11 +97,14 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.MouseInfo
+import java.awt.Point
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.awt.event.InputEvent
 import java.awt.event.ItemEvent
 import java.awt.event.MouseAdapter
 import java.awt.Desktop
@@ -120,14 +127,21 @@ import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
 import javax.swing.Icon
 import javax.swing.JButton
+import javax.swing.JComboBox
 import javax.swing.JComponent
 import javax.swing.JLabel
 import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.JPopupMenu
 import javax.swing.ListCellRenderer
+import javax.swing.ListSelectionModel
+import javax.swing.Popup
+import javax.swing.PopupFactory
 import javax.swing.Scrollable
+import javax.swing.ScrollPaneConstants
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 import kotlin.math.roundToInt
 
 private val LOG = Logger.getInstance(DebugResultView::class.java)
@@ -140,6 +154,46 @@ private val LOG = Logger.getInstance(DebugResultView::class.java)
  */
 fun interface DebugBundleItemLoader {
     fun load(index: Int): ByteArray
+}
+
+/**
+ * 指针是否仍停留在 Bundle 条目弹出列表或触发它的下拉框内。
+ *
+ * 弹出列表点击条目不关闭；只有指针离开这两个区域后才自动收起。
+ */
+internal fun bundlePopupPointerInside(
+    pointer: Point?,
+    popupBounds: Rectangle?,
+    comboBounds: Rectangle?
+): Boolean {
+    if (pointer == null || popupBounds == null) {
+        return true
+    }
+    return popupBounds.contains(pointer) || comboBounds?.contains(pointer) == true
+}
+
+/**
+ * 计算 Bundle 条目弹出列表可见行数：条目数、行数上限与屏幕可用高度三者取小。
+ *
+ * 列表高于屏幕时会被系统截断或超出可见区域，因此默认上限之外
+ * 还要按屏幕可用高度收敛。
+ */
+internal fun bundlePopupVisibleRows(
+    itemCount: Int,
+    maxRows: Int,
+    rowHeight: Int,
+    availableHeight: Int?
+): Int {
+    if (itemCount <= 0 || maxRows <= 0) {
+        return 0
+    }
+    val row = rowHeight.coerceAtLeast(1)
+    val byScreen = if (availableHeight != null && availableHeight > 0) {
+        (availableHeight / row).coerceAtLeast(1)
+    } else {
+        Int.MAX_VALUE
+    }
+    return itemCount.coerceAtMost(maxRows).coerceAtMost(byScreen)
 }
 
 /**
@@ -166,7 +220,9 @@ internal class DebugResultView(
     /** 表达式错误提示；默认弹窗，测试注入收集器断言错误文本。 */
     private val expressionErrorReporter: (String) -> Unit = { message ->
         Messages.showErrorDialog(project, message, "SpEL 表达式错误")
-    }
+    },
+    /** 当前调试页对应的接口目标；由导航面板提供，用于生成实体类时定位接口与替换返回值。 */
+    private val targetProvider: () -> DebugTarget? = { null }
 ) : Disposable {
 
     private val disposable = Disposer.newDisposable("lucky.debug.result")
@@ -803,6 +859,13 @@ internal class DebugResultView(
     /** Bundle 附件条组件：摘要、条目切换、逐项动作与保存路径链接。 */
     private var bundleSummaryLabel: JLabel? = null
     private var bundleItemCombo: ComboBox<BundleItemChoice>? = null
+    /** 当前自定义条目弹出列表：点击条目不会自动关闭，鼠标移出后收起。 */
+    private var bundlePopupList: JList<BundleItemChoice>? = null
+    private var bundlePopup: JPopupMenu? = null
+    /** 普通弹窗句柄：不走 JPopupMenu.show，避免菜单路径导致 IDEA 事件队列吞掉滚轮事件。 */
+    private var bundlePopupWindow: Popup? = null
+    private var bundlePopupScroll: JBScrollPane? = null
+    private var bundlePopupExitTimer: Timer? = null
     private var bundleActionsPanel: JPanel? = null
     private var bundleSavedPathHost: JPanel? = null
     private var bundleSaveAllButton: JButton? = null
@@ -811,7 +874,7 @@ internal class DebugResultView(
     /** 当前 bundle 结果的按条目加载器；历史结果、普通结果或旧 launcher 时为 null。 */
     private var bundleItemLoader: DebugBundleItemLoader? = null
 
-    /** 正在后台加载的条目编号：显示 Loading… 并阻止重复点击。 */
+    /** 正在后台加载的条目编号：行首刷新图标显示禁用态并阻止重复点击。 */
     private val bundleLoadingIndexes = HashSet<Int>()
 
     /** 结果代际：结果被替换后丢弃旧的加载回调。 */
@@ -900,6 +963,42 @@ internal class DebugResultView(
                 currentCard == CARD_TABLE -> "Show the source"
                 !available -> "No JSON data to show as a table"
                 else -> "Show the result as a table"
+            }
+        }
+    }
+
+    /**
+     * 生成实体类入口：当前结果是 JSON/XML/YAML/Properties 结构化数据时出现。
+     *
+     * 点击后弹出配置弹窗，可把生成的 Java 实体类写入接口包下的 response 目录，
+     * 并按选择替换当前接口方法的返回值。
+     */
+    private val generateEntityAction = object : AnAction(
+        "Generate Entity Class",
+        "Generate Java entity classes from the result and replace the method return type",
+        EntityGenerateIcon
+    ) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun actionPerformed(e: AnActionEvent) = openEntityGenerateDialog()
+
+        override fun update(e: AnActionEvent) {
+            val language = entitySourceLanguage()
+            val structured = dataFormatOf(language) != null
+            val target = targetProvider.invoke()
+            val available = entitySourceAvailable(language)
+            val dumb = DumbService.isDumb(project)
+            e.presentation.isVisible = structured && target != null
+            e.presentation.isEnabled = available && !expressionBusy && !dumb
+            e.presentation.icon = EntityGenerateIcon
+            e.presentation.description = when {
+                !structured || target == null ->
+                    "Generate Java entity classes from structured results"
+
+                !available -> "No structured data available for entity generation"
+                expressionBusy -> "Wait for the expression evaluation to finish"
+                dumb -> "Indexing is in progress"
+                else -> "Generate Java entity classes from this ${language.label} result"
             }
         }
     }
@@ -1076,6 +1175,7 @@ internal class DebugResultView(
     private val toolbarActions = listOf(
         expressionAction,
         tableAction,
+        generateEntityAction,
         previewAction,
         commentAction,
         formatAction,
@@ -1502,6 +1602,164 @@ internal class DebugResultView(
     }
 
     /**
+     * Bundle 条目下拉：使用视图自建弹出列表，避免平台弹层点击后立即关闭。
+     *
+     * 平台弹层由 BasicComboPopup 的鼠标监听直接打开，会绕过 [setPopupVisible]
+     * 并显示平台原生列表；这里在 UI 安装后摘掉平台弹层的鼠标监听，改由本类
+     * 在左键点击时切换自建弹层。折叠显示时点击行首刷新图标直接加载。
+     */
+    private inner class BundleItemCombo : ComboBox<BundleItemChoice>() {
+        override fun updateUI() {
+            super.updateUI()
+            installBundlePopupMouseHandlers()
+        }
+
+        override fun addNotify() {
+            super.addNotify()
+            installBundlePopupMouseHandlers()
+        }
+
+        override fun setPopupVisible(v: Boolean) {
+            if (v) {
+                showBundlePopup()
+            } else {
+                hideBundlePopup()
+            }
+        }
+
+        override fun isPopupVisible(): Boolean = bundlePopupWindow != null
+
+        override fun processMouseEvent(e: MouseEvent) {
+            when (e.id) {
+                MouseEvent.MOUSE_ENTERED -> updateBundleLoadHoverCursor(this, e.x)
+                MouseEvent.MOUSE_EXITED -> cursor = Cursor.getDefaultCursor()
+                MouseEvent.MOUSE_PRESSED -> if (SwingUtilities.isLeftMouseButton(e)) {
+                    if (isBundleLoadIconHit(this, e.x)) {
+                        val choice = selectedItem as? BundleItemChoice
+                        if (choice != null && triggerBundleItemLoad(choice.item)) {
+                            return
+                        }
+                    }
+                    if (isEnabled) {
+                        toggleBundlePopup()
+                        return
+                    }
+                }
+            }
+            super.processMouseEvent(e)
+        }
+
+        override fun processMouseMotionEvent(e: MouseEvent) {
+            updateBundleLoadHoverCursor(this, e.x)
+            super.processMouseMotionEvent(e)
+        }
+
+        /**
+         * 摘掉平台 ComboPopup 注册在下拉框与箭头按钮上的鼠标监听，
+         * 否则真实点击会直接打开平台原生弹层（点击即收起、无刷新加载监听）。
+         * 箭头按钮改用自建监听切换自建弹层。
+         */
+        private fun installBundlePopupMouseHandlers() {
+            val popup = getPopup() ?: return
+            val buttons = comboBoxArrowButtons(this)
+            popup.mouseListener?.let { listener ->
+                removeMouseListener(listener)
+                buttons.forEach { it.removeMouseListener(listener) }
+            }
+            popup.mouseMotionListener?.let { listener ->
+                removeMouseMotionListener(listener)
+                buttons.forEach { it.removeMouseMotionListener(listener) }
+            }
+            val arrowListener = bundleArrowPopupListener()
+            buttons.forEach { button ->
+                button.removeMouseListener(arrowListener)
+                button.addMouseListener(arrowListener)
+            }
+        }
+
+        /** 箭头按钮也切换自建弹层；监听存放在 client property，主题重建后不重复挂接。 */
+        private fun bundleArrowPopupListener(): MouseAdapter {
+            val existing = getClientProperty(BUNDLE_ARROW_POPUP_LISTENER_KEY) as? MouseAdapter
+            if (existing != null) {
+                return existing
+            }
+            val created = object : MouseAdapter() {
+                override fun mousePressed(e: MouseEvent) {
+                    if (!SwingUtilities.isLeftMouseButton(e) || !isEnabled) {
+                        return
+                    }
+                    toggleBundlePopup()
+                }
+            }
+            putClientProperty(BUNDLE_ARROW_POPUP_LISTENER_KEY, created)
+            return created
+        }
+    }
+
+    /**
+     * Bundle 条目下拉渲染：普通条目只显示标签；可懒加载的 Skipped 条目在行首
+     * 显示刷新图标（加载中半透明禁用），点击图标触发按需加载。
+     *
+     * 折叠显示（index < 0）与弹出列表共用同一渲染，行首命中区域与图标对齐。
+     */
+    private inner class BundleItemRenderer : ListCellRenderer<BundleItemChoice> {
+        override fun getListCellRendererComponent(
+            list: JList<out BundleItemChoice>?,
+            value: BundleItemChoice?,
+            index: Int,
+            selected: Boolean,
+            cellHasFocus: Boolean
+        ): Component {
+            val choice = value ?: return JBLabel()
+            val item = choice.item
+            val rowBackground = when {
+                index < 0 -> bundleItemCombo?.background ?: JBColor.PanelBackground
+                selected && list != null -> list.selectionBackground
+                list != null -> list.background
+                else -> JBColor.PanelBackground
+            }
+            val rowForeground = when {
+                index < 0 -> UIUtil.getLabelForeground()
+                selected && list != null -> list.selectionForeground
+                list != null -> list.foreground
+                else -> UIUtil.getLabelForeground()
+            }
+            val row = JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
+                isOpaque = true
+                background = rowBackground
+                // 弹出列表行保留上下留白，折叠显示贴合下拉框高度
+                border = if (index < 0) {
+                    JBUI.Borders.empty(0, 4, 0, 4)
+                } else {
+                    JBUI.Borders.empty(3, 4, 3, 4)
+                }
+            }
+            row.add(
+                JLabel(choice.label).apply {
+                    font = metaFont
+                    foreground = rowForeground
+                },
+                BorderLayout.CENTER
+            )
+            if (bundleItemLoadIconVisible(item)) {
+                val loading = item is DebugBundleItem.Skipped &&
+                    item.index in bundleLoadingIndexes
+                row.add(
+                    JLabel(if (loading) BUNDLE_LOADING_ICON else BUNDLE_LOAD_ICON).apply {
+                        toolTipText = if (loading) {
+                            "Loading…"
+                        } else {
+                            "Load this item from the running container"
+                        }
+                    },
+                    BorderLayout.WEST
+                )
+            }
+            return row
+        }
+    }
+
+    /**
      * 集合型二进制/文件结果：附件条展示摘要、条目切换与逐项动作，
      * 正文按选中的条目复用单值 Binary/File 的预览。
      */
@@ -1566,10 +1824,10 @@ internal class DebugResultView(
         }
         bundleActionsPanel = actions
 
-        val combo = ComboBox<BundleItemChoice>().apply {
+        val combo = BundleItemCombo().apply {
             isFocusable = false
             font = metaFont
-            maximumRowCount = 16
+            renderer = BundleItemRenderer()
             isEnabled = bundle.items.isNotEmpty()
             val current = preferredSize
             preferredSize = Dimension(JBUI.scale(320), current.height)
@@ -1588,6 +1846,7 @@ internal class DebugResultView(
         }
         updatingBundleSelection = false
         bundleItemCombo = combo
+        installBundlePopup(model)
 
         val selectorRow = JPanel(BorderLayout()).apply {
             isOpaque = false
@@ -1702,6 +1961,7 @@ internal class DebugResultView(
                 updatingBundleSelection = false
             }
             combo.toolTipText = bundleItemTooltip(item)
+            syncBundlePopupSelection()
         }
         bundleSavedPathHost?.let { clearSavedPath(it) }
         refreshBundleItemActions(bundle, item)
@@ -1725,8 +1985,8 @@ internal class DebugResultView(
     }
 
     /**
-     * 逐项动作：Binary 提供 Save…，File 提供 Open / Show in Folder，
-     * 可懒加载的 Skipped 提供 Load（加载中显示 Loading… 并禁用）。
+     * 逐项动作：Binary 提供 Save…，File 提供 Open / Show in Folder；
+     * 可懒加载的 Skipped 入口是条目行首的刷新图标，这里不显示动作按钮。
      */
     private fun refreshBundleItemActions(bundle: DebugResultBundle, item: DebugBundleItem) {
         val actions = bundleActionsPanel ?: return
@@ -1741,7 +2001,7 @@ internal class DebugResultView(
                 }
                 actions.add(save)
             }
-
+    
             is DebugBundleItem.File -> {
                 val file = File(item.path)
                 val open = JButton("Open")
@@ -1751,22 +2011,290 @@ internal class DebugResultView(
                 actions.add(open)
                 actions.add(folder)
             }
-
-            is DebugBundleItem.Skipped -> {
-                if (item.loadable && bundleItemLoader != null) {
-                    val loading = item.index in bundleLoadingIndexes
-                    val load = JButton(if (loading) "Loading…" else "Load")
-                    load.isEnabled = !loading
-                    load.toolTipText = "Load this item from the running container"
-                    load.addActionListener { requestBundleItemLoad(bundle, item) }
-                    actions.add(load)
-                }
-            }
+    
+            is DebugBundleItem.Skipped -> Unit
         }
         actions.revalidate()
         actions.repaint()
     }
+    
+    /** 条目行首是否显示刷新加载图标：可懒加载的 Skipped 且当前结果带结果会话。 */
+    private fun bundleItemLoadIconVisible(item: DebugBundleItem): Boolean =
+        item is DebugBundleItem.Skipped && item.loadable && bundleItemLoader != null
+    
+    /** 条目此刻是否允许点击刷新图标加载：可懒加载且不在加载中。 */
+    private fun canTriggerBundleItemLoad(item: DebugBundleItem): Boolean {
+        val skipped = item as? DebugBundleItem.Skipped ?: return false
+        return bundleItemLoadIconVisible(skipped) && skipped.index !in bundleLoadingIndexes
+    }
+    
+    /** 鼠标移入行首刷新图标时切换小手光标，离开后恢复默认。 */
+    private fun updateBundleLoadHoverCursor(combo: JComboBox<*>, x: Int) {
+        val choice = combo.selectedItem as? BundleItemChoice
+        val hover = choice != null && isBundleLoadIconHit(combo, x) &&
+            canTriggerBundleItemLoad(choice.item)
+        combo.cursor = if (hover) BUNDLE_LOAD_HAND_CURSOR else Cursor.getDefaultCursor()
+    }
+    
+    /** 行首刷新图标点击：仅可懒加载且未在加载中的条目会发起请求。 */
+    private fun triggerBundleItemLoad(item: DebugBundleItem): Boolean {
+        val bundle = currentBundle ?: return false
+        val skipped = item as? DebugBundleItem.Skipped ?: return false
+        if (!canTriggerBundleItemLoad(skipped)) {
+            return false
+        }
+        requestBundleItemLoad(bundle, skipped)
+        return true
+    }
+    
+    /** 行首刷新图标的命中区：从当前值区域左缘起，宽度为固定值。 */
+    private fun isBundleLoadIconHit(combo: JComboBox<*>, x: Int): Boolean {
+        val contentLeft = combo.insets.left
+        return x >= contentLeft && x < contentLeft + JBUI.scale(BUNDLE_LOAD_ICON_HIT_WIDTH)
+    }
+    
+    /** 刷新条目行首的加载图标：折叠显示与弹出列表同步重绘。 */
+    private fun refreshBundleLoadIcons() {
+        bundleItemCombo?.repaint()
+        bundlePopupList?.repaint()
+    }
+    
+    /**
+     * 条目弹出层的内容容器。
+     *
+     * 弹层不走 [JPopupMenu.show]（会注册 MenuSelectionManager 选中路径，
+     * 导致 IDEA 事件队列吞掉鼠标滚轮事件），而是作为普通 Popup 的内容组件展示；
+     * [JPopupMenu] 默认按内部弹窗句柄判断可见性，这里改为跟随外部 Popup 句柄。
+     */
+    private inner class BundlePopupMenu : JPopupMenu() {
+        override fun isVisible(): Boolean = bundlePopupWindow != null || super.isVisible()
+    }
 
+    /**
+     * 创建条目弹出列表与弹出容器。
+     *
+     * 不再使用 JComboBox 的平台弹层：平台弹层在点击条目后会立即收起，
+     * 无法连续切换/加载；这里改为自定义 JPopupMenu 托管列表，点击条目只切换，
+     * 指针离开弹出列表与触发下拉框后由 [bundlePopupExitTimer] 自动收起。
+     * 弹出层通过普通 Popup 承载，避免菜单路径拦截鼠标滚轮事件。
+     */
+    private fun installBundlePopup(model: DefaultComboBoxModel<BundleItemChoice>) {
+        hideBundlePopup()
+        val popupList = JList<BundleItemChoice>(model).apply {
+            cellRenderer = BundleItemRenderer()
+            selectionMode = ListSelectionModel.SINGLE_SELECTION
+            isFocusable = false
+            font = metaFont
+        }
+        popupList.fixedCellHeight = bundlePopupRowHeight(popupList, model)
+        attachBundlePopupLoadListener(popupList)
+        val scroll = JBScrollPane(popupList).apply {
+            border = JBUI.Borders.empty()
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
+            viewport.background = popupList.background
+        }
+        val popup = BundlePopupMenu().apply {
+            layout = BorderLayout()
+            background = popupList.background
+            add(scroll, BorderLayout.CENTER)
+        }
+        bundlePopupList = popupList
+        bundlePopupScroll = scroll
+        bundlePopup = popup
+    }
+    
+    /** 弹出列表行高：取渲染行首选高度，保证滚动与可见行数计算一致。 */
+    private fun bundlePopupRowHeight(
+        list: JList<BundleItemChoice>,
+        model: DefaultComboBoxModel<BundleItemChoice>
+    ): Int {
+        val fallback = JBUI.scale(24)
+        if (model.size == 0) {
+            return fallback
+        }
+        @Suppress("UNCHECKED_CAST")
+        val renderer = list.cellRenderer as? ListCellRenderer<BundleItemChoice> ?: return fallback
+        val sample = renderer.getListCellRendererComponent(list, model.getElementAt(0), 0, false, false)
+        return sample.preferredSize.height.coerceAtLeast(JBUI.scale(18))
+    }
+    
+    /** 弹出列表中坐标命中的行号：未命中任何行时返回 null。 */
+    private fun bundlePopupRowAt(list: JList<*>, point: Point): Int? {
+        val index = list.locationToIndex(point)
+        if (index < 0) {
+            return null
+        }
+        val bounds = list.getCellBounds(index, index) ?: return null
+        return if (bounds.contains(point)) index else null
+    }
+    
+    /** 弹出列表行内是否点在行首刷新图标的命中区。 */
+    private fun isBundlePopupLoadIconHit(list: JList<*>, index: Int, point: Point): Boolean {
+        val bounds = list.getCellBounds(index, index) ?: return false
+        return point.x < bounds.x + JBUI.scale(BUNDLE_LOAD_ICON_HIT_WIDTH)
+    }
+    
+    /** 给弹出列表安装点击与悬停监听：点击只切换条目/触发加载，不主动收起弹出层。 */
+    private fun attachBundlePopupLoadListener(list: JList<BundleItemChoice>) {
+        val listener = object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) {
+                if (!SwingUtilities.isLeftMouseButton(e)) {
+                    return
+                }
+                val position = bundlePopupRowAt(list, e.point) ?: return
+                val choice = list.model.getElementAt(position)
+                val iconHit = isBundlePopupLoadIconHit(list, position, e.point)
+                selectBundleChoice(position)
+                if (iconHit) {
+                    triggerBundleItemLoad(choice.item)
+                }
+            }
+    
+            override fun mouseMoved(e: MouseEvent) {
+                val position = bundlePopupRowAt(list, e.point)
+                val hover = position != null &&
+                    isBundlePopupLoadIconHit(list, position, e.point) &&
+                    canTriggerBundleItemLoad(list.model.getElementAt(position).item)
+                list.cursor = if (hover) BUNDLE_LOAD_HAND_CURSOR else Cursor.getDefaultCursor()
+            }
+    
+            override fun mouseExited(e: MouseEvent) {
+                list.cursor = Cursor.getDefaultCursor()
+            }
+        }
+        list.addMouseListener(listener)
+        list.addMouseMotionListener(listener)
+    }
+    
+    /** 弹出列表中选中一行：同步下拉框当前项并刷新预览，弹出层保持打开。 */
+    private fun selectBundleChoice(position: Int) {
+        val combo = bundleItemCombo ?: return
+        if (position !in 0 until combo.itemCount) {
+            return
+        }
+        val list = bundlePopupList
+        if (list != null && list.selectedIndex != position) {
+            list.selectedIndex = position
+        }
+        if (combo.selectedIndex != position) {
+            combo.selectedIndex = position
+        } else {
+            syncBundlePopupSelection()
+        }
+    }
+    
+    /** 同步弹出列表的选中行与下拉框当前项。 */
+    private fun syncBundlePopupSelection() {
+        val combo = bundleItemCombo ?: return
+        val list = bundlePopupList ?: return
+        val position = combo.selectedIndex
+        if (position in 0 until list.model.size && list.selectedIndex != position) {
+            list.selectedIndex = position
+        }
+    }
+    
+    /** 切换自建条目弹出层：已展开时收起，未展开时显示。 */
+    private fun toggleBundlePopup() {
+        if (bundlePopupWindow != null) {
+            hideBundlePopup()
+        } else {
+            showBundlePopup()
+        }
+    }
+
+    /** 显示自定义条目弹出层：宽度对齐下拉框、默认最多 18 行，点击条目不会收起。 */
+    private fun showBundlePopup() {
+        val combo = bundleItemCombo ?: return
+        val popup = bundlePopup ?: return
+        val scroll = bundlePopupScroll ?: return
+        val list = bundlePopupList ?: return
+        if (!combo.isShowing || combo.itemCount == 0) {
+            return
+        }
+        syncBundlePopupSelection()
+        val rowHeight = list.fixedCellHeight.takeIf { it > 0 }
+            ?: bundlePopupRowHeight(
+                list,
+                combo.model as? DefaultComboBoxModel<BundleItemChoice> ?: return
+            )
+        val rows = bundlePopupVisibleRows(
+            combo.itemCount,
+            BUNDLE_POPUP_MAX_ROWS,
+            rowHeight,
+            bundlePopupScreenAvailableHeight(combo)
+        )
+        val popupWidth = combo.width.takeIf { it > 0 } ?: combo.preferredSize.width
+        val insets = popup.insets
+        scroll.preferredSize = Dimension(
+            (popupWidth - insets.left - insets.right).coerceAtLeast(1),
+            rowHeight * rows
+        )
+        popup.revalidate()
+        if (bundlePopupWindow == null) {
+            val origin = runCatching { combo.locationOnScreen }.getOrNull() ?: return
+            val offsetY = combo.height.takeIf { it > 0 } ?: combo.preferredSize.height
+            val window = PopupFactory.getSharedInstance()
+                .getPopup(combo, popup, origin.x, origin.y + offsetY)
+            bundlePopupWindow = window
+            window.show()
+        }
+        startBundlePopupExitWatcher()
+    }
+
+    /** 当前屏幕可用于弹出列表的高度（去掉上下留白）；读取不到时返回 null 不限制。 */
+    private fun bundlePopupScreenAvailableHeight(combo: JComboBox<*>): Int? {
+        val screen = runCatching { combo.graphicsConfiguration?.bounds }.getOrNull() ?: return null
+        val margin = JBUI.scale(BUNDLE_POPUP_SCREEN_MARGIN)
+        return (screen.height - margin * 2).coerceAtLeast(1)
+    }
+    
+    /** 收起条目弹出层并停止鼠标移出监听。 */
+    private fun hideBundlePopup() {
+        stopBundlePopupExitWatcher()
+        val window = bundlePopupWindow
+        bundlePopupWindow = null
+        if (window != null) {
+            window.hide()
+        }
+        bundlePopupList?.cursor = Cursor.getDefaultCursor()
+    }
+    
+    /** 监视指针是否离开弹出列表与触发下拉框：离开后自动收起弹出层。 */
+    private fun startBundlePopupExitWatcher() {
+        stopBundlePopupExitWatcher()
+        val timer = Timer(BUNDLE_POPUP_EXIT_CHECK_MILLIS) { _ ->
+            val popup = bundlePopup
+            if (popup == null || bundlePopupWindow == null) {
+                stopBundlePopupExitWatcher()
+            } else if (!bundlePointerInsidePopupOrCombo(popup, bundleItemCombo)) {
+                hideBundlePopup()
+            }
+        }
+        timer.isRepeats = true
+        bundlePopupExitTimer = timer
+        timer.start()
+    }
+    
+    private fun stopBundlePopupExitWatcher() {
+        bundlePopupExitTimer?.stop()
+        bundlePopupExitTimer = null
+    }
+    
+    /** 指针仍在弹出列表或触发下拉框内时保持打开；读取不到指针信息时不主动收起。 */
+    private fun bundlePointerInsidePopupOrCombo(popup: JPopupMenu, combo: Component?): Boolean {
+        val pointer = runCatching { MouseInfo.getPointerInfo()?.location }.getOrNull() ?: return true
+        val popupBounds = runCatching {
+            Rectangle(popup.locationOnScreen, popup.size)
+        }.getOrNull() ?: return true
+        val comboBounds = combo?.let { component ->
+            runCatching {
+                component.takeIf { it.isShowing }?.let { Rectangle(it.locationOnScreen, it.size) }
+            }.getOrNull()
+        }
+        return bundlePopupPointerInside(pointer, popupBounds, comboBounds)
+    }
+    
     /**
      * 在当前结果会话中按需加载指定条目。
      *
@@ -1779,7 +2307,7 @@ internal class DebugResultView(
             return
         }
         bundleLoadingIndexes.add(item.index)
-        refreshBundleItemActions(bundle, item)
+        refreshBundleLoadIcons()
         val generation = bundleLoadGeneration
         AppExecutorUtil.getAppExecutorService().execute {
             val result = runCatching { loader.load(item.index) }
@@ -1788,6 +2316,7 @@ internal class DebugResultView(
                     return@invokeLater
                 }
                 bundleLoadingIndexes.remove(item.index)
+                refreshBundleLoadIcons()
                 result.fold(
                     onSuccess = { bytes -> applyLoadedBundleItem(bundle, item, bytes) },
                     onFailure = { error -> handleBundleLoadFailure(bundle, item, error) }
@@ -1855,9 +2384,10 @@ internal class DebugResultView(
         } finally {
             updatingBundleSelection = false
         }
+        syncBundlePopupSelection()
     }
 
-    /** 加载失败：保留 Skipped 条目并恢复 Load 按钮，切到该条目展示失败原因。 */
+    /** 加载失败：保留 Skipped 条目并恢复行首刷新图标，切到该条目展示失败原因。 */
     private fun handleBundleLoadFailure(
         bundle: DebugResultBundle,
         item: DebugBundleItem.Skipped,
@@ -1934,11 +2464,15 @@ internal class DebugResultView(
     }
 
     private fun clearAttachment() {
+        hideBundlePopup()
         bundleSummaryLabel = null
         binarySummaryLabel = null
         detectedBinaryType = null
         bundleItemTypes.clear()
         bundleItemCombo = null
+        bundlePopupList = null
+        bundlePopup = null
+        bundlePopupScroll = null
         bundleActionsPanel = null
         bundleSavedPathHost = null
         bundleSaveAllButton = null
@@ -2244,11 +2778,19 @@ internal class DebugResultView(
      * 有可用名称时以内容类型为准：已有扩展名与探测结果冲突就换成探测出的扩展名
      * （如 `photo.jpg` 实为 PNG 时保存为 `photo.png`）。同族后缀（`jpeg`/`jpg`、
      * `docx` 与 zip、带 XML 声明的 `xhtml`）不算冲突；`txt` 是文本探测的兜底结果，
-     * 名称声明的是自定义文本后缀（如 `.md`、`.log`、`.conf`）时保留原名，声明的是
-     * 结构化文本格式（`.json`、`.html` 等）或明确二进制格式时仍改成 `.txt`。像
-     * `report.2026` 这种版本号后缀不算扩展名，会补上探测出的 `.json` 等后缀；
-     * 内容无法识别时保留原名；隐藏文件（如 `.env`）始终保留原名。保存前会剥离
-     * `.bak`/`.tmp`/`.crdownload` 等临时后缀，避免产生 `page.html.html`。
+     * 名称声明的是自定义文本后缀（如 `.md`、`.log`、`.conf`、`.props`）时保留原名，
+     * 声明的是结构化文本格式（`.json`、`.html`、`.yaml`、`.properties` 等）或明确
+     * 二进制格式时仍改成 `.txt`；但内容符合声明格式的 YAML / Properties（单行或多行
+     * 映射、列表项、流式序列、`a=1`/`a: 1`/`a 1` entry、续行以及纯注释/空白）
+     * 会被文本探测降级为普通文本，此时保留声明的格式后缀；`.properties` 的多行
+     * `key: value` 被 YAML 探测抢先时同样按声明格式保留。规范 `.properties` 与别名
+     * `.props`/`.ini`/`.cfg`/`.conf` 策略不同：后者按自定义文本后缀处理，普通文本内容
+     * 仍保留原名。像 `report.2026`
+     * 这种版本号后缀不算扩展名，会补上探测出的 `.json` 等后缀；内容无法识别时保留
+     * 原名；只有前导点、没有扩展名的隐藏文件（如 `.env`）始终保留原名。识别出内容
+     * 类型时会剥离 `.bak`/`.tmp`/`.crdownload` 等临时后缀，避免产生 `page.html.html`；
+     * 剥离后会变成隐藏点文件（如 `.env.bak` → `.env`、`.config.json.bak` →
+     * `.config.json`）时保留原备份名。
      *
      * 没有名称（单值 Binary）或名称是 `[index]` 占位名时，回退
      * `debug-result.<探测扩展名|bin>`；单值保存与 Bundle 保存必须走同一规则。
@@ -2263,24 +2805,35 @@ internal class DebugResultView(
         if (type == null) {
             return sanitized
         }
-        // 先剥离备份/下载临时后缀，后续冲突判定与改写都基于真实名称
-        val candidate = stripTransientSuffixes(sanitized)
-        if (isHiddenFileName(candidate)) {
-            return candidate
-        }
+        // 先剥离备份/下载临时后缀，后续冲突判定与改写都基于真实名称；
+        // 剥离后会变成隐藏点文件（如 `.env.bak`、`.config.json.bak`）时保留原备份名
+        val candidate = stripTransientSuffixes(sanitized) ?: return sanitized
         if (!hasExtension(candidate)) {
             return truncateFileName("$candidate.${type.extension}", MAX_BUNDLE_FILE_NAME)
         }
         val current = candidate.substringAfterLast('.')
+        val extension = current.lowercase(Locale.ROOT)
         if (isCompatibleExtension(current, type.extension)) {
             return candidate
         }
         // 普通文本只覆盖结构化文本或明确二进制格式的名称：`.md`、`.log`、`.conf`
         // 这类自定义文本后缀不算与内容冲突。
-        if (type.extension == "txt") {
-            val extension = current.lowercase(Locale.ROOT)
-            if (extension !in BINARY_FILE_EXTENSIONS &&
-                extension !in STRUCTURED_TEXT_FILE_EXTENSIONS
+        if (type.extension == "txt" &&
+            extension !in BINARY_FILE_EXTENSIONS &&
+            extension !in STRUCTURED_TEXT_FILE_EXTENSIONS
+        ) {
+            return candidate
+        }
+        // 声明为规范结构化文本后缀且内容符合该格式时保留名称：单行/多行 YAML 与
+        // Properties 会被文本探测降级为 txt，`.properties` 的多行 `key: value`
+        // 也可能被 YAML 探测抢先。
+        if (extension in DECLARED_STRUCTURED_TEXT_EXTENSIONS &&
+            (type.extension == "txt" ||
+                (extension == "properties" && type.extension == "yaml"))
+        ) {
+            val text = DebugContentTypeDetector.textPrefixOf(bytes)
+            if (text != null &&
+                DebugTextFormatDetector.looksLikeDeclaredStructuredText(extension, text)
             ) {
                 return candidate
             }
@@ -2289,8 +2842,13 @@ internal class DebugResultView(
         return truncateFileName("$stem.${type.extension}", MAX_BUNDLE_FILE_NAME)
     }
 
-    /** 循环剥离末尾的备份/下载临时后缀；整体只有临时后缀时保持原样。 */
-    private fun stripTransientSuffixes(name: String): String {
+    /**
+     * 循环剥离末尾的备份/下载临时后缀；整体只有临时后缀时保持原样。
+     * 剥离后会变成隐藏点文件（如 `.env.bak` → `.env`、`.config.json.bak` →
+     * `.config.json`）时返回 null，由调用方保留原备份名，避免把配置备份直接保存成
+     * 隐藏原文件。
+     */
+    private fun stripTransientSuffixes(name: String): String? {
         var current = name
         while (true) {
             val dot = current.lastIndexOf('.')
@@ -2305,18 +2863,30 @@ internal class DebugResultView(
             if (base.isEmpty() || base == "." || base == "..") {
                 return current
             }
+            if (base.startsWith(".")) {
+                return null
+            }
             current = base
         }
     }
 
-    /** 已有扩展名与探测类型是否同族：别名后缀，或探测结果本身是更粗的容器格式。 */
+    /**
+     * 已有扩展名与探测类型是否同族：别名后缀，或探测结果本身是更粗的容器格式。
+     * 双向检查同族，避免探测器以后改用别名输出时把 `photo.jpg` 反向改成 `photo.jpeg`。
+     */
     private fun isCompatibleExtension(current: String, detected: String): Boolean {
         val name = current.lowercase(Locale.ROOT)
         val type = detected.lowercase(Locale.ROOT)
-        return name == type || name in EXTENSION_FAMILIES[type].orEmpty()
+        return name == type ||
+            name in EXTENSION_FAMILIES[type].orEmpty() ||
+            type in EXTENSION_FAMILIES[name].orEmpty()
     }
 
-    /** `.env` 这类只有前导点的隐藏文件没有扩展名，但也不应强行补 `.txt`。 */
+    /**
+     * `.env` 这类只有前导点的隐藏文件没有扩展名，用 content-first 命名时不应强行补 `.txt`。
+     * 带内部点的点文件（如 `.config.json`）仍按带扩展名的名称参与内容冲突判定；
+     * 备份名剥离时会保护所有前导点名称（见 [stripTransientSuffixes]）。
+     */
     private fun isHiddenFileName(name: String): Boolean =
         name.startsWith(".") && name.indexOf('.', 1) < 0
 
@@ -3494,6 +4064,74 @@ internal class DebugResultView(
     private fun currentJsonText(): String =
         appliedExpressions.lastOrNull()?.json ?: originalJsonBody.orEmpty()
 
+    /** 实体类生成使用的逻辑语言：表格视图沿用数据语言，其余按当前卡片判断。 */
+    private fun entitySourceLanguage(): ResultLanguage =
+        if (currentCard == CARD_TABLE) displayLanguage else languageOfCard(currentCard)
+
+    /** 当前结果是否有可解析的结构化正文，用于控制生成实体类按钮是否可用。 */
+    private fun entitySourceAvailable(language: ResultLanguage): Boolean {
+        if (dataFormatOf(language) == null) {
+            return false
+        }
+        if (!appliedExpressions.lastOrNull()?.json.isNullOrBlank()) {
+            return true
+        }
+        if (!originalJsonBody.isNullOrBlank()) {
+            return true
+        }
+        return !(lastShownBody ?: lastBody).isNullOrBlank()
+    }
+
+    /**
+     * 实体类生成的源文本与格式。
+     *
+     * 表达式结果始终是 JSON；否则 JSON 优先使用原始数据模型，XML/YAML/Properties
+     * 使用当前展示的正文（已按手动选择的格式转换），避免把 JSON 模型误当源格式。
+     */
+    private fun entitySourceData(): Pair<String, DebugDataFormat>? {
+        val language = entitySourceLanguage()
+        val format = dataFormatOf(language) ?: return null
+        appliedExpressions.lastOrNull()?.json?.takeIf { it.isNotBlank() }?.let { json ->
+            return json to DebugDataFormat.JSON
+        }
+        val text = if (format == DebugDataFormat.JSON) {
+            originalJsonBody?.takeIf { it.isNotBlank() }
+                ?: lastShownBody?.takeIf { it.isNotBlank() }
+                ?: lastBody
+        } else {
+            lastShownBody?.takeIf { it.isNotBlank() }
+                ?: lastBody?.takeIf { it.isNotBlank() }
+                ?: originalJsonBody
+        }
+        if (text.isNullOrBlank()) {
+            return null
+        }
+        return text to format
+    }
+
+    /** 点击生成实体类按钮：校验目标与数据后打开配置弹窗。 */
+    private fun openEntityGenerateDialog() {
+        val target = targetProvider.invoke()
+        if (target == null) {
+            Messages.showWarningDialog(
+                project,
+                "The current result is not bound to a debug method.",
+                "Generate Entity Class"
+            )
+            return
+        }
+        val source = entitySourceData()
+        if (source == null) {
+            Messages.showWarningDialog(
+                project,
+                "No structured result data is available for entity generation.",
+                "Generate Entity Class"
+            )
+            return
+        }
+        EntityGenerationService.openDialog(project, moduleProvider(), target, source.first, source.second)
+    }
+
     /** 首次预览时才创建 JCEF；环境不支持时返回 null。 */
     private fun ensureHtmlBrowser(): Any? {
         htmlBrowser?.let { return it }
@@ -4171,6 +4809,7 @@ internal class DebugResultView(
 
     override fun dispose() {
         disposed = true
+        hideBundlePopup()
         loadingSpinner.stop()
         jsonField.getEditor(false)?.let(JsonPropertyKeyHighlighter::clear)
         htmlBrowser?.let { HtmlPreviewBridge.dispose(it) }
@@ -4264,6 +4903,125 @@ internal class DebugResultView(
     /** 正在后台加载的 Bundle 条目编号。 */
     internal fun loadingBundleItemIndexesForTest(): Set<Int> = bundleLoadingIndexes.toSet()
 
+    /** 显示行首刷新加载图标的条目编号。 */
+    internal fun bundleLoadableItemIndexesForTest(): List<Int> {
+        val combo = bundleItemCombo ?: return emptyList()
+        return (0 until combo.itemCount)
+            .map { combo.getItemAt(it) }
+            .filter { bundleItemLoadIconVisible(it.item) }
+            .map { it.item.index }
+    }
+
+    /** 渲染指定条目后，行首是否真的存在刷新图标（折叠显示与弹出列表都校验）。 */
+    internal fun bundleItemShowsLoadIconForTest(index: Int): Boolean {
+        val combo = bundleItemCombo ?: return false
+        val choice = (0 until combo.itemCount)
+            .map { combo.getItemAt(it) }
+            .firstOrNull { it.item.index == index } ?: return false
+        val list = JList<BundleItemChoice>()
+        list.model = DefaultComboBoxModel<BundleItemChoice>().apply { addElement(choice) }
+        val popupList = bundlePopupList ?: return false
+        @Suppress("UNCHECKED_CAST")
+        val popupRenderer = popupList.cellRenderer as? ListCellRenderer<BundleItemChoice>
+        val popupRendered = popupRenderer
+            ?.getListCellRendererComponent(list, choice, 0, false, false) as? JPanel
+        if (!bundleRenderedRowHasLeadingLoadIcon(popupRendered)) {
+            return false
+        }
+        @Suppress("UNCHECKED_CAST")
+        val renderer = combo.renderer as? ListCellRenderer<BundleItemChoice> ?: return false
+        val rendered = renderer.getListCellRendererComponent(list, choice, 0, false, false)
+        return bundleRenderedRowHasLeadingLoadIcon(rendered as? JPanel)
+    }
+
+    /** 渲染行必须在行首（WEST）放置带图标的标签。 */
+    private fun bundleRenderedRowHasLeadingLoadIcon(row: JPanel?): Boolean {
+        val layout = row?.layout as? BorderLayout ?: return false
+        val leading = layout.getLayoutComponent(BorderLayout.WEST) as? JLabel ?: return false
+        return leading.icon != null
+    }
+
+    /** 模拟点击条目行首的刷新图标；不可加载或正在加载时返回 false。 */
+    internal fun clickBundleItemLoadIconForTest(index: Int): Boolean {
+        val item = currentBundle?.items?.firstOrNull { it.index == index }
+            as? DebugBundleItem.Skipped ?: return false
+        return triggerBundleItemLoad(item)
+    }
+
+    /** 弹出列表由视图自定义托管：点击条目不会触发平台弹层的自动收起。 */
+    internal fun bundlePopupUsesCustomListForTest(): Boolean {
+        val combo = bundleItemCombo ?: return false
+        val list = bundlePopupList ?: return false
+        return bundlePopup != null && list.model === combo.model
+    }
+
+    /** 弹出列表当前选中的条目编号；没有弹出列表或未选中时返回 -1。 */
+    internal fun selectedBundlePopupItemIndexForTest(): Int {
+        val list = bundlePopupList ?: return -1
+        val position = list.selectedIndex
+        if (position < 0 || position >= list.model.size) {
+            return -1
+        }
+        return list.model.getElementAt(position).item.index
+    }
+
+    /** 模拟点击弹出列表中的某一行：与真实点击一样切换选中，并可选触发行首刷新图标加载。 */
+    internal fun clickBundlePopupItemForTest(index: Int, onLoadIcon: Boolean = false): Boolean {
+        val combo = bundleItemCombo ?: return false
+        val list = bundlePopupList ?: return false
+        val position = (0 until list.model.size)
+            .firstOrNull { list.model.getElementAt(it).item.index == index } ?: return false
+        val choice = list.model.getElementAt(position)
+        selectBundleChoice(position)
+        if (!onLoadIcon) {
+            return combo.selectedIndex == position
+        }
+        return triggerBundleItemLoad(choice.item)
+    }
+
+    /** 下拉框与箭头按钮上不应残留平台 ComboPopup 的鼠标监听，否则点击会打开平台原生弹层。 */
+    internal fun bundleComboDetachedFromPlatformPopupForTest(): Boolean {
+        val combo = bundleItemCombo ?: return false
+        val popup = combo.getPopup() ?: return false
+        val mouseListener = popup.mouseListener
+        val motionListener = popup.mouseMotionListener
+        val components = listOf<Component>(combo) + comboBoxArrowButtons(combo)
+        return components.all { component ->
+            (mouseListener == null || component.mouseListeners.none { it === mouseListener }) &&
+                (motionListener == null ||
+                    component.mouseMotionListeners.none { it === motionListener })
+        }
+    }
+
+    /** 条目弹出列表最多显示的配置行数，用于校验比平台默认（8 行）更长。 */
+    internal fun bundlePopupMaxRowsForTest(): Int = BUNDLE_POPUP_MAX_ROWS
+
+    /** 在自建弹出列表上按真实坐标派发一次左键按下，覆盖列表点击与行首刷新图标监听。 */
+    internal fun dispatchBundlePopupMousePressForTest(index: Int, onLoadIcon: Boolean): Boolean {
+        val list = bundlePopupList ?: return false
+        val position = (0 until list.model.size)
+            .firstOrNull { list.model.getElementAt(it).item.index == index } ?: return false
+        val rowHeight = list.fixedCellHeight.takeIf { it > 0 } ?: JBUI.scale(24)
+        if (list.width <= 0 || list.height <= 0) {
+            list.setSize(JBUI.scale(320), rowHeight * list.model.size)
+        }
+        val x = if (onLoadIcon) JBUI.scale(4) else JBUI.scale(120)
+        val y = position * rowHeight + rowHeight / 2
+        val event = MouseEvent(
+            list,
+            MouseEvent.MOUSE_PRESSED,
+            System.currentTimeMillis(),
+            InputEvent.BUTTON1_DOWN_MASK,
+            x,
+            y,
+            1,
+            false,
+            MouseEvent.BUTTON1
+        )
+        list.dispatchEvent(event)
+        return true
+    }
+
     /** Save All 按钮当前是否可用。 */
     internal fun bundleSaveAllEnabledForTest(): Boolean = bundleSaveAllButton?.isEnabled == true
 
@@ -4276,6 +5034,9 @@ internal class DebugResultView(
     /** 直接调用保存命名入口；用于表驱动覆盖同族后缀与冲突边界。 */
     internal fun saveFileNameForTest(name: String?, bytes: ByteArray): String =
         saveFileName(name, bytes)
+
+    /** 保存命名的同族映射 key；用于回归校验它们都是探测器实际输出的规范扩展名。 */
+    internal fun extensionFamilyKeysForTest(): Set<String> = EXTENSION_FAMILIES.keys
 
     /** 当前条目对应的保存建议文件名；非 Binary 条目返回 null。 */
     internal fun suggestedBundleFileNameForTest(): String? {
@@ -4961,9 +5722,11 @@ internal class DebugResultView(
         /**
          * 同族扩展名：探测结果只是别名，或比名称更粗的容器格式。
          *
-         * ZIP 头无法区分 docx/xlsx，XML 头无法区分 xsd/svg/带 XML 声明的 xhtml，
-         * OLE 头无法区分 doc/xls/ppt；这些情况保留名称，避免把真实文档改成
-         * `.zip`/`.xml`。
+         * 映射的 key 必须是探测器输出的规范扩展名，匹配时双向检查；新增常见派生后缀时
+         * 需同步补充并补表驱动用例。ZIP 头无法区分 docx/xlsx/ear/whl/xpi 等 zip 包，
+         * XML 头无法区分 xsd/svg/带 XML 声明的 xhtml，OLE 头无法区分 doc/xls/ppt，
+         * GZIP 头无法区分 tgz/svgz；这些情况保留名称，避免把真实文档改成
+         * `.zip`/`.xml`/`.gz`。
          */
         private val EXTENSION_FAMILIES = mapOf(
             "jpg" to setOf("jpeg"),
@@ -4972,10 +5735,11 @@ internal class DebugResultView(
             "yaml" to setOf("yml"),
             "properties" to setOf("props", "ini", "cfg", "conf"),
             "xml" to setOf("xsd", "xsl", "xslt", "rss", "plist", "svg", "xhtml"),
-            "gz" to setOf("tgz"),
+            "gz" to setOf("tgz", "svgz"),
             "zip" to setOf(
                 "docx", "docm", "xlsx", "xlsm", "pptx", "pptm", "odt", "ods", "odp",
-                "epub", "jar", "war", "apk", "aar"
+                "epub", "jar", "war", "ear", "apk", "aar", "kmz", "ipa",
+                "egg", "nupkg", "vsix", "whl", "xpi"
             ),
             "ole" to setOf("doc", "xls", "ppt", "msg")
         )
@@ -4983,21 +5747,31 @@ internal class DebugResultView(
         /** 名称声明了明确的二进制/文档格式：内容实为普通文本时仍按内容改成 `.txt`。 */
         private val BINARY_FILE_EXTENSIONS = setOf(
             "7z", "aar", "apk", "avi", "avif", "bin", "bmp", "bz2", "class", "dll",
-            "dmg", "doc", "docm", "docx", "dylib", "elf", "epub", "exe", "flac", "gif",
-            "gz", "heic", "ico", "iso", "jar", "jpeg", "jpg", "mov", "mp3", "mp4",
-            "msg", "msi", "odp", "ods", "odt", "ogg", "ole", "otf", "pdf", "png",
-            "ppt", "pptm", "pptx", "ps", "psd", "rar", "rtf", "so", "sqlite", "tar",
-            "tgz", "tif", "tiff", "ttf", "war", "wav", "webm", "webp", "wmv", "woff",
-            "woff2", "xls", "xlsm", "xlsx", "xz", "zip"
+            "dmg", "doc", "docm", "docx", "dylib", "ear", "egg", "elf", "epub", "exe",
+            "flac", "gif", "gz", "heic", "ico", "ipa", "iso", "jar", "jpeg", "jpg",
+            "kmz", "mov", "mp3", "mp4", "msg", "msi", "nupkg", "odp", "ods", "odt",
+            "ogg", "ole", "otf", "pdf", "png", "ppt", "pptm", "pptx", "ps", "psd",
+            "rar", "rtf", "so", "sqlite", "svgz", "tar", "tgz", "tif", "tiff", "ttf",
+            "vsix", "war", "wav", "webm", "webp", "whl", "wmv", "woff", "woff2",
+            "xls", "xlsm", "xlsx", "xpi", "xz", "zip"
         )
 
-        /** 已知的结构化文本格式后缀：内容实为普通文本时仍按冲突改成 `.txt`。 */
+        /**
+         * 已知的结构化文本格式后缀：内容实为普通文本时仍按冲突改成 `.txt`。
+         * 规范后缀 `properties` 仍视为结构化文本：普通文本（如 `hello`）会改成 `.txt`，
+         * 符合声明格式的 entry（`a=1`、`a: 1`、`a 1`、续行）与纯注释内容由声明格式校验保留原名。
+         * properties 的常见别名（`props`/`ini`/`cfg`/`conf`）按自定义配置文本后缀处理，
+         * 与 `.md`、`.log` 一样在内容为普通文本时保留原名。
+         */
         private val STRUCTURED_TEXT_FILE_EXTENSIONS = setOf(
-            "htm", "html", "java", "json", "plist", "properties", "props", "rss",
+            "htm", "html", "java", "json", "plist", "properties", "rss",
             "sql", "svg", "xhtml", "xml", "xsd", "xsl", "xslt", "yaml", "yml"
         )
 
-        /** 下载/备份临时后缀：保存时剥离，避免 `page.html.bak` 这类名称重写成重复后缀。 */
+        /** 声明为这些规范格式后缀且内容符合该格式时保留名称（不含 properties 别名）。 */
+        private val DECLARED_STRUCTURED_TEXT_EXTENSIONS = setOf("properties", "yaml", "yml")
+
+        /** 下载/备份临时后缀：识别出内容类型且剥离后不是隐藏点文件时剥离，避免 `page.html.bak` 重写成重复后缀。 */
         private val TRANSIENT_FILE_SUFFIXES = setOf(
             "bak", "crdownload", "download", "old", "orig", "part", "partial", "temp", "tmp"
         )
@@ -5111,6 +5885,29 @@ internal class DebugResultView(
         /** 加载副文案最多显示的字符数；超出保留尾部，完整文本放进悬停提示。 */
         private const val LOADING_DETAIL_MAX_CHARS = 64
 
+        /** 条目行首的刷新图标：点击后从结果会话按需加载该条目。 */
+        private val BUNDLE_LOAD_ICON: Icon = AllIcons.Actions.Refresh
+        private val BUNDLE_LOADING_ICON: Icon = DisabledIcon(AllIcons.Actions.Refresh)
+
+        /** 行首刷新图标的点击命中宽度（含内边距），折叠显示与弹出列表共用。 */
+        private val BUNDLE_LOAD_ICON_HIT_WIDTH = JBUI.scale(24)
+
+        /** 条目弹出列表最多显示的条目行数，超出时出现垂直滚动条。 */
+        private const val BUNDLE_POPUP_MAX_ROWS = 18
+
+        /** 弹出列表与屏幕上下边缘保留的留白（DIP），用于按屏幕高度限制可见行数。 */
+        private const val BUNDLE_POPUP_SCREEN_MARGIN = 48
+
+        /** 箭头按钮切换自建弹层的监听标记，存在 client property 中避免主题重建后重复挂接。 */
+        private const val BUNDLE_ARROW_POPUP_LISTENER_KEY = "lucky.bundlePopup.arrowListener"
+
+        /** 条目弹出列表的鼠标移出检查间隔（毫秒）。 */
+        private const val BUNDLE_POPUP_EXIT_CHECK_MILLIS = 120
+
+        /** 鼠标悬停在行首刷新图标上时显示小手光标。 */
+        private val BUNDLE_LOAD_HAND_CURSOR: Cursor =
+            Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+
         /** 次要文字色：加载副文案使用，比正文弱一档。 */
         private val SECONDARY_FOREGROUND = JBColor(Color(0x6C707E), Color(0xA9ADB5))
 
@@ -5129,6 +5926,25 @@ internal class DebugResultView(
             JBColor(Color(0xEDEDED), Color(0x3A3D41)),
             UIUtil.getLabelForeground()
         )
+    }
+}
+
+/**
+ * 半透明图标：加载中的刷新入口保持可辨但显示为禁用态。
+ */
+private class DisabledIcon(private val delegate: Icon) : Icon {
+    override fun getIconWidth(): Int = delegate.iconWidth
+
+    override fun getIconHeight(): Int = delegate.iconHeight
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.35f)
+            delegate.paintIcon(c, g2, x, y)
+        } finally {
+            g2.dispose()
+        }
     }
 }
 

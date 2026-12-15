@@ -91,11 +91,16 @@ data class DebugCallRecord(
     /**
      * 方法执行前的准备耗时（首次取工厂 bean/创建代理会触发容器初始化、
      * 类加载与参数绑定）。-1 表示旧记录或旧 launcher 未回传。
-     * [elapsedMs] 是包含准备阶段的总耗时，两者结合才能看出耗时构成。
+     * [elapsedMs] 是包含准备、执行与编码阶段的总耗时，几段结合才能看出耗时构成。
      */
     val prepareMs: Long = -1L,
     /** 方法执行耗时（含结果脚本）；-1 表示未知。 */
     val executeMs: Long = -1L,
+    /**
+     * 结果编码耗时（读取 InputStream/资源集合、序列化返回值）。-1 表示旧记录
+     * 或旧 launcher 未回传；[elapsedMs] 扣除准备与执行后的主要耗时通常在这里。
+     */
+    val encodeMs: Long = -1L,
     /**
      * 本次调用前容器启动耗时：点击执行时容器未就绪，先编译并启动
      * launcher 进程与 Spring Boot 容器，就绪后自动执行了这次调用。
@@ -155,29 +160,6 @@ data class DebugCallRecord(
                 DebugCallArgumentMode.JSON -> jsonArguments == other.jsonArguments
                 DebugCallArgumentMode.LABEL -> labelArguments == other.labelArguments
             }
-
-    /**
-     * 搜索用的小写文本。
-     *
-     * 首次搜索时构建并缓存，避免每次击键对全部历史记录重复做整段小写
-     * 转换；参数与结果全文参与过滤，便于在大正文里定位内容。
-     */
-    val searchText: String by lazy {
-        buildString {
-            append(displayName).append('\n')
-            append(status).append('\n')
-            // 分组按模块展示，搜索模块名时命中同组全部记录
-            append(moduleName).append('\n')
-            // 标记文案也参与过滤，方便按自定义分类查找记录
-            tag?.text?.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
-            requestLabel.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
-            // 完整地址让域名也能参与过滤；旧记录没有 baseUrl 时退化为 path
-            fullRequestUrl.takeIf { it.isNotBlank() }?.let { append(it).append('\n') }
-            append(argumentsText)
-            append('\n')
-            append(resultText)
-        }.lowercase()
-    }
 }
 
 /**
@@ -259,6 +241,11 @@ object DebugCallRecordFactory {
             executeMs = when (outcome) {
                 is DebugCallOutcome.Success -> outcome.executeMs
                 is DebugCallOutcome.Failure -> outcome.executeMs
+            },
+            encodeMs = when (outcome) {
+                is DebugCallOutcome.Success -> outcome.encodeMs
+                // 失败路径不产出编码结果
+                is DebugCallOutcome.Failure -> -1L
             },
             startupMs = startupMs,
             returnType = returnType,

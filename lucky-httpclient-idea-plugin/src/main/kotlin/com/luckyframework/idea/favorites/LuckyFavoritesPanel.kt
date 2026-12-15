@@ -14,9 +14,11 @@ import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.JBPopupListener
+import com.intellij.openapi.ui.popup.LightweightWindowEvent
 import com.intellij.psi.PsiMethod
 import com.intellij.ui.JBColor
-import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -33,8 +35,11 @@ import com.luckyframework.idea.navigator.LuckyItemNode
 import com.luckyframework.idea.navigator.LuckyNavigatorModelBuilder
 import com.luckyframework.idea.navigator.LuckyNavigatorPath
 import com.luckyframework.idea.navigator.LuckyRichLineRenderer
+import com.luckyframework.idea.navigator.visibleCommentText
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
+import com.luckyframework.idea.ui.FilterSummaryChip
+import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
@@ -67,8 +72,6 @@ import javax.swing.ListCellRenderer
 import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
 import javax.swing.TransferHandler.TransferSupport
-import javax.swing.event.DocumentEvent
-import javax.swing.event.DocumentListener
 import javax.swing.event.TreeExpansionEvent
 import javax.swing.event.TreeExpansionListener
 import javax.swing.tree.DefaultMutableTreeNode
@@ -78,6 +81,15 @@ import javax.swing.tree.TreeSelectionModel
 
 /** 收藏树右键菜单的动作位置；平台要求唯一，避免日志输出来源告警。 */
 private const val FAVORITES_POPUP_PLACE = "LuckyFavoritesTreePopup"
+
+/** 过滤按钮未激活时的悬停提示。 */
+private const val FILTER_INACTIVE_TOOLTIP = "Filter Folders by Color and Icon"
+
+/** 过滤按钮激活时的悬停提示。 */
+private const val FILTER_ACTIVE_TOOLTIP = "Filter Folders (Active)"
+
+/** 过滤激活时漏斗图标右下角的小圆点颜色：深色主题浅灰、浅色主题深灰。 */
+private val FILTER_ACTIVE_DOT_COLOR = JBColor(0x6C707E, 0xD1D3D9)
 
 /**
  * 树内拖动使用本地对象 flavor，避免把外部拖入的文本当成收藏项。
@@ -192,11 +204,20 @@ internal class LuckyFavoritesPanel(
      */
     private data class ItemRowSlots(val chipWidth: Int, val iconWidth: Int)
 
-    /** 顶部搜索框：默认收起，点击放大镜图标后才展开并参与过滤。 */
-    private val searchField = SearchTextField().apply { isVisible = false }
+    /** 顶部搜索框：默认收起，点击放大镜图标后才展开并参与过滤；支持多级搜索条件胶囊。 */
+    private val searchField = TieredSearchField().apply { isVisible = false }
 
-    /** 当前搜索词（已去首尾空白）；空串表示展示全部收藏。 */
+    /** 当前输入框中的搜索词（已去首尾空白）；空串表示输入框没有待固化文本。 */
     private var query = ""
+
+    /** 当前生效的多级搜索条件：已固化胶囊条件在前，输入框中的搜索词在后。 */
+    private var activeQueries: List<String> = emptyList()
+
+    /** 当前生效的文件夹过滤条件（颜色/图标多选）；与搜索条件为 AND 关系。 */
+    private var folderFilter: FavoriteFolderFilter = FavoriteFolderFilter.EMPTY
+
+    /** 文件夹过滤弹窗是否正在展示；弹窗持有焦点时搜索框不因失焦收起。 */
+    private var filterPopupOpen = false
 
     /**
      * 服务可能在平台加载状态时从后台线程通知；重建树统一回到 EDT。
@@ -231,6 +252,54 @@ internal class LuckyFavoritesPanel(
         isEnabled = false
         toolTipText = "Delete Folder or Remove Favorite"
         addActionListener { deleteSelection() }
+    }
+
+    /**
+     * 过滤图标：位于搜索输入框最右侧，点击后按文件夹颜色与图标筛选收藏树。
+     *
+     * 图标自绘并上下居中放置：激活时不绘制底色，只在漏斗图标右下角叠加一个
+     * 浅灰小圆点，提示当前已有过滤条件。
+     */
+    private val filterButton = object : JButton() {
+        init {
+            isBorderPainted = false
+            isContentAreaFilled = false
+            isFocusPainted = false
+            isOpaque = false
+            margin = JBUI.insets(0)
+            border = JBUI.Borders.empty()
+            // 宽度略大于 16px 图标，为右下角小圆点留出溢出空间
+            preferredSize = JBUI.size(18, 20)
+            toolTipText = FILTER_INACTIVE_TOOLTIP
+            addActionListener { showFilterPopup() }
+        }
+
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(
+                    RenderingHints.KEY_ANTIALIASING,
+                    RenderingHints.VALUE_ANTIALIAS_ON
+                )
+                val icon = AllIcons.General.Filter
+                val iconX = (width - icon.iconWidth) / 2
+                val iconY = (height - icon.iconHeight) / 2
+                icon.paintIcon(this, g2, iconX, iconY)
+                if (folderFilter.isActive) {
+                    val dot = JBUI.scale(5)
+                    val overlap = JBUI.scale(1)
+                    g2.color = FILTER_ACTIVE_DOT_COLOR
+                    g2.fillOval(
+                        iconX + icon.iconWidth - dot + overlap,
+                        iconY + icon.iconHeight - dot + overlap,
+                        dot,
+                        dot
+                    )
+                }
+            } finally {
+                g2.dispose()
+            }
+        }
     }
 
     /** 放大镜：点击后才展开搜索框，默认不占用工具栏宽度。 */
@@ -299,6 +368,8 @@ internal class LuckyFavoritesPanel(
             "Search favorites by name, comment, tag, or folder color/icon"
         searchField.toolTipText =
             "Filter favorites by API/component/folder name, comment, tag, folder color, or icon"
+        // 过滤按钮固定在搜索输入框最右侧；搜索框收起时随之隐藏
+        searchField.setTrailingComponent(filterButton)
         // Esc 直接收回放大镜图标并清空过滤
         searchField.textEditor.addKeyListener(
             object : KeyAdapter() {
@@ -309,25 +380,24 @@ internal class LuckyFavoritesPanel(
                 }
             }
         )
-        // 空搜索框失焦时收回成图标；输入了搜索词则保持展开，过滤结果继续可见
+        // 空搜索框失焦时收回成图标；输入了搜索词、已有搜索条件、已有文件夹过滤
+        // 或正在操作过滤弹窗/输入框内控件时保持展开，过滤结果继续可见
         searchField.textEditor.addFocusListener(
             object : FocusAdapter() {
                 override fun focusLost(event: FocusEvent) {
-                    if (query.isEmpty()) {
+                    val next = event.oppositeComponent
+                    val insideSearch = next != null &&
+                        SwingUtilities.isDescendingFrom(next, searchField)
+                    if (searchField.queries.isEmpty() && !folderFilter.isActive &&
+                        !filterPopupOpen && !insideSearch
+                    ) {
                         collapseSearch()
                     }
                 }
             }
         )
-        searchField.addDocumentListener(
-            object : DocumentListener {
-                override fun insertUpdate(event: DocumentEvent) = updateQuery()
-
-                override fun removeUpdate(event: DocumentEvent) = updateQuery()
-
-                override fun changedUpdate(event: DocumentEvent) = Unit
-            }
-        )
+        searchField.addSearchListener { updateQuery() }
+        refreshFilterChips()
         // 拖动只做移动：收藏夹可拖入其它收藏夹，接口可拖入收藏夹/调整位置
         // 支持 Ctrl/Shift 多选，选中多项后一次拖动整组移动
         tree.selectionModel.selectionMode = TreeSelectionModel.DISCONTIGUOUS_TREE_SELECTION
@@ -377,10 +447,16 @@ internal class LuckyFavoritesPanel(
 
     /** 新增收藏后定位到对应收藏夹/接口，给用户明确的落点。 */
     fun revealItem(folderId: String, itemKey: String?) {
-        // 先清搜索词再整体刷新：新增/移动的目标行不能被当前过滤隐藏
-        if (query.isNotEmpty()) {
+        // 先清搜索词、已固化条件与文件夹过滤再整体刷新：新增/移动的目标行不能被隐藏
+        if (searchField.queries.isNotEmpty() || searchField.text.isNotEmpty()) {
             query = ""
-            searchField.text = ""
+            activeQueries = emptyList()
+            searchField.clearAll()
+        }
+        if (folderFilter.isActive) {
+            folderFilter = FavoriteFolderFilter.EMPTY
+            refreshFilterButton()
+            refreshFilterChips()
         }
         reload()
         val folderNode = allFolderNodes().firstOrNull {
@@ -439,23 +515,25 @@ internal class LuckyFavoritesPanel(
         refreshTree()
     }
 
-    /** 搜索词变化：按当前查询重建树；已解析的组件详情直接复用。 */
+    /** 搜索词或已固化条件变化：按当前查询重建树；已解析的组件详情直接复用。 */
     private fun updateQuery() {
         if (disposed) {
             return
         }
         val next = searchField.text.trim()
-        if (next == query) {
+        val nextQueries = searchField.queries
+        if (next == query && nextQueries == activeQueries) {
             return
         }
         query = next
+        activeQueries = nextQueries
         refreshTree()
     }
 
     /**
      * 重建收藏树并补齐导航详情。
      *
-     * 数据变化（[reload]）会先清空解析结果；搜索词变化保留已解析结果，
+     * 数据变化（[reload]）会先清空解析结果；搜索词或过滤变化保留已解析结果，
      * 只对尚未解析的类发起解析：搜索态解析整个收藏夹（注释匹配需要），
      * 无搜索时解析当前可见行。
      */
@@ -469,12 +547,15 @@ internal class LuckyFavoritesPanel(
     }
 
     /**
-     * 按当前搜索词重建树。
+     * 按当前搜索词与文件夹过滤条件重建树。
      *
      * 文件夹自身命中（名称、颜色、图标）时展示整个文件夹；接口命中（名称、
-     * 组件名、路径、签名、标签或注释）时只保留命中的接口，并保留其祖先收藏夹。
-     * 搜索态展开全部收藏夹，命中的接口立即可见；命中组件内部方法的组件
-     * 收藏行也自动展开，与导航栏一致。
+     * 组件名、路径、签名、标签或注释预览）时只保留命中的接口，并保留其祖先
+     * 收藏夹。多级搜索时祖先收藏夹消费命中的条件，剩余条件继续向下传递；
+     * 搜索态展开全部收藏夹，仍有剩余条件需要由组件方法满足时只展示命中的
+     * 方法并自动展开组件行，与导航栏一致。文件夹过滤条件与搜索为 AND 关系：
+     * 只有命中过滤的文件夹展示收藏项，未命中但有可见后代的文件夹仅作为路径
+     * 节点保留；过滤激活时展开全部收藏夹。
      */
     private fun rebuildTree() {
         val selected = selectedKey()
@@ -492,25 +573,28 @@ internal class LuckyFavoritesPanel(
                     }
                 }
                 if (!matched) {
-                    root.add(DefaultMutableTreeNode(MessageNode("No favorites match \"$query\"")))
+                    root.add(DefaultMutableTreeNode(MessageNode(noMatchMessage())))
                 }
             }
             model.reload()
             allFolderNodes().forEach { node ->
                 val folder = (node.userObject as? FolderNode)?.folder ?: return@forEach
-                // 搜索时展开全部收藏夹；重建期间的展开不写回持久化状态
-                if ((query.isNotEmpty() || folder.expanded) && node.childCount > 0) {
+                // 搜索或过滤时展开全部收藏夹；重建期间的展开不写回持久化状态
+                if ((activeQueries.isNotEmpty() || folderFilter.isActive || folder.expanded) &&
+                    node.childCount > 0
+                ) {
                     tree.expandPath(TreePath(node.path))
                 }
             }
             // 组件内部方法命中时自动展开组件行；命中原因（方法名/注释）因此可见。
             // 展开发生在重建期间，不会记录为用户手动展开状态
-            if (query.isNotEmpty()) {
-                forEachItemNode { node, data ->
-                    val details = resolvedClasses[data.item.className] ?: return@forEachItemNode
-                    if (data.item.isComponent && FavoriteSearch.matchesComponentMethod(details, query)) {
-                        tree.expandPath(TreePath(node.path))
-                    }
+            forEachItemNode { node, data ->
+                if (!data.item.isComponent || data.searchQueries.isEmpty()) {
+                    return@forEachItemNode
+                }
+                val details = resolvedClasses[data.item.className] ?: return@forEachItemNode
+                if (FavoriteSearch.shouldExpandComponent(data.item, details, data.searchQueries)) {
+                    tree.expandPath(TreePath(node.path))
                 }
             }
             restoreSelection(selected)
@@ -519,28 +603,49 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /** 没有任何可见收藏夹时的提示文案：区分搜索、过滤与组合条件。 */
+    private fun noMatchMessage(): String = when {
+        activeQueries.isNotEmpty() && folderFilter.isActive ->
+            "No favorites match the current search and filter"
+        activeQueries.isNotEmpty() ->
+            "No favorites match \"${activeQueries.joinToString(" ")}\""
+        else -> "No folders match the filter"
+    }
+
     /**
      * 添加一个收藏夹节点，返回该收藏夹是否有可见内容。
      *
-     * 文件夹自身命中后整棵子树原样展示；否则只保留命中的子收藏夹与接口。
+     * [remaining] 是还需要在子树中满足的搜索条件：收藏夹自身命中的条件先被
+     * 消费，剩余条件继续交给子收藏夹或收藏项；没有剩余条件时整棵子树原样展示。
+     * 过滤条件与搜索为 AND 关系：仅当收藏夹自身命中过滤时才展示其收藏项，
+     * 未命中过滤的收藏夹只有在后代可见时作为路径节点保留。
      */
     private fun addFilteredFolderNode(
         parent: DefaultMutableTreeNode,
         folder: LuckyFavoriteFolder,
-        includeAll: Boolean = false
+        remaining: List<String> = activeQueries
     ): Boolean {
-        val selfMatched = includeAll || FavoriteSearch.matchesFolder(folder, query)
+        val rest = FavoriteSearch.remainingConditions(remaining, FavoriteSearch.folderTexts(folder))
         val folderNode = DefaultMutableTreeNode(FolderNode(folder))
         folder.folders.forEach { child ->
-            addFilteredFolderNode(folderNode, child, selfMatched)
+            addFilteredFolderNode(folderNode, child, rest)
         }
-        folder.items.forEach { item ->
-            if (selfMatched || FavoriteSearch.matchesItem(item, resolvedClasses[item.className], query)) {
-                folderNode.add(newItemNode(folder.id, item))
+        val selfMatches = folderFilter.matches(folder)
+        if (selfMatches) {
+            folder.items.forEach { item ->
+                if (FavoriteSearch.matchesItem(item, resolvedClasses[item.className], rest)) {
+                    folderNode.add(newItemNode(folder.id, item, rest))
+                }
             }
         }
-        // 文件夹自身命中时即使为空也保留，便于直接看到并编辑该收藏夹
-        if (selfMatched || folderNode.childCount > 0) {
+        // 自身命中过滤且条件已全部满足时即使为空也保留，便于直接看到并编辑该收藏夹；
+        // 自身未命中过滤的收藏夹仅在有可见后代时作为路径节点保留
+        val visible = if (selfMatches) {
+            rest.isEmpty() || folderNode.childCount > 0
+        } else {
+            folderNode.childCount > 0
+        }
+        if (visible) {
             parent.add(folderNode)
             return true
         }
@@ -548,8 +653,12 @@ internal class LuckyFavoritesPanel(
     }
 
     /** 收藏项节点；组件收藏先放方法加载占位，展开时再填充。 */
-    private fun newItemNode(folderId: String, item: LuckyFavoriteItem): DefaultMutableTreeNode {
-        val itemNode = DefaultMutableTreeNode(ItemNode(folderId, item))
+    private fun newItemNode(
+        folderId: String,
+        item: LuckyFavoriteItem,
+        searchQueries: List<String>
+    ): DefaultMutableTreeNode {
+        val itemNode = DefaultMutableTreeNode(ItemNode(folderId, item, searchQueries))
         if (item.isComponent) {
             itemNode.add(DefaultMutableTreeNode(MethodsLoadingNode))
         }
@@ -682,19 +791,28 @@ internal class LuckyFavoritesPanel(
             }
             return
         }
-        val methods = resolvedClasses[data.item.className]?.methods.orEmpty()
+        val details = resolvedClasses[data.item.className]
+        val allMethods = details?.methods.orEmpty()
+        // 搜索态下只保留同时覆盖剩余条件的方法；条件已全部被祖先或组件行
+        // 消费时展示完整方法清单
+        val methods = if (data.searchQueries.isEmpty()) {
+            allMethods
+        } else {
+            FavoriteSearch.matchedComponentMethods(data.item, details, data.searchQueries)
+        }
         val expanded = tree.isExpanded(TreePath(node.path))
         node.removeAllChildren()
-        if (methods.isEmpty()) {
-            node.add(DefaultMutableTreeNode(MessageNode("No APIs found")))
-        } else {
-            methods.forEach { method ->
+        when {
+            methods.isNotEmpty() -> methods.forEach { method ->
                 node.add(
                     DefaultMutableTreeNode(
                         ComponentMethodNode(method.api, methodFavorite(method, data.item))
                     )
                 )
             }
+
+            allMethods.isEmpty() -> node.add(DefaultMutableTreeNode(MessageNode("No APIs found")))
+            else -> node.add(DefaultMutableTreeNode(MessageNode("No matching APIs")))
         }
         model.nodeStructureChanged(node)
         // 填充期间用户折叠了行时不强行重新展开
@@ -717,7 +835,7 @@ internal class LuckyFavoritesPanel(
         val pending = LinkedHashSet<String>()
         // 搜索需要匹配注释：解析收藏夹里的全部类，而不只是过滤后可见的行；
         // 无搜索时按当前树解析，被隐藏的类等真正展示时再解析
-        val items = if (query.isEmpty()) {
+        val items = if (activeQueries.isEmpty()) {
             val visible = ArrayList<LuckyFavoriteItem>()
             forEachItemNode { _, data -> visible += data.item }
             visible
@@ -753,7 +871,7 @@ internal class LuckyFavoritesPanel(
             details.forEach { (className, detail) -> resolvedClasses[className] = detail }
             // 注释只能从导航详情里读到：搜索态下解析完成要重新过滤一次，
             // 只有注释命中的收藏项才会出现（此时候选集已全部解析过，不会循环）
-            if (query.isNotEmpty() && !disposed) {
+            if (activeQueries.isNotEmpty() && !disposed) {
                 refreshTree()
             } else {
                 applyResolvedRows()
@@ -920,10 +1038,10 @@ internal class LuckyFavoritesPanel(
     }
 
     /**
-     * 工具栏按钮跟随选中行：
+     * 工具栏按钮跟随选区：
      *
      * - 加号：选中收藏夹时在该文件夹内新建子收藏夹，否则建在根级；
-     * - 减号：选中收藏夹可删除，选中接口/组件收藏可移除，其它行不可用。
+     * - 减号：选区里有收藏夹或收藏项时可用（多选时批量删除/移除），其它行不可用。
      */
     private fun syncToolbarState() {
         val data = selectedData()
@@ -932,12 +1050,117 @@ internal class LuckyFavoritesPanel(
         } else {
             "New Folder"
         }
-        deleteButton.isEnabled = data is FolderNode || data is ItemNode
-        deleteButton.toolTipText = when (data) {
-            is FolderNode -> "Delete Folder"
-            is ItemNode -> if (data.item.isComponent) "Remove Component" else "Remove API"
-            else -> "Delete Folder or Remove Favorite"
+        val removals = selectedRemovals()
+        deleteButton.isEnabled = !removals.isEmpty
+        deleteButton.toolTipText = deleteTooltip(removals)
+    }
+
+    /** - 按钮悬停说明：单选沿用具体文案，多选汇总收藏夹与收藏项数量。 */
+    private fun deleteTooltip(removals: RemovalSelection): String {
+        val folders = removals.folders
+        val items = removals.items
+        if (folders.isEmpty() && items.isEmpty()) {
+            return "Delete Folder or Remove Favorite"
         }
+        if (folders.size + items.size == 1) {
+            if (folders.size == 1) {
+                return "Delete Folder"
+            }
+            return if (items.single().item.isComponent) "Remove Component" else "Remove API"
+        }
+        val parts = ArrayList<String>(2)
+        if (folders.isNotEmpty()) {
+            parts += "Delete ${folders.size} Folder${pluralSuffix(folders.size)}"
+        }
+        if (items.isNotEmpty()) {
+            parts += "Remove ${items.size} Favorite${pluralSuffix(items.size)}"
+        }
+        return parts.joinToString(" and ")
+    }
+
+    private fun pluralSuffix(count: Int): String = if (count == 1) "" else "s"
+
+    /** 文件夹过滤条件变化：同步按钮、输入框过滤胶囊并按当前搜索与过滤重建树。 */
+    private fun updateFolderFilter(next: FavoriteFolderFilter) {
+        if (disposed || next == folderFilter) {
+            return
+        }
+        folderFilter = next
+        refreshFilterButton()
+        refreshFilterChips()
+        refreshTree()
+    }
+
+    /** 过滤按钮的悬停提示与激活高亮跟随当前过滤条件。 */
+    private fun refreshFilterButton() {
+        filterButton.toolTipText =
+            if (folderFilter.isActive) FILTER_ACTIVE_TOOLTIP else FILTER_INACTIVE_TOOLTIP
+        filterButton.repaint()
+    }
+
+    /**
+     * 在搜索输入框内显示过滤条件摘要胶囊。
+     *
+     * 颜色与图标各自成囊：颜色胶囊按选择顺序绘制小色点，图标胶囊绘制文件夹
+     * 图标摘要；胶囊右侧的关闭按钮只清空对应维度。两个维度都未选时不显示胶囊。
+     */
+    private fun refreshFilterChips() {
+        val colors = folderFilter.selectedColors
+        val icons = folderFilter.selectedIcons
+        val chips = ArrayList<JComponent>(2)
+        if (colors.isNotEmpty()) {
+            val labels = FavoriteFolderFilterOptions.colors(service.folders())
+                .associate { it.key to it.label }
+            val tooltip = "Colors: " + colors.joinToString(", ") { key ->
+                labels[key] ?: if (key == FavoriteFolderFilter.DEFAULT_COLOR) "Default" else key
+            }
+            chips += FilterSummaryChip(
+                icon = favoriteFilterColorSummaryIcon(colors),
+                tooltip = tooltip,
+                removeTooltip = "Clear Color Filter",
+                onRemove = { updateFolderFilter(folderFilter.clearColors()) },
+                onEdit = { showFilterPopup() }
+            )
+        }
+        if (icons.isNotEmpty()) {
+            val labels = FavoriteFolderIcons.options.toMap()
+            val tooltip = "Icons: " + icons.joinToString(", ") { key -> labels[key] ?: key }
+            chips += FilterSummaryChip(
+                icon = favoriteFilterIconSummaryIcon(icons),
+                tooltip = tooltip,
+                removeTooltip = "Clear Icon Filter",
+                onRemove = { updateFolderFilter(folderFilter.clearIcons()) },
+                onEdit = { showFilterPopup() }
+            )
+        }
+        searchField.setFilterChips(chips)
+    }
+
+    /** 点击过滤图标：弹出按文件夹颜色与图标多选的过滤面板。 */
+    private fun showFilterPopup() {
+        if (disposed) {
+            return
+        }
+        filterPopupOpen = true
+        val content = FavoriteFolderFilterContent(
+            folders = service.folders(),
+            initial = folderFilter,
+            onChange = { next -> updateFolderFilter(next) }
+        )
+        val popup = JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(content.component, content.component)
+            .setTitle("Filter Folders")
+            .setRequestFocus(true)
+            .setCancelOnClickOutside(true)
+            .setResizable(false)
+            .setMovable(false)
+            .addListener(object : JBPopupListener {
+                override fun onClosed(event: LightweightWindowEvent) {
+                    filterPopupOpen = false
+                }
+            })
+            .createPopup()
+        popup.showUnderneathOf(searchField)
     }
 
     /** 点击放大镜：隐藏图标、展开输入框并聚焦。 */
@@ -954,12 +1177,18 @@ internal class LuckyFavoritesPanel(
         SwingUtilities.invokeLater { if (!disposed) searchField.requestFocusInWindow() }
     }
 
-    /** 收起搜索：清空搜索词并恢复成放大镜图标。 */
+    /** 收起搜索：清空搜索词与文件夹过滤条件，并恢复成放大镜图标。 */
     private fun collapseSearch() {
         if (!searchField.isVisible) {
             return
         }
-        searchField.text = ""
+        searchField.clearAll()
+        if (folderFilter.isActive) {
+            folderFilter = FavoriteFolderFilter.EMPTY
+            refreshFilterButton()
+            refreshFilterChips()
+            refreshTree()
+        }
         searchField.isVisible = false
         searchButton.isVisible = true
         iconBar.revalidate()
@@ -1245,11 +1474,137 @@ internal class LuckyFavoritesPanel(
         }
     }
 
+    /** 当前选区内所有节点（多选时包含全部选中的行）。 */
+    private fun selectedNodes(): List<DefaultMutableTreeNode> =
+        tree.selectionPaths.orEmpty()
+            .mapNotNull { it.lastPathComponent as? DefaultMutableTreeNode }
+
+    /**
+     * 收集当前选区里可移除的目标。
+     *
+     * 收藏夹只保留外层（同时选中父收藏夹与子收藏夹时，子收藏夹随父一起删除）；
+     * 位于选中收藏夹内的收藏项随收藏夹一起删除，不重复计入。组件展开出的方法行
+     * 与提示行不参与移除。
+     */
+    private fun selectedRemovals(): RemovalSelection {
+        val nodes = selectedNodes()
+        if (nodes.isEmpty()) {
+            return RemovalSelection(emptyList(), emptyList())
+        }
+        val folderNodes = nodes.filter { it.userObject is FolderNode }
+        val outerIds = outerFolderIds(nodes).toSet()
+        val folders = folderNodes
+            .mapNotNull { (it.userObject as? FolderNode)?.folder }
+            .filter { it.id in outerIds }
+        val items = nodes.mapNotNull { node ->
+            val data = node.userObject as? ItemNode ?: return@mapNotNull null
+            if (isInsideAnyFolder(node, folderNodes)) null else data
+        }.distinctBy { it.folderId to it.item.key }
+        return RemovalSelection(folders, items)
+    }
+
+    /** [node] 的祖先里是否有当前选中的收藏夹行。 */
+    private fun isInsideAnyFolder(
+        node: DefaultMutableTreeNode,
+        folderNodes: List<DefaultMutableTreeNode>
+    ): Boolean {
+        var parent = node.parent as? DefaultMutableTreeNode
+        while (parent != null) {
+            if (folderNodes.any { it === parent }) {
+                return true
+            }
+            parent = parent.parent as? DefaultMutableTreeNode
+        }
+        return false
+    }
+
     private fun deleteSelection() {
-        when (val data = selectedData()) {
-            is FolderNode -> deleteFolder(data.folder)
-            is ItemNode -> service.removeItem(data.folderId, data.item.key)
-            else -> Unit
+        deleteSelection(::confirmDeletion)
+    }
+
+    /**
+     * 移除选区内的可移除目标。
+     *
+     * 收藏夹连同其中的子收藏夹/收藏项一起删除，需要确认；收藏项直接移除。
+     * 多选时批量处理：收藏夹与收藏项分别一次写回，不逐条重建收藏树。
+     */
+    private fun deleteSelection(confirm: (String, String) -> Boolean) {
+        val selection = selectedRemovals()
+        if (selection.isEmpty) {
+            return
+        }
+        if (selection.folders.isNotEmpty()) {
+            val title = if (selection.folders.size == 1 && selection.items.isEmpty()) {
+                "Delete Favorite Folder"
+            } else {
+                "Delete Favorites"
+            }
+            if (!confirm(deletionMessage(selection), title)) {
+                return
+            }
+        }
+        if (selection.folders.isNotEmpty()) {
+            service.deleteFolders(selection.folders.map { it.id })
+        }
+        if (selection.items.isNotEmpty()) {
+            service.removeItems(
+                selection.items.map { FavoriteItemRef(it.folderId, it.item.key) }
+            )
+        }
+    }
+
+    private fun confirmDeletion(message: String, title: String): Boolean =
+        Messages.showYesNoDialog(project, message, title, Messages.getWarningIcon()) == Messages.YES
+
+    /** 删除确认框正文：汇总选中收藏夹及其内容，以及另外移除的收藏项。 */
+    private fun deletionMessage(selection: RemovalSelection): String = buildString {
+        val folders = selection.folders
+        if (folders.size == 1) {
+            append("Delete folder \"${folders.single().name}\"")
+            appendContentDetails(folders, "its")
+        } else {
+            append("Delete ${folders.size} folders")
+            appendContentDetails(folders, "their")
+        }
+        if (selection.items.isNotEmpty()) {
+            append(" and remove ${selection.items.size} favorite(s) from other folders")
+        }
+        append("?")
+    }
+
+    /** 追加收藏夹包含的收藏项/子收藏夹数量；没有内容时不追加。 */
+    private fun StringBuilder.appendContentDetails(
+        folders: List<LuckyFavoriteFolder>,
+        possessive: String
+    ) {
+        val items = folders.sumOf { totalItems(it) }
+        val subfolders = folders.sumOf { totalFolders(it) }
+        val details = ArrayList<String>()
+        if (items > 0) {
+            details += "$items favorite(s)"
+        }
+        if (subfolders > 0) {
+            details += "$subfolders subfolder(s)"
+        }
+        if (details.isNotEmpty()) {
+            append(" and ").append(possessive).append(" ").append(details.joinToString(" and "))
+        }
+    }
+
+    /** 右键菜单移除入口文案：单选沿用原有文案，多选汇总选区类型与数量。 */
+    private fun removalMenuLabel(removals: RemovalSelection): String {
+        val folders = removals.folders
+        val items = removals.items
+        if (folders.isEmpty() && items.isEmpty()) {
+            return "Delete Folder or Remove Favorite"
+        }
+        return when {
+            folders.size == 1 && items.isEmpty() -> "Delete Folder"
+            folders.isEmpty() && items.size == 1 -> "Remove from Favorites"
+            items.isEmpty() -> "Delete ${folders.size} Folders"
+            folders.isEmpty() -> "Remove ${items.size} Favorites"
+            else -> "Delete ${folders.size} Folder${pluralSuffix(folders.size)} " +
+                "and Remove ${items.size} Favorite${pluralSuffix(items.size)}"
         }
     }
 
@@ -1264,7 +1619,12 @@ internal class LuckyFavoritesPanel(
             showEmptyMenu(event.x, event.y)
             return
         }
-        tree.selectionPath = TreePath(node.path)
+        // 右键点在已选中的行上时保留多选，移除/删除作用于整个选区；
+        // 点在未选中的行上则回到单选该行
+        val path = TreePath(node.path)
+        if (!tree.selectionModel.isPathSelected(path)) {
+            tree.selectionPath = path
+        }
         when (val data = node.userObject) {
             is FolderNode -> showFolderMenu(data.folder, event.x, event.y)
             is ItemNode -> showItemMenu(data, event.x, event.y)
@@ -1292,7 +1652,10 @@ internal class LuckyFavoritesPanel(
         group.add(Separator.getInstance())
         group.add(folderMoveGroup(folder))
         group.add(Separator.getInstance())
-        group.add(platformAction("Delete Folder", AllIcons.Actions.GC) { deleteFolder(folder) })
+        val removals = selectedRemovals()
+        group.add(
+            platformAction(removalMenuLabel(removals), AllIcons.Actions.GC) { deleteSelection() }
+        )
         showPopup(group, x, y)
     }
 
@@ -1308,9 +1671,10 @@ internal class LuckyFavoritesPanel(
         group.add(platformAction("Jump to Source", AllIcons.General.Locate) { onJumpToSource(node.item) })
         group.add(Separator.getInstance())
         group.add(moveGroup(node))
+        val removals = selectedRemovals()
         group.add(
-            platformAction("Remove from Favorites", AllIcons.Actions.GC) {
-                service.removeItem(node.folderId, node.item.key)
+            platformAction(removalMenuLabel(removals), AllIcons.Actions.GC) {
+                deleteSelection()
             }
         )
         showPopup(group, x, y)
@@ -1486,31 +1850,6 @@ internal class LuckyFavoritesPanel(
         return trimmed
     }
 
-    private fun deleteFolder(folder: LuckyFavoriteFolder) {
-        val items = totalItems(folder)
-        val subfolders = totalFolders(folder)
-        val message = buildString {
-            append("Delete folder \"${folder.name}\"")
-            val details = ArrayList<String>()
-            if (items > 0) {
-                details += "$items favorite(s)"
-            }
-            if (subfolders > 0) {
-                details += "$subfolders subfolder(s)"
-            }
-            if (details.isNotEmpty()) {
-                append(" and its ").append(details.joinToString(" and "))
-            }
-            append("?")
-        }
-        if (Messages.showYesNoDialog(project, message, "Delete Favorite Folder", Messages.getWarningIcon()) !=
-            Messages.YES
-        ) {
-            return
-        }
-        service.deleteFolder(folder.id)
-    }
-
     private fun totalItems(folder: LuckyFavoriteFolder): Int =
         folder.items.size + folder.folders.sumOf { totalItems(it) }
 
@@ -1528,7 +1867,7 @@ internal class LuckyFavoritesPanel(
         override val collapsedComments: Set<String> get() = this@LuckyFavoritesPanel.collapsedComments
 
         // 搜索态下名称、路径与注释中的命中片段统一高亮，与导航栏一致
-        override val searchText: String get() = query
+        override val searchTerms: List<String> get() = activeQueries
 
         override fun customizeCellRenderer(
             tree: JTree,
@@ -1744,14 +2083,130 @@ internal class LuckyFavoritesPanel(
         searchField.text = text
     }
 
+    /** 测试用：模拟回车，把输入框当前搜索词固化为筛选胶囊。 */
+    internal fun commitSearchForTest() {
+        searchField.commit()
+    }
+
+    /** 测试用：当前已固化的筛选胶囊条件。 */
+    internal fun searchConditionsForTest(): List<String> = searchField.conditions
+
+    /** 测试用：输入框中直接展示的条件胶囊。 */
+    internal fun visibleSearchConditionsForTest(): List<String> = searchField.visibleConditionsForTest()
+
+    /** 测试用：折叠进 +N 的条件。 */
+    internal fun hiddenSearchConditionsForTest(): List<String> = searchField.hiddenConditionsForTest()
+
+    /** 测试用：模拟点击第 index 个条件胶囊的关闭按钮。 */
+    internal fun removeSearchConditionForTest(index: Int) = searchField.removeCondition(index)
+
+    /** 测试用：模拟双击第 index 个条件胶囊进入编辑态。 */
+    internal fun beginSearchConditionEditForTest(index: Int): Boolean =
+        searchField.doubleClickConditionChipForTest(index)
+
+    /** 测试用：修改正在编辑的条件胶囊文本。 */
+    internal fun setSearchConditionEditorTextForTest(text: String): Boolean =
+        searchField.setConditionEditorTextForTest(text)
+
+    /** 测试用：提交正在编辑的条件胶囊（等价回车/失焦）。 */
+    internal fun commitSearchConditionEditForTest(): Boolean =
+        searchField.commitConditionEditForTest()
+
     /** 测试用：当前是否展示搜索输入框（false 表示工具栏上是放大镜图标）。 */
     internal fun searchExpandedForTest(): Boolean = searchField.isVisible
 
     /** 测试用：模拟点击放大镜展开搜索框。 */
     internal fun expandSearchForTest() = expandSearch()
 
+    /** 测试用：过滤按钮是否位于搜索输入框内部（最右侧）。 */
+    internal fun filterButtonInsideSearchFieldForTest(): Boolean =
+        SwingUtilities.isDescendingFrom(filterButton, searchField)
+
+    /** 测试用：过滤按钮是否仍位于左侧工具栏图标组。 */
+    internal fun filterButtonInToolbarForTest(): Boolean =
+        SwingUtilities.isDescendingFrom(filterButton, iconBar)
+
+    /** 测试用：过滤按钮当前是否实际可见（搜索框收起时隐藏）。 */
+    internal fun filterButtonShownForTest(): Boolean {
+        var current: Component? = filterButton
+        while (current != null) {
+            if (!current.isVisible) {
+                return false
+            }
+            current = current.parent
+        }
+        return true
+    }
+
+    /** 测试用：输入框内过滤条件胶囊的悬停提示（颜色胶囊在前，图标胶囊在后）。 */
+    internal fun folderFilterChipTooltipsForTest(): List<String?> =
+        searchField.filterChipTooltipsForTest()
+
+    /** 测试用：输入框内过滤条件胶囊的关闭按钮。 */
+    internal fun folderFilterChipClearButtonsForTest(): List<JButton> =
+        searchField.filterChipRemoveButtonsForTest()
+
+    /** 测试用：切换一个颜色过滤项；null 表示默认色。 */
+    internal fun toggleFolderFilterColorForTest(color: String?) {
+        updateFolderFilter(folderFilter.toggleColor(color ?: FavoriteFolderFilter.DEFAULT_COLOR))
+    }
+
+    /** 测试用：切换一个图标过滤项；null 表示默认文件夹图标。 */
+    internal fun toggleFolderFilterIconForTest(icon: String?) {
+        updateFolderFilter(folderFilter.toggleIcon(icon))
+    }
+
+    /** 测试用：清空文件夹过滤条件。 */
+    internal fun clearFolderFilterForTest() {
+        updateFolderFilter(FavoriteFolderFilter.EMPTY)
+    }
+
+    /** 测试用：当前文件夹过滤条件。 */
+    internal fun folderFilterForTest(): FavoriteFolderFilter = folderFilter
+
+    /** 测试用：过滤按钮当前是否被激活。 */
+    internal fun folderFilterActiveForTest(): Boolean = folderFilter.isActive
+
+    /** 测试用：过滤按钮的悬停提示文案。 */
+    internal fun folderFilterTooltipForTest(): String? = filterButton.toolTipText
+
+    /** 测试用：构建过滤弹窗内容（与点击过滤图标弹出的内容一致）。 */
+    internal fun filterPopupContentForTest(): FavoriteFolderFilterContent =
+        FavoriteFolderFilterContent(service.folders(), folderFilter, ::updateFolderFilter)
+
     /** 测试用：- 按钮当前是否可用。 */
     internal fun deleteEnabledForTest(): Boolean = deleteButton.isEnabled
+
+    /** 测试用：- 按钮的悬停提示文案。 */
+    internal fun deleteTooltipForTest(): String? = deleteButton.toolTipText
+
+    /** 测试用：按节点 key 设置多选（与 Ctrl/Shift 点击后的选区一致）。 */
+    internal fun selectByKeysForTest(keys: List<String>): Boolean {
+        val paths = ArrayList<TreePath>(keys.size)
+        for (key in keys) {
+            val node = findNode(key) ?: return false
+            paths += TreePath(node.path)
+        }
+        tree.selectionPaths = paths.toTypedArray()
+        return true
+    }
+
+    /** 测试用：当前选区中可移除的收藏夹与收藏项总数（嵌套收藏夹只计外层）。 */
+    internal fun removableCountForTest(): Int {
+        val removals = selectedRemovals()
+        return removals.folders.size + removals.items.size
+    }
+
+    /** 测试用：执行移除；[confirm] 控制删除收藏夹的确认结果，默认确认。 */
+    internal fun deleteSelectionForTest(
+        confirm: Boolean = true,
+        prompt: ((String, String) -> Unit)? = null
+    ) {
+        deleteSelection { message, title ->
+            prompt?.invoke(message, title)
+            confirm
+        }
+    }
 
     /** 测试用：+ 按钮将要创建子收藏夹的父收藏夹名；null 表示落回根级。 */
     internal fun newFolderParentNameForTest(): String? = selectedFolder()?.name
@@ -1801,17 +2256,57 @@ internal class LuckyFavoritesPanel(
         return false
     }
 
+    /** 组件收藏行下已填充的方法名（占位/提示行不计）。 */
+    internal fun componentMethodNamesForTest(folderName: String, itemName: String): List<String> {
+        val itemNode = componentItemNode(folderName, itemName) ?: return emptyList()
+        return (0 until itemNode.childCount).mapNotNull { index ->
+            ((itemNode.getChildAt(index) as? DefaultMutableTreeNode)?.userObject
+                as? ComponentMethodNode)?.api?.name
+        }
+    }
+
+    private fun componentItemNode(folderName: String, itemName: String): DefaultMutableTreeNode? {
+        val folderNode = allFolderNodes().firstOrNull {
+            (it.userObject as? FolderNode)?.folder?.name == folderName
+        } ?: return null
+        for (index in 0 until folderNode.childCount) {
+            val child = folderNode.getChildAt(index) as? DefaultMutableTreeNode ?: continue
+            val data = child.userObject as? ItemNode ?: continue
+            if (!data.item.isComponent) {
+                continue
+            }
+            val name = data.item.componentTitle ?: data.item.className
+            if (name == itemName) {
+                return child
+            }
+        }
+        return null
+    }
+
     private sealed interface FavoriteNode
 
     private class FolderNode(val folder: LuckyFavoriteFolder) : FavoriteNode
 
-    private class ItemNode(val folderId: String, val item: LuckyFavoriteItem) : FavoriteNode {
+    private class ItemNode(
+        val folderId: String,
+        val item: LuckyFavoriteItem,
+        /** 祖先收藏夹消费条件后仍需在组件行自身/方法行满足的搜索条件。 */
+        val searchQueries: List<String> = emptyList()
+    ) : FavoriteNode {
 
         /** 组件收藏解析出的导航节点；解析完成前行内回退到持久化文本。 */
         var component: LuckyComponentNode? = null
 
         /** 接口收藏匹配到的导航方法节点；决定富文本 path、注释与继承标注。 */
         var method: FavoriteComponentMethod? = null
+    }
+
+    /** 当前选区内的可移除目标：收藏夹（嵌套多选只取外层）与收藏项。 */
+    private data class RemovalSelection(
+        val folders: List<LuckyFavoriteFolder>,
+        val items: List<ItemNode>
+    ) {
+        val isEmpty: Boolean get() = folders.isEmpty() && items.isEmpty()
     }
 
     /** 组件收藏展开出的接口方法行；与导航节点同源，[favorite] 用于打开与跳转。 */
@@ -1899,21 +2394,21 @@ private fun allFavoriteItems(folders: List<LuckyFavoriteFolder>): List<LuckyFavo
 /**
  * 收藏夹搜索的匹配规则。
  *
- * 大小写不敏感的包含匹配：收藏夹匹配名称、颜色名/色值、图标名/标识；
- * 收藏项匹配接口名、组件名（标题/全限定名/包名）、请求路径、签名、HTTP
- * 方法、标签，以及导航详情中的组件注释、方法注释与方法路径。组件收藏
- * 还会匹配其内部方法，与导航栏“命中组件保留全部方法”的行为一致。
+ * 大小写不敏感的包含匹配：收藏夹匹配名称、颜色名/色值、图标名/标识；收藏项
+ * 匹配接口名、组件名（标题/全限定名/包名）、请求路径、签名、HTTP 方法、
+ * 标签，以及导航详情中的组件注释预览、方法注释预览与方法路径。
+ *
+ * 多级搜索为 AND 语义：祖先收藏夹消费的条件不再向下传递；组件收藏行与
+ * 内部单个方法的行内可见文本合起来覆盖剩余条件时保留该组件，并且只展示
+ * 命中的方法。注释只匹配行内 50 字预览范围内的文本。
  *
  * 注释只能从导航详情里读到；解析完成前注释不参与命中，解析完成后
  * 收藏页会重新过滤一次。
  */
 internal object FavoriteSearch {
 
-    fun matchesFolder(folder: LuckyFavoriteFolder, query: String): Boolean {
-        val needle = query.trim()
-        if (needle.isEmpty()) {
-            return true
-        }
+    /** 收藏夹自身参与匹配的文本：名称、颜色名/色值、图标名/标识。 */
+    fun folderTexts(folder: LuckyFavoriteFolder): List<String> {
         val texts = ArrayList<String>()
         texts += folder.name
         folder.color?.let { color ->
@@ -1926,18 +2421,11 @@ internal object FavoriteSearch {
             texts += icon
             FavoriteFolderIcons.options.firstOrNull { it.first == icon }?.let { texts += it.second }
         }
-        return texts.any { it.contains(needle, ignoreCase = true) }
+        return texts
     }
 
-    fun matchesItem(
-        item: LuckyFavoriteItem,
-        details: FavoriteComponentDetails?,
-        query: String
-    ): Boolean {
-        val needle = query.trim()
-        if (needle.isEmpty()) {
-            return true
-        }
+    /** 收藏项行自身参与匹配的文本：接口/组件、路径、签名、标签与导航详情里的可见信息。 */
+    fun itemTexts(item: LuckyFavoriteItem, details: FavoriteComponentDetails?): List<String> {
         val texts = ArrayList<String>()
         texts += item.methodName
         texts += item.className
@@ -1951,30 +2439,130 @@ internal object FavoriteSearch {
             texts += component.title
             texts += component.qualifiedName
             component.subtitle?.let(texts::add)
-            component.comment?.text?.let(texts::add)
-            if (item.isComponent) {
-                // 组件收藏按导航栏规则：任一方法命中就保留整个组件
-                details.methods.forEach { texts += apiTexts(it.api) }
-            }
+            component.baseUrl?.text?.let(texts::add)
+            component.comment?.text?.let { texts += visibleCommentText(it) }
         }
         if (!item.isComponent) {
             details?.methodOf(item)?.let { texts += apiTexts(it.api) }
         }
-        return texts.any { it.contains(needle, ignoreCase = true) }
+        return texts
     }
 
-    /** 组件内部是否有方法命中搜索词：名称、请求方法、路径、签名或注释。 */
-    fun matchesComponentMethod(details: FavoriteComponentDetails?, query: String): Boolean {
+    fun matchesFolder(folder: LuckyFavoriteFolder, query: String): Boolean {
         val needle = query.trim()
-        if (needle.isEmpty() || details == null) {
+        if (needle.isEmpty()) {
+            return true
+        }
+        return folderTexts(folder).any { it.contains(needle, ignoreCase = true) }
+    }
+
+    /** 多级搜索：收藏夹需同时命中全部条件。 */
+    fun matchesFolder(folder: LuckyFavoriteFolder, queries: Collection<String>): Boolean =
+        queries.all { matchesFolder(folder, it) }
+
+    fun matchesItem(
+        item: LuckyFavoriteItem,
+        details: FavoriteComponentDetails?,
+        query: String
+    ): Boolean = matchesItem(item, details, listOf(query))
+
+    /** 多级搜索：收藏项需同时命中全部条件；组件收藏要求条件落在行自身或同一个方法上。 */
+    fun matchesItem(
+        item: LuckyFavoriteItem,
+        details: FavoriteComponentDetails?,
+        queries: Collection<String>
+    ): Boolean {
+        val needles = needlesOf(queries)
+        if (needles.isEmpty()) {
+            return true
+        }
+        val ownTexts = itemTexts(item, details)
+        if (matchesNeedles(ownTexts, needles)) {
+            return true
+        }
+        if (!item.isComponent) {
+            return false
+        }
+        val methods = details?.methods ?: return false
+        return methods.any { method -> matchesNeedles(ownTexts + apiTexts(method.api), needles) }
+    }
+
+    /** 组件收藏展开时展示的内部方法：行自身与该方法的可见文本合起来覆盖全部剩余条件。 */
+    fun matchedComponentMethods(
+        item: LuckyFavoriteItem,
+        details: FavoriteComponentDetails?,
+        queries: Collection<String>
+    ): List<FavoriteComponentMethod> {
+        val methods = details?.methods.orEmpty()
+        val needles = needlesOf(queries)
+        if (needles.isEmpty()) {
+            return methods
+        }
+        val ownTexts = itemTexts(item, details)
+        return methods.filter { method ->
+            matchesNeedles(ownTexts + apiTexts(method.api), needles)
+        }
+    }
+
+    /** 组件收藏是否需要因内部方法命中而自动展开：行自身已覆盖全部条件时保持折叠。 */
+    fun shouldExpandComponent(
+        item: LuckyFavoriteItem,
+        details: FavoriteComponentDetails?,
+        queries: Collection<String>
+    ): Boolean {
+        if (!item.isComponent || details == null) {
+            return false
+        }
+        val needles = needlesOf(queries)
+        if (needles.isEmpty()) {
+            return false
+        }
+        val ownTexts = itemTexts(item, details)
+        if (matchesNeedles(ownTexts, needles)) {
             return false
         }
         return details.methods.any { method ->
-            apiTexts(method.api).any { it.contains(needle, ignoreCase = true) }
+            matchesNeedles(ownTexts + apiTexts(method.api), needles)
         }
     }
 
-    /** 方法行展示的全部文本：名称、请求方法、路径、签名、声明类与注释。 */
+    /** 组件内部是否有方法命中搜索词：名称、请求方法、路径、签名或注释预览。 */
+    fun matchesComponentMethod(details: FavoriteComponentDetails?, query: String): Boolean =
+        matchesComponentMethod(details, listOf(query))
+
+    /** 多级搜索：组件内部同一个方法需同时命中全部条件。 */
+    fun matchesComponentMethod(
+        details: FavoriteComponentDetails?,
+        queries: Collection<String>
+    ): Boolean {
+        if (details == null) {
+            return false
+        }
+        val needles = needlesOf(queries)
+        if (needles.isEmpty()) {
+            return false
+        }
+        return details.methods.any { method -> matchesNeedles(apiTexts(method.api), needles) }
+    }
+
+    /**
+     * 从条件列表中移除已被 [texts] 命中的条件：多级搜索下祖先收藏夹满足的
+     * 条件不再向下传递，剩余条件仍须由子收藏夹或收藏项自身满足。
+     */
+    fun remainingConditions(
+        queries: Collection<String>,
+        texts: Collection<String>
+    ): List<String> = queries.map { it.trim() }.filter { needle ->
+        needle.isNotEmpty() && texts.none { it.contains(needle, ignoreCase = true) }
+    }
+
+    private fun needlesOf(queries: Collection<String>): List<String> =
+        queries.map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun matchesNeedles(texts: Collection<String>, needles: Collection<String>): Boolean =
+        needles.all { needle -> texts.any { it.contains(needle, ignoreCase = true) } }
+
+    /** 方法行展示的全部文本：名称、请求方法、路径、签名、声明类与注释预览。 */
     private fun apiTexts(api: LuckyItemNode.Api): List<String> = listOfNotNull(
         api.name,
         api.httpMethod,
@@ -1982,7 +2570,7 @@ internal object FavoriteSearch {
         api.signature,
         api.path?.text,
         api.declaredIn,
-        api.comment?.text
+        api.comment?.text?.let(::visibleCommentText)
     )
 }
 

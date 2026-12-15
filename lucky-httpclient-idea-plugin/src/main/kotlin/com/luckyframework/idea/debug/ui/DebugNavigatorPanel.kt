@@ -1721,7 +1721,11 @@ class DebugNavigatorPanel(
     }
 
     /** Result 正文：只读编辑器（与 Logs 同字体），JSON 带行号、高亮与折叠。 */
-    private val resultView = DebugResultView(project, moduleProvider = { module })
+    private val resultView = DebugResultView(
+        project,
+        moduleProvider = { module },
+        targetProvider = { target }
+    )
 
     /** Result 页：只读结果视图；容器未启动时由执行按钮自动启动，不再单独提示。 */
     private val resultPage = JPanel(BorderLayout()).apply {

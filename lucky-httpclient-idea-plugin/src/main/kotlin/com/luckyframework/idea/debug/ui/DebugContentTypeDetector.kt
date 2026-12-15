@@ -44,6 +44,29 @@ internal object DebugContentTypeDetector {
         return detectPrefixBytes(prefix, prefix.size, truncated)
     }
 
+    /**
+     * 严格 JSON 校验：不接受宽松解析器允许的未加引号字符串、单引号或尾随内容。
+     * 用于区分 `[a, b]` 这类 YAML 流式序列与真正的 JSON 数组。
+     */
+    fun isStrictJson(text: String): Boolean =
+        when (val parsed = parseJsonValue(text, 0, 0)) {
+            is JsonPrefixParse.Complete -> onlyJsonWhitespace(text, parsed.next)
+            JsonPrefixParse.Incomplete -> false
+            JsonPrefixParse.Invalid -> false
+        }
+
+    /**
+     * 严格解码文本内容前缀，复用文本探测的 UTF-8 与控制字节规则；
+     * 内容不是合法文本时返回 null。
+     */
+    fun textPrefixOf(bytes: ByteArray): String? {
+        if (bytes.isEmpty()) {
+            return null
+        }
+        val length = minOf(bytes.size, SNIFF_BYTES)
+        return decodeTextPrefix(bytes, length, truncated = bytes.size > length)
+    }
+
     private fun detectPrefixBytes(
         source: ByteArray,
         length: Int,

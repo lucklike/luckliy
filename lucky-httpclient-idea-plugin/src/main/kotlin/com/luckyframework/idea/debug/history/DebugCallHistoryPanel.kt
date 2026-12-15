@@ -14,7 +14,6 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
-import com.intellij.ui.components.JBTextField
 import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
@@ -22,7 +21,7 @@ import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.ui.DividerGripSplitter
-import java.awt.BasicStroke
+import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -35,9 +34,8 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
+import java.awt.Rectangle
 import java.awt.RenderingHints
-import java.awt.event.FocusAdapter
-import java.awt.event.FocusEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
@@ -53,8 +51,6 @@ import javax.swing.ListSelectionModel
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
-import javax.swing.event.DocumentEvent
-import javax.swing.event.DocumentListener
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.table.TableCellRenderer
@@ -102,8 +98,8 @@ class DebugCallHistoryPanel(
     /** 程序更新选择时抑制「用户选择」状态。 */
     private var updatingSelection = false
 
-    /** 当前过滤词；渲染器据此高亮命中的单元格片段。 */
-    private var activeQuery = ""
+    /** 当前生效的全部搜索条件；渲染器据此高亮命中的单元格片段。 */
+    private var activeQueries: List<String> = emptyList()
 
     /** 鼠标悬停的记录行；分组行与空白区域为 -1。 */
     private var hoveredRow = -1
@@ -130,6 +126,18 @@ class DebugCallHistoryPanel(
 
     /** 悬停行：分组行显示模块与记录数，记录行显示完整调用信息。 */
     private val table = object : JBTable(tableModel) {
+        /**
+         * 分组标题整行绘制。
+         *
+         * JTable 按列裁剪单元格，标题若画在首列会受时间列宽度限制而被省略号截断；
+         * 分组行其余列本身为空，因此在单元格绘制完成后按整行宽度补画标题。
+         */
+        override fun paintComponent(g: Graphics) {
+            val clip = g.clipBounds
+            super.paintComponent(g)
+            paintGroupTitles(g, clip)
+        }
+
         override fun getToolTipText(event: MouseEvent): String? {
             val row = rowAtPoint(event.point).takeIf { it >= 0 } ?: return null
             return when (val item = visibleRows.getOrNull(row)) {
@@ -279,17 +287,15 @@ class DebugCallHistoryPanel(
         addActionListener { clearAllHistory() }
     }
 
-    /** 过滤搜索框：圆角外框内嵌方法过滤胶囊，替代平台搜索框的独立过滤条。 */
-    private val searchField = HistoryFilterField(onClearMethodFilter = ::clearMethodFilter).apply {
+    /** 方法过滤胶囊：从调试标签右键进入时贴在搜索框内，作为前置组件展示。 */
+    private val methodChip = MethodFilterChip(::clearMethodFilter)
+
+    /** 过滤搜索框：圆角外框内嵌方法过滤胶囊与搜索条件胶囊，回车固化当前搜索词。 */
+    private val searchField = TieredSearchField().apply {
         textEditor.emptyText.text = "Filter calls by time, method, status, duration, or arguments"
         toolTipText = "Filter recorded calls"
-        addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(event: DocumentEvent) = onFilterChanged()
-
-            override fun removeUpdate(event: DocumentEvent) = onFilterChanged()
-
-            override fun changedUpdate(event: DocumentEvent) = Unit
-        })
+        setLeadingComponent(methodChip)
+        addSearchListener { onFilterChanged() }
     }
 
     private val toolbar = JPanel(BorderLayout()).apply {
@@ -392,10 +398,8 @@ class DebugCallHistoryPanel(
             return
         }
         methodFilter = filter
-        // 清空搜索词；文档监听自身会触发一次刷新，下面再显式刷新保证过滤胶囊同步
-        if (searchField.text.isNotEmpty()) {
-            searchField.text = ""
-        }
+        // 清空搜索词与已固化的搜索条件；监听自身会触发一次刷新，下面再显式刷新保证过滤胶囊同步
+        searchField.clearAll()
         followNewest = true
         refreshMethodFilterBar()
         refreshFromService()
@@ -414,16 +418,21 @@ class DebugCallHistoryPanel(
 
     /** 同步搜索框内方法过滤胶囊的可见性与文案。 */
     private fun refreshMethodFilterBar() {
-        searchField.setMethodFilter(methodFilter)
+        val filter = methodFilter
+        methodChip.isVisible = filter != null
+        if (filter != null) {
+            methodChip.update(filter)
+        }
+        searchField.refreshLeading()
         toolbar.revalidate()
         toolbar.repaint()
     }
 
     /** 当前生效的方法过滤胶囊文案；未过滤时返回 null。 */
-    internal fun methodFilterLabelForTest(): String? = searchField.methodFilterLabel
+    internal fun methodFilterLabelForTest(): String? = methodChip.filterLabel
 
     /** 模拟点击过滤胶囊上的清除按钮。 */
-    internal fun clearMethodFilterForTest() = searchField.clickMethodFilterClear()
+    internal fun clearMethodFilterForTest() = methodChip.clickClear()
 
     /** 详情区当前是否处于多选对比模式。 */
     internal fun comparingForTest(): Boolean = currentDetailCard == COMPARE_CARD
@@ -459,6 +468,28 @@ class DebugCallHistoryPanel(
         searchField.text = text
     }
 
+    /** 输入框当前搜索词；回车固化后应为空。 */
+    internal fun filterTextForTest(): String = searchField.text
+
+    /** 模拟按回车，把当前输入词固化为搜索条件胶囊。 */
+    internal fun commitFilterForTest() {
+        searchField.commit()
+    }
+
+    /** 当前已固化的搜索条件。 */
+    internal fun filterConditionsForTest(): List<String> = searchField.conditions
+
+    /** 模拟点击第 index 个条件胶囊的关闭按钮。 */
+    internal fun removeFilterConditionForTest(index: Int) = searchField.removeCondition(index)
+
+    /** 输入框中直接展示的条件胶囊。 */
+    internal fun visibleFilterConditionsForTest(): List<String> =
+        searchField.visibleConditionsForTest()
+
+    /** 折叠进 +N 的条件。 */
+    internal fun hiddenFilterConditionsForTest(): List<String> =
+        searchField.hiddenConditionsForTest()
+
     /** 当前列表行结构（模块分组、日期分组与记录），供测试验证分组与折叠。 */
     internal fun rowKindsForTest(): List<String> = visibleRows.map { row ->
         when (row) {
@@ -471,6 +502,14 @@ class DebugCallHistoryPanel(
             is DebugCallHistoryRow.Call -> "call:${row.record.id}"
         }
     }
+
+    /** 分组标题文本；供测试验证模块名、日期与记录数完整展示。 */
+    internal fun groupTitleForTest(row: Int): String? =
+        (visibleRows.getOrNull(row) as? DebugCallHistoryRow.Group)?.let(::groupTitleText)
+
+    /** 指定日期对应的星期胶囊底色；非法日期返回 null。 */
+    internal fun weekdayChipColorForTest(day: String): Color? =
+        DebugCallHistoryGrouping.weekdayIndex(day)?.let(::weekdayChipColor)
 
     /** 模拟点击分组标题（module:xxx / day:xxx:yyyy-MM-dd），切换展开/折叠。 */
     internal fun toggleGroupForTest(key: String) = toggleGroup(key)
@@ -532,19 +571,23 @@ class DebugCallHistoryPanel(
         val all = service.snapshot()
         // 方法过滤先收窄范围，再在范围内按搜索词过滤
         val scoped = methodFilter?.let { filter -> all.filter { filter.matches(it) } } ?: all
-        val query = searchField.text.trim()
-        // 渲染器读取同一过滤词高亮命中片段；先赋值再刷新模型
-        activeQuery = query
+        val queries = searchField.queries
+        // 渲染器读取同一组过滤词高亮命中片段；先赋值再刷新模型
+        activeQueries = queries
         visibleRecords.clear()
-        visibleRecords += if (query.isEmpty()) {
+        visibleRecords += if (queries.isEmpty()) {
             scoped
         } else {
-            scoped.filter { DebugCallHistorySearch.matches(it, query) }
+            scoped.filter { DebugCallHistorySearch.matches(it, queries) }
         }
         // 行结构重建后旧的悬停行号可能指向别的记录，先清除
         hoveredRow = -1
         visibleRows.clear()
-        visibleRows += DebugCallHistoryGrouping.rows(visibleRecords, query, collapsedGroups)
+        visibleRows += DebugCallHistoryGrouping.rows(
+            visibleRecords,
+            queries.joinToString(" "),
+            collapsedGroups
+        )
         // 重建模型可能让表格自行清除选择；该变化不是用户操作，
         // 必须抑制选中监听器对「跟随最新」标记的修改
         updatingSelection = true
@@ -598,7 +641,7 @@ class DebugCallHistoryPanel(
 
     /** 展开/折叠分组；搜索期间分组强制展开，点击不改变折叠状态。 */
     private fun toggleGroup(key: String) {
-        if (searchField.text.isNotBlank()) {
+        if (searchField.queries.isNotEmpty()) {
             return
         }
         if (!collapsedGroups.remove(key)) {
@@ -883,47 +926,164 @@ class DebugCallHistoryPanel(
      */
     private fun highlighted(value: Any?): String = DebugCallHistorySearch.highlight(
         value as? String ?: "",
-        activeQuery,
+        activeQueries,
         if (JBColor.isBright()) MATCH_BACKGROUND_LIGHT else MATCH_BACKGROUND_DARK,
         if (JBColor.isBright()) MATCH_FOREGROUND_LIGHT else MATCH_FOREGROUND_DARK
     )
 
     /**
-     * 分组标题行渲染：第一列画展开/折叠箭头、模块名与记录数，其余列只保留
-     * 分组底色。返回 true 表示已处理，调用方不再走普通记录的高亮逻辑。
+     * 分组标题行底色：标题文字由 [paintGroupTitles] 按整行宽度统一绘制，
+     * 单元格只负责填充分组底色。返回 true 表示已处理，调用方不再走普通记录的高亮逻辑。
      */
-    private fun DefaultTableCellRenderer.renderGroupRow(
-        table: JTable,
-        row: Int,
-        column: Int
-    ): Boolean {
+    private fun DefaultTableCellRenderer.renderGroupRow(row: Int): Boolean {
         val group = visibleRows.getOrNull(row) as? DebugCallHistoryRow.Group ?: return false
-        val firstColumn = column == DebugCallHistorySearch.COLUMN_TIME
-        val dayGroup = group.level == DebugCallHistoryRow.GroupLevel.DAY
         icon = null
-        // 用文本箭头而不是图标：UI 字体自带字形，深浅主题下都清晰，
-        // 也不会改变表格行高或与列宽计算冲突
-        text = if (firstColumn) {
-            buildString {
-                append(if (group.expanded) "▾ " else "▸ ")
-                append(if (dayGroup) group.day else group.moduleName)
-                append(" (").append(group.count).append(')')
-            }
-        } else {
-            ""
-        }
-        horizontalAlignment = SwingConstants.LEFT
+        text = ""
         font = font.deriveFont(Font.BOLD)
         foreground = UIUtil.getLabelForeground()
-        background = if (dayGroup) DAY_GROUP_BACKGROUND else GROUP_BACKGROUND
-        // 模块标题贴左，日期标题缩进一级；记录行再缩进一级（见 DimRenderer）
-        border = JBUI.Borders.empty(
-            0,
-            if (dayGroup) JBUI.scale(24) else JBUI.scale(8),
-            0,
-            JBUI.scale(8)
-        )
+        background = if (group.level == DebugCallHistoryRow.GroupLevel.DAY) {
+            DAY_GROUP_BACKGROUND
+        } else {
+            GROUP_BACKGROUND
+        }
         return true
+    }
+
+    /** 分组标题文本：展开/折叠箭头、星期胶囊（仅日期行）、日期或模块名、记录数。 */
+    private fun groupTitleText(group: DebugCallHistoryRow.Group): String = buildString {
+        append(if (group.expanded) "▾ " else "▸ ")
+        val day = group.day
+        if (group.level == DebugCallHistoryRow.GroupLevel.DAY && day != null) {
+            val weekdayIndex = DebugCallHistoryGrouping.weekdayIndex(day)
+            if (weekdayIndex != null) {
+                append(DebugCallHistoryGrouping.weekdayLabel(weekdayIndex)).append(' ')
+            }
+            append(day).append(' ').append(group.count)
+        } else {
+            append(group.moduleName).append(' ').append(group.count)
+        }
+    }
+
+    /** 星期胶囊底色：周一至周日依次取不同颜色，保证按天可快速区分。 */
+    private fun weekdayChipColor(index: Int): Color =
+        WEEKDAY_CHIP_COLORS.getOrElse(index) { WEEKDAY_CHIP_COLORS.last() }
+
+    /** 绘制胶囊背景与文字，返回胶囊宽度；不改变调用方后续绘制所需的字体与颜色。 */
+    private fun drawGroupPill(
+        g2: Graphics2D,
+        text: String,
+        x: Int,
+        rowRect: Rectangle,
+        font: Font,
+        fm: FontMetrics,
+        background: Color,
+        foreground: Color
+    ): Int {
+        val horizontalPadding = JBUI.scale(5)
+        val width = fm.stringWidth(text) + horizontalPadding * 2
+        val height = fm.height + JBUI.scale(2)
+        val y = rowRect.y + (rowRect.height - height) / 2
+        g2.font = font
+        g2.color = background
+        g2.fillRoundRect(x, y, width, height, height, height)
+        g2.color = foreground
+        val baseline = y + (height - fm.height) / 2 + fm.ascent
+        g2.drawString(text, x + horizontalPadding, baseline)
+        return width
+    }
+
+    /**
+     * 在整行宽度上绘制分组标题，文本不再被首列（时间列）宽度截断。
+     * 日期行左侧依次为星期彩色胶囊（W1-W7）与灰色日期胶囊，记录数改为
+     * 无括号的灰色小胶囊并右对齐到行尾；模块标题贴左、数量同样右对齐；
+     * 记录行再缩进一级（见 [DimRenderer]）。
+     */
+    private fun paintGroupTitles(g: Graphics, clip: Rectangle?) {
+        if (visibleRows.isEmpty()) return
+        val visibleClip = clip ?: Rectangle(0, 0, table.width, table.height)
+        if (visibleClip.isEmpty) return
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(
+                RenderingHints.KEY_TEXT_ANTIALIASING,
+                RenderingHints.VALUE_TEXT_ANTIALIAS_ON
+            )
+            g2.setRenderingHint(
+                RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON
+            )
+            val titleFont = table.font.deriveFont(Font.BOLD)
+            val chipFont = titleFont.deriveFont((titleFont.size2D - 1f).coerceAtLeast(6f))
+            val fm = g2.getFontMetrics(titleFont)
+            val chipFm = g2.getFontMetrics(chipFont)
+            val pillGap = JBUI.scale(6)
+            val countPadding = JBUI.scale(5)
+            val rightPadding = JBUI.scale(8)
+            for (row in visibleRows.indices) {
+                val group = visibleRows[row] as? DebugCallHistoryRow.Group ?: continue
+                val rect = table.getCellRect(row, 0, false)
+                if (!rect.intersects(visibleClip)) continue
+                val left = JBUI.scale(
+                    if (group.level == DebugCallHistoryRow.GroupLevel.DAY) 24 else 8
+                )
+                val baseline = rect.y + (rect.height - fm.height) / 2 + fm.ascent
+                val labelColor = UIUtil.getLabelForeground()
+                var x = rect.x + left
+                g2.font = titleFont
+                g2.color = labelColor
+                val prefix = if (group.expanded) "▾ " else "▸ "
+                g2.drawString(prefix, x, baseline)
+                x += fm.stringWidth(prefix)
+                val day = group.day
+                if (group.level == DebugCallHistoryRow.GroupLevel.DAY && day != null) {
+                    val weekdayIndex = DebugCallHistoryGrouping.weekdayIndex(day)
+                    if (weekdayIndex != null) {
+                        val label = DebugCallHistoryGrouping.weekdayLabel(weekdayIndex)
+                        val background = weekdayChipColor(weekdayIndex)
+                        x += drawGroupPill(
+                            g2,
+                            label,
+                            x,
+                            rect,
+                            chipFont,
+                            chipFm,
+                            background,
+                            DebugCallTagColors.foregroundFor(background)
+                        ) + pillGap
+                    }
+                    drawGroupPill(
+                        g2,
+                        day,
+                        x,
+                        rect,
+                        chipFont,
+                        chipFm,
+                        GROUP_PILL_BACKGROUND,
+                        labelColor
+                    )
+                } else {
+                    g2.font = titleFont
+                    g2.color = labelColor
+                    g2.drawString(group.moduleName, x, baseline)
+                }
+                // 数量不加括号，改为灰色小胶囊并固定贴右对齐
+                val countText = group.count.toString()
+                val countWidth = chipFm.stringWidth(countText) + countPadding * 2
+                val countX = (table.width - rightPadding - countWidth).coerceAtLeast(rect.x)
+                drawGroupPill(
+                    g2,
+                    countText,
+                    countX,
+                    rect,
+                    chipFont,
+                    chipFm,
+                    GROUP_PILL_BACKGROUND,
+                    labelColor
+                )
+            }
+        } finally {
+            g2.dispose()
+        }
     }
 
     /** 时间列：正常前景色；记录行再缩进一级，视觉上明确挂在日期分组下。 */
@@ -937,7 +1097,7 @@ class DebugCallHistoryPanel(
             column: Int
         ): Component {
             super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
-            if (renderGroupRow(table, row, column)) return this
+            if (renderGroupRow(row)) return this
             text = highlighted(value)
             foreground = if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
@@ -1046,7 +1206,7 @@ class DebugCallHistoryPanel(
             column: Int
         ): Component {
             super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
-            if (renderGroupRow(table, row, column)) return this
+            if (renderGroupRow(row)) return this
             text = highlighted(value)
             foreground = if (isSelected) {
                 table.selectionForeground
@@ -1077,7 +1237,7 @@ class DebugCallHistoryPanel(
             column: Int
         ): Component {
             super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
-            if (renderGroupRow(table, row, column)) return this
+            if (renderGroupRow(row)) return this
             val record = (visibleRows.getOrNull(row) as? DebugCallHistoryRow.Call)?.record
             text = durationCellText(record, highlighted(value), table, isSelected)
             horizontalAlignment = SwingConstants.RIGHT
@@ -1140,154 +1300,25 @@ class DebugCallHistoryPanel(
         /** 日期分组标题行底色：比模块分组略浅，形成层级差异。 */
         private val DAY_GROUP_BACKGROUND = JBColor(Color(0xF1F3F6), Color(0x3B3E42))
 
+        /** 日期与记录数胶囊共用的灰色背景，深浅主题均可读。 */
+        private val GROUP_PILL_BACKGROUND = JBColor(Color(0xD9DDE4), Color(0x4C5158))
+
+        /** 周一至周日的星期胶囊底色：每天一个独立色相，深色底保证白字可读。 */
+        private val WEEKDAY_CHIP_COLORS = arrayOf(
+            Color(0xD1453B), // Mon 红
+            Color(0xE07B00), // Tue 橙
+            Color(0xB8860B), // Wed 金
+            Color(0x2C8A46), // Thu 绿
+            Color(0x0E8A8A), // Fri 青
+            Color(0x2F6FBE), // Sat 蓝
+            Color(0x7150A8)  // Sun 紫
+        )
+
         /** 搜索命中片段：浅色主题黄底深字，深色主题暗金底亮字。 */
         private const val MATCH_BACKGROUND_LIGHT = "#FFE58A"
         private const val MATCH_BACKGROUND_DARK = "#5C4A12"
         private const val MATCH_FOREGROUND_LIGHT = "#1F2328"
         private const val MATCH_FOREGROUND_DARK = "#FFE58A"
-    }
-}
-
-/**
- * 历史页过滤输入框：圆角外框内嵌方法过滤胶囊。
- *
- * 平台 [SearchTextField] 无法把自定义组件放进输入框内部，这里用 [JBTextField]
- * 组合出同样的搜索框外观：左侧放大镜，方法胶囊紧随其后，文本框占满剩余宽度。
- * 聚焦时外框改用平台焦点色，与其它输入框的视觉保持一致。
- */
-private class HistoryFilterField(
-    private val onClearMethodFilter: () -> Unit
-) : JPanel(BorderLayout()) {
-
-    /** 文本编辑区；对外暴露占位提示与文档监听。 */
-    val textEditor = JBTextField().apply {
-        columns = 15
-        isOpaque = false
-        border = JBUI.Borders.empty()
-    }
-
-    private val methodChip = MethodFilterChip(onClearMethodFilter)
-
-    /** 文本清空按钮：只有输入了过滤词时才出现，与平台搜索框一致。 */
-    private val clearTextButton = JButton(AllIcons.Actions.Close).apply {
-        toolTipText = "Clear filter"
-        isBorderPainted = false
-        isContentAreaFilled = false
-        isFocusPainted = false
-        isOpaque = false
-        margin = JBUI.insets(0)
-        border = JBUI.Borders.empty()
-        preferredSize = JBUI.size(18, 18)
-        isVisible = false
-        addActionListener { text = "" }
-    }
-
-    init {
-        isOpaque = false
-        border = JBUI.Borders.empty(3, 8, 3, 8)
-        add(createLeadingPanel(), BorderLayout.WEST)
-        add(textEditor, BorderLayout.CENTER)
-        add(clearTextButton, BorderLayout.EAST)
-        textEditor.addFocusListener(object : FocusAdapter() {
-            override fun focusGained(event: FocusEvent) = repaint()
-
-            override fun focusLost(event: FocusEvent) = repaint()
-        })
-        textEditor.document.addDocumentListener(object : DocumentListener {
-            override fun insertUpdate(event: DocumentEvent) = syncClearButton()
-
-            override fun removeUpdate(event: DocumentEvent) = syncClearButton()
-
-            override fun changedUpdate(event: DocumentEvent) = Unit
-        })
-    }
-
-    /** 搜索图标与方法 chip：垂直居中，chip 隐藏时不占额外宽度。 */
-    private fun createLeadingPanel(): JPanel = JPanel(GridBagLayout()).apply {
-        isOpaque = false
-        add(
-            JBLabel(AllIcons.Actions.Search),
-            GridBagConstraints().apply {
-                gridx = 0
-                gridy = 0
-                insets = JBUI.insets(0, 0, 0, 4)
-            }
-        )
-        add(
-            methodChip,
-            GridBagConstraints().apply {
-                gridx = 1
-                gridy = 0
-                insets = JBUI.insets(0)
-            }
-        )
-    }
-
-    /** 文本框内容；接口与平台 [SearchTextField] 的文本属性保持一致。 */
-    var text: String
-        get() = textEditor.text
-        set(value) {
-            textEditor.text = value
-        }
-
-    fun addDocumentListener(listener: DocumentListener) =
-        textEditor.document.addDocumentListener(listener)
-
-    /** 更新内嵌方法 chip；null 表示不再按方法过滤。 */
-    fun setMethodFilter(filter: DebugCallMethodFilter?) {
-        methodChip.isVisible = filter != null
-        if (filter != null) {
-            methodChip.update(filter)
-        }
-        revalidate()
-        repaint()
-    }
-
-    /** chip 当前展示的方法短名；过滤未生效时为 null。 */
-    val methodFilterLabel: String?
-        get() = methodChip.filterLabel
-
-    /** 模拟点击 chip 上的关闭按钮。 */
-    fun clickMethodFilterClear() = methodChip.clickClear()
-
-    private fun syncClearButton() {
-        clearTextButton.isVisible = text.isNotEmpty()
-    }
-
-    /** 圆角外框：输入框底色 + 中性描边，聚焦时描边切成平台焦点色。 */
-    override fun paintComponent(g: Graphics) {
-        if (width <= 0 || height <= 0) return
-        val g2 = g.create() as Graphics2D
-        try {
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            val arc = JBUI.scale(ARC)
-            val focused = textEditor.hasFocus()
-            g2.color = UIUtil.getTextFieldBackground()
-            g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
-            g2.color = if (focused) FOCUS_COLOR else JBColor.border()
-            g2.stroke = BasicStroke(JBUI.scale(if (focused) 2 else 1).toFloat())
-            val inset = JBUI.scale(if (focused) 1 else 0)
-            g2.drawRoundRect(
-                inset,
-                inset,
-                width - 1 - inset * 2,
-                height - 1 - inset * 2,
-                arc,
-                arc
-            )
-        } finally {
-            g2.dispose()
-        }
-    }
-
-    private companion object {
-        /** 外框圆角半径；比胶囊更克制，贴近平台输入框。 */
-        const val ARC = 10
-
-        val FOCUS_COLOR = JBColor.namedColor(
-            "Component.focusColor",
-            JBColor(0x3B82F6, 0x5A9CF8)
-        )
     }
 }
 

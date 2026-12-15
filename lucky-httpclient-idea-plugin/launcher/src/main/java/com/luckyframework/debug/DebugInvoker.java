@@ -45,8 +45,9 @@ final class DebugInvoker {
      * invoke 的执行结果与阶段耗时。
      *
      * elapsedMs 只给出总时间，无法说明一次调用是“方法本身慢”还是
-     * “首次取工厂 bean/创建代理触发了容器初始化”；prepareMs 与 executeMs
-     * 把这两段分开，随响应头回传，历史记录可以分别展示。
+     * “首次取工厂 bean/创建代理触发了容器初始化”或“结果编码耗时”；
+     * prepareMs、executeMs 与 encodeMs 把这三段分开，随响应头回传，
+     * 历史记录可以分别展示。
      */
     static final class InvocationResult {
         final DebugResultEncoder.EncodedResult encoded;
@@ -120,11 +121,12 @@ final class DebugInvoker {
             }
             long encodeStartNs = System.nanoTime();
             DebugResultEncoder.EncodedResult encoded = encoder.encode(method, result, scripted);
+            long encodeEndNs = System.nanoTime();
             return new InvocationResult(
                     encoded,
                     elapsedMs(startNs, prepareEndNs),
                     elapsedMs(prepareEndNs, executeEndNs),
-                    elapsedMs(executeEndNs, encodeStartNs));
+                    elapsedMs(encodeStartNs, encodeEndNs));
         } catch (DebugException e) {
             throw e.withTiming(
                     prepareEndNs < 0L ? elapsedMs(startNs, System.nanoTime()) : elapsedMs(startNs, prepareEndNs),

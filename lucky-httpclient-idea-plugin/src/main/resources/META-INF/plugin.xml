@@ -141,6 +141,8 @@
                                  displayName="Lucky HttpClient"
                                  instance="com.luckyframework.idea.spel.settings.LuckyHttpClientConfigurable"/>
         <postStartupActivity implementation="com.luckyframework.idea.spel.activation.LuckyHttpClientProjectActivity"/>
+        <!-- 收藏成功等轻量操作结果提示：右下角气泡通知，不打断当前页面 -->
+        <notificationGroup id="Lucky.HttpClient.Notifications" displayType="BALLOON"/>
         <!-- 侧边导航栏：模块 → 固定分组 → Lucky 组件 → 接口/函数，双击跳转源码 -->
         <toolWindow id="Lucky"
                     anchor="right"

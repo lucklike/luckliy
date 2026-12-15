@@ -1,6 +1,6 @@
 package com.luckyframework.idea.debug.ui
 
-import com.google.gson.JsonParser
+import java.util.Locale
 
 /** Result 正文支持的文本格式。 */
 internal enum class DebugTextFormat(val label: String) {
@@ -25,11 +25,17 @@ internal object DebugTextFormatDetector {
     /** 内容嗅探上限：超大文本不做完整 JSON 解析/关键字扫描，避免 EDT 卡顿。 */
     private const val MAX_SNIFF_CHARS = 256 * 1024
 
-    private val YAML_KEY = Regex("""^[^\s:#][^:]*:\s*(.*)$""")
-    private val YAML_ITEM = Regex("""^-\s+\S.*$""")
+    /** YAML 映射行：冒号后必须是空白或行尾，避免把 `http://` 误认成 key: value。 */
+    private val YAML_KEY = Regex("""^[^\s:#][^:]*:(?:\s+.*)?$""")
+    private val YAML_ITEM = Regex("""^(?:-\s+\S.*|-\s*)$""")
+
+    /** 多行 Properties 探测只认 `=`，避免把 YAML 的 `key: value` 抢成 Properties。 */
     private val PROPERTIES_ENTRY = Regex("""^[^\s#!][^=]*=.*$""")
+
+    /** 单行 Properties entry：接受 `=`、`:` 与空白分隔，key 后必须有分隔符。 */
+    private val PROPERTIES_SINGLE_LINE_ENTRY = Regex("""^[^\s=:]+(?:\s*[=:]\s*|\s+).*$""")
     private val JAVA_DECL = Regex(
-        """(?m)^\s*(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*(?:class|interface|enum|record)\s+\w+"""
+        """(?m)^\s*(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*(?:class|interface|enum|record)\s+(?!(?:true|false|null)\b)[A-Za-z_$][\w$]*"""
     )
     private val JAVA_UNIT = Regex("""(?m)^\s*(?:package|import)\s+[\w.*]+\s*;""")
     private val SQL_KEYWORD = Regex(
@@ -39,11 +45,22 @@ internal object DebugTextFormatDetector {
         """\b(SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE)\b"""
     )
 
+    /** 非 SELECT/WITH 关键字后的 SQL 结构上下文，避免 `update=true`、`create 1` 等配置内容被当成 SQL。 */
+    private val SQL_INSERT_CONTEXT = Regex("""(?i)^(?:ignore\s+)?into\b""")
+    private val SQL_UPDATE_CONTEXT = Regex("""(?i)\bset\b""")
+    private val SQL_DELETE_CONTEXT = Regex("""(?i)\bfrom\b""")
+    private val SQL_DDL_CONTEXT = Regex(
+        """(?i)\b(?:table|database|schema|index|view|materialized|procedure|function|trigger|sequence|user|role|type|domain|extension|tablespace|unique|temp(?:orary)?)\b"""
+    )
+    private val SQL_MERGE_CONTEXT = Regex("""(?i)\b(?:into|using)\b""")
+    private val SQL_EXPLAIN_CONTEXT = Regex("""(?i)\b(?:select|insert|update|delete|analyze|plan|format)\b""")
+    private val SQL_GRANT_CONTEXT = Regex("""(?i)\b(?:on|to|from|all|usage)\b""")
+
     /**
      * 识别正文格式。
      *
-     * [kind] 为 `json`/`response` 时保留宽松 JSON 识别（截断/带注释的 JSON
-     * 仍按 JSON 展示）；其他 kind 只有在内容能严格解析为 JSON 时才识别。
+     * [kind] 为 `json` 且内容以 `{`/`[` 开头时保留宽松 JSON 识别（截断/带注释的 JSON
+     * 仍按 JSON 展示）；其他 kind 只有在内容能严格解析为 JSON（超长文本按开头兜底）时才识别。
      */
     fun detect(kind: String, body: String, fileExtension: String? = null): DebugTextFormat {
         if (body.isBlank()) {
@@ -88,20 +105,172 @@ internal object DebugTextFormatDetector {
         return DebugTextFormat.TEXT
     }
 
-    private fun extensionFormat(extension: String?): DebugTextFormat? = when (extension?.lowercase()) {
-        "json" -> DebugTextFormat.JSON
-        "xml" -> DebugTextFormat.XML
-        "html", "htm" -> DebugTextFormat.HTML
-        "yml", "yaml" -> DebugTextFormat.YAML
-        "properties", "props" -> DebugTextFormat.PROPERTIES
-        "java" -> DebugTextFormat.JAVA
-        "sql" -> DebugTextFormat.SQL
-        "txt", "text" -> DebugTextFormat.TEXT
-        else -> null
+    /**
+     * 按声明的结构化文本后缀校验内容：单行与多行都接受。
+     *
+     * YAML（`yaml`/`yml`）接受映射（`a: 1`）、列表项（`- item`）、流式序列
+     * （含嵌套与行内注释）、文档标记与缩进续行；Properties（`properties`）接受
+     * `=`/`:`/空白分隔的 entry、`#`/`!` 注释以及反斜杠续行。忽略注释与空行后
+     * 没有有效行（纯注释或空白）时同样返回 true（与空文件保留原名一致）。
+     *
+     * [extension] 只接受规范格式后缀 `yaml`/`yml`/`properties`；properties 别名
+     * （`props`/`ini`/`cfg`/`conf`）在保存命名中按自定义文本后缀直接保留，不经过该判定。
+     */
+    fun looksLikeDeclaredStructuredText(extension: String, text: String): Boolean =
+        when (extension.lowercase(Locale.ROOT)) {
+            "yaml", "yml" -> looksLikeYamlText(text)
+            "properties" -> looksLikePropertiesText(text)
+            else -> false
+        }
+
+    /** 校验 YAML 文本：所有有效行都必须是合法结构、缩进续行或文档标记。 */
+    private fun looksLikeYamlText(text: String): Boolean {
+        var sawStructured = false
+        for (raw in text.lineSequence()) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue
+            }
+            val content = stripYamlInlineComment(trimmed).trimEnd()
+            if (content.isEmpty()) {
+                continue
+            }
+            if (content == "---" || content == "...") {
+                sawStructured = false
+                continue
+            }
+            if (YAML_KEY.matches(content) ||
+                YAML_ITEM.matches(content) ||
+                isYamlFlowSequence(content)
+            ) {
+                sawStructured = true
+                continue
+            }
+            // 缩进行只能作为前面结构行的嵌套值或续行
+            if (sawStructured && raw.firstOrNull()?.isWhitespace() == true) {
+                continue
+            }
+            return false
+        }
+        return true
     }
 
-    private fun isJson(text: String): Boolean =
-        runCatching { JsonParser.parseString(text) }.isSuccess
+    /** 校验 Properties 文本：逐行校验 entry，并合并反斜杠续行。 */
+    private fun looksLikePropertiesText(text: String): Boolean {
+        val pending = StringBuilder()
+        var continuing = false
+        for (raw in text.lineSequence()) {
+            val trimmed = raw.trim()
+            if (!continuing) {
+                if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("!")) {
+                    continue
+                }
+                pending.setLength(0)
+                pending.append(trimmed)
+            } else {
+                pending.append(raw.trimStart())
+            }
+            if (endsWithPropertiesContinuation(pending)) {
+                pending.setLength(pending.length - 1)
+                continuing = true
+                continue
+            }
+            if (!PROPERTIES_SINGLE_LINE_ENTRY.matches(pending.toString())) {
+                return false
+            }
+            continuing = false
+            pending.setLength(0)
+        }
+        if (!continuing) {
+            return true
+        }
+        // 末尾反斜杠没有后续行：按去掉续行符后的内容校验
+        val tail = pending.toString()
+        return tail.isNotEmpty() && PROPERTIES_SINGLE_LINE_ENTRY.matches(tail)
+    }
+
+    /** Properties 行尾奇数个反斜杠表示续行。 */
+    private fun endsWithPropertiesContinuation(line: CharSequence): Boolean {
+        var backslashes = 0
+        var index = line.length - 1
+        while (index >= 0 && line[index] == '\\') {
+            backslashes++
+            index--
+        }
+        return backslashes % 2 == 1
+    }
+
+    /** 去掉 YAML 行内注释：`#` 只在引号外且位于行首或空白之后才开始注释。 */
+    private fun stripYamlInlineComment(line: String): String {
+        var quote: Char? = null
+        var escaped = false
+        for (index in line.indices) {
+            val ch = line[index]
+            if (quote != null) {
+                when {
+                    escaped -> escaped = false
+                    quote == '"' && ch == '\\' -> escaped = true
+                    ch == quote -> quote = null
+                }
+                continue
+            }
+            when {
+                ch == '\'' || ch == '"' -> quote = ch
+                ch == '#' && (index == 0 || line[index - 1].isWhitespace()) ->
+                    return line.substring(0, index)
+            }
+        }
+        return line
+    }
+
+    /** 流式序列：方括号配对（支持嵌套与引号），允许尾随行内注释。 */
+    private fun isYamlFlowSequence(line: String): Boolean {
+        val code = stripYamlInlineComment(line).trimEnd()
+        if (code.length < 2 || code.first() != '[' || code.last() != ']') {
+            return false
+        }
+        var depth = 0
+        var quote: Char? = null
+        var escaped = false
+        for (ch in code) {
+            if (quote != null) {
+                when {
+                    escaped -> escaped = false
+                    quote == '"' && ch == '\\' -> escaped = true
+                    ch == quote -> quote = null
+                }
+                continue
+            }
+            when (ch) {
+                '\'', '"' -> quote = ch
+                '[' -> depth++
+                ']' -> {
+                    depth--
+                    if (depth < 0) {
+                        return false
+                    }
+                }
+            }
+        }
+        return quote == null && depth == 0
+    }
+
+    private fun extensionFormat(extension: String?): DebugTextFormat? =
+        when (extension?.lowercase(Locale.ROOT)) {
+            "json" -> DebugTextFormat.JSON
+            "xml" -> DebugTextFormat.XML
+            "html", "htm" -> DebugTextFormat.HTML
+            "yml", "yaml" -> DebugTextFormat.YAML
+            // properties 的常见别名在展示层同样按 Properties 源码展示
+            "properties", "props", "ini", "cfg", "conf" -> DebugTextFormat.PROPERTIES
+            "java" -> DebugTextFormat.JAVA
+            "sql" -> DebugTextFormat.SQL
+            "txt", "text" -> DebugTextFormat.TEXT
+            else -> null
+        }
+
+    /** 非 json 类型按严格 JSON 校验，避免把 `[a, b]` 这类 YAML 流式序列当成 JSON。 */
+    private fun isJson(text: String): Boolean = DebugContentTypeDetector.isStrictJson(text)
 
     /** HTML 识别：跳过前导注释后只看开头。 */
     private fun looksLikeHtml(text: String): Boolean {
@@ -130,10 +299,10 @@ internal object DebugTextFormatDetector {
     }
 
     /**
-     * YAML 识别：至少两行 `key:` 映射，或“一个映射 + 一个列表项”。
+     * YAML 识别：至少两行 YAML 结构行（映射、列表项或流式序列）。
      *
-     * 单行标量、JSON、Java、SQL 不会被识别为 YAML；普通 `http://` 文本
-     * 通常只有一行映射，也不会命中。
+     * 单行标量、JSON、Java、SQL 不会被识别为 YAML；`key:` 后必须跟空白或行尾，
+     * 普通 `http://` 文本不会被当成映射。
      */
     private fun looksLikeYaml(text: String): Boolean {
         val lines = text.lineSequence()
@@ -144,18 +313,20 @@ internal object DebugTextFormatDetector {
         if (lines.isEmpty()) {
             return false
         }
-        if (lines.first() == "---") {
+        if (stripYamlInlineComment(lines.first()).trim() == "---") {
             return true
         }
-        val mappings = lines.count { YAML_KEY.matches(it) }
-        val items = lines.count { YAML_ITEM.matches(it) }
-        return mappings >= 2 || (mappings >= 1 && items >= 1)
+        val structured = lines.count { line ->
+            YAML_KEY.matches(line) || YAML_ITEM.matches(line) || isYamlFlowSequence(line)
+        }
+        return structured >= 2
     }
 
     /**
-     * Properties 识别：至少两行 `key=value`，忽略注释行。
+     * 多行 Properties 识别：至少两行 `key=value`，忽略注释行。
      *
-     * YAML 也接受 `key: value`，这里只认 `=`，避免把 YAML 抢成 Properties。
+     * YAML 也接受 `key: value`，多行探测只认 `=`，避免把 YAML 抢成 Properties；
+     * 单行/多行合法 entry（含 `:`/空白分隔）由 [looksLikeDeclaredStructuredText] 校验。
      */
     private fun looksLikeProperties(text: String): Boolean {
         val lines = text.lineSequence()
@@ -174,20 +345,36 @@ internal object DebugTextFormatDetector {
         JAVA_UNIT.containsMatchIn(text) || JAVA_DECL.containsMatchIn(text)
 
     /**
-     * SQL 识别：首个关键字为 SQL 命令。
+     * SQL 识别：首个关键字为 SQL 命令，且必须有对应 SQL 结构。
      *
-     * `SELECT`/`WITH` 还要求出现 FROM/WHERE/JOIN 等上下文词，
-     * 避免把 “Select the file…” 这类普通说明文字识别成 SQL。
+     * `SELECT`/`WITH` 要求出现 FROM/WHERE/JOIN 等上下文词；其他命令要求
+     * `SET`/`INTO`/`FROM`/DDL 对象等后续结构，并且关键字后不能直接跟 `:`/`=`
+     * （那是 YAML 映射 / Properties entry），避免把配置内容误判为 SQL。
      */
     private fun looksLikeSql(text: String): Boolean {
         val match = SQL_KEYWORD.find(text) ?: return false
-        val keyword = match.groupValues[1].lowercase()
+        val keyword = match.groupValues[1].lowercase(Locale.ROOT)
+        val tail = text.substring(match.range.last + 1).trimStart()
+        if (tail.isEmpty() || tail.startsWith(":") || tail.startsWith("=")) {
+            return false
+        }
+        val textHasShape = SQL_SHAPE.containsMatchIn(text)
+        // 只检查关键字之后的内容，避免大写的 `UPDATE true` 等配置行靠关键字本身命中
+        val tailHasShape = SQL_SHAPE.containsMatchIn(tail)
         return when (keyword) {
             // SELECT/WITH 需要 SQL 结构特征：大写 SQL 关键字或运算符/逗号，
             // 避免 “Select the file from the list…” 这类说明文字被误判
-            "select", "with" -> SQL_SHAPE.containsMatchIn(text) ||
+            "select", "with" -> textHasShape ||
                 text.any { it == '*' || it == ',' || it == '=' || it == ';' || it == '(' }
-            else -> true
+            "insert" -> SQL_INSERT_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "update" -> SQL_UPDATE_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "delete" -> SQL_DELETE_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "create", "alter", "drop", "truncate" ->
+                SQL_DDL_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "merge" -> SQL_MERGE_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "explain" -> SQL_EXPLAIN_CONTEXT.containsMatchIn(tail) || tailHasShape
+            "grant", "revoke" -> SQL_GRANT_CONTEXT.containsMatchIn(tail) || tailHasShape
+            else -> false
         }
     }
 }

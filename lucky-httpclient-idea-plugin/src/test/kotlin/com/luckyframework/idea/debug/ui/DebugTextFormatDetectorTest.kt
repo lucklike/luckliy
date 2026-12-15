@@ -1,6 +1,8 @@
 package com.luckyframework.idea.debug.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -17,6 +19,11 @@ class DebugTextFormatDetectorTest {
         assertEquals(
             DebugTextFormat.JSON,
             DebugTextFormatDetector.detect("text", "[1,2,3]")
+        )
+        // 宽松解析器会把未加引号的 `[a, b]` 当 JSON；严格校验应保留它给 YAML 判定
+        assertEquals(
+            DebugTextFormat.TEXT,
+            DebugTextFormatDetector.detect("binary", "[a, b]")
         )
     }
 
@@ -110,20 +117,193 @@ class DebugTextFormatDetectorTest {
             db.password=123456
         """.trimIndent()
         assertEquals(DebugTextFormat.PROPERTIES, DebugTextFormatDetector.detect("text", props))
-        assertEquals(
-            DebugTextFormat.PROPERTIES,
-            DebugTextFormatDetector.detect("file", "anything", "properties")
-        )
-        assertEquals(
-            DebugTextFormat.PROPERTIES,
-            DebugTextFormatDetector.detect("file", "anything", "props")
-        )
+        // properties 与展示层别名均按 Properties 展示
+        listOf("properties", "props", "ini", "cfg", "conf").forEach { extension ->
+            assertEquals(
+                "extension=$extension",
+                DebugTextFormat.PROPERTIES,
+                DebugTextFormatDetector.detect("file", "anything", extension)
+            )
+        }
     }
 
     @Test
     fun `yaml is not mistaken for properties`() {
         val yaml = "server:\n  port: 8088\nspring:\n  name: demo"
         assertEquals(DebugTextFormat.YAML, DebugTextFormatDetector.detect("text", yaml))
+    }
+
+    @Test
+    fun `declared yaml and properties content is recognized`() {
+        // YAML：映射、列表项、流式序列、注释与空白
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "a: 1"))
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yml", "- item"))
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "[a, b]"))
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "[[a], [b]]"))
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "[a, b] # note")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText(
+                "yaml",
+                "[\"a # b\", c] # note"
+            )
+        )
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "{a: 1}"))
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "---\na: 1")
+        )
+        // 多行 YAML：列表项、流式序列、缩进续行与嵌套
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "- a\n- b")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "[a, b]\n[c, d]")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "a:\n  b")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText(
+                "yaml",
+                "[[a], [b]]\n[c, d] # note"
+            )
+        )
+        assertFalse(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "  hello")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "# c\na: 1\n")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "# c\r\na: 1\r\n")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "# only comment")
+        )
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "   \n\t"))
+        // 冒号后紧跟非空白不是 YAML 映射；带空白的单行文本是合法映射
+        assertFalse(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "http://example.com")
+        )
+        assertFalse(DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "a:1"))
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "warning: disk full")
+        )
+
+        // Properties：=、: 与空白分隔；注释与空白同样保留声明后缀
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a=1"))
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a: 1")
+        )
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a 1"))
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a = 1")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText(
+                "properties",
+                "# c\na=1\n! d"
+            )
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText(
+                "properties",
+                "# only comment\n! tail"
+            )
+        )
+        assertTrue(DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", ""))
+        // 声明 .properties 时，含分隔符的单行文本按合法 entry 保留
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText(
+                "properties",
+                "warning: disk full"
+            )
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "hello world")
+        )
+        assertFalse(DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "hello"))
+        assertFalse(DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "=1"))
+        // 多行 Properties：冒号/空白分隔 entry 与反斜杠续行
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a: 1\nb: 2")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a 1\nb 2")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a=1\\\n  2")
+        )
+        assertTrue(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a 1\\\n  2")
+        )
+        assertFalse(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("yaml", "a: 1\nhello")
+        )
+        assertFalse(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a=1\nhello")
+        )
+        assertFalse(
+            DebugTextFormatDetector.looksLikeDeclaredStructuredText("properties", "a=1\n=2")
+        )
+        // properties 别名走自定义文本后缀保留，不经过单行判定；其他格式不参与
+        assertFalse(DebugTextFormatDetector.looksLikeDeclaredStructuredText("props", "a=1"))
+        assertFalse(DebugTextFormatDetector.looksLikeDeclaredStructuredText("json", "a: 1"))
+    }
+
+    @Test
+    fun `multi line yaml list items and flow sequences are detected`() {
+        assertEquals(
+            DebugTextFormat.YAML,
+            DebugTextFormatDetector.detect("binary", "- a\n- b")
+        )
+        assertEquals(
+            DebugTextFormat.YAML,
+            DebugTextFormatDetector.detect("binary", "[a, b]\n[c, d]")
+        )
+    }
+
+    @Test
+    fun `structured keys are not mistaken for sql or java`() {
+        listOf(
+            "create: 1",
+            "delete: true",
+            "update: 1",
+            "update=true",
+            "select=1",
+            "update = true",
+            "UPDATE true",
+            "DELETE true",
+            "INSERT true",
+            "class 1",
+            "class true"
+        ).forEach { text ->
+            assertEquals(
+                "text=$text",
+                DebugTextFormat.TEXT,
+                DebugTextFormatDetector.detect("binary", text)
+            )
+        }
+    }
+
+    @Test
+    fun `sql commands are still detected with context`() {
+        listOf(
+            "UPDATE users SET name = 'x' WHERE id = 1",
+            "DELETE FROM users WHERE id = 1",
+            "INSERT INTO users (id) VALUES (1)",
+            "CREATE TABLE users (id INT)",
+            "ALTER TABLE users ADD name VARCHAR(20)",
+            "DROP TABLE IF EXISTS users",
+            "EXPLAIN SELECT * FROM users"
+        ).forEach { sql ->
+            assertEquals(
+                "sql=$sql",
+                DebugTextFormat.SQL,
+                DebugTextFormatDetector.detect("binary", sql)
+            )
+        }
     }
 
     @Test

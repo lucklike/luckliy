@@ -231,7 +231,13 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
     fun testStateRoundTripKeepsStageTimings() {
         val original = DebugCallHistoryService(project)
         original.record(
-            record(8).copy(elapsedMs = 1738, prepareMs = 1426, executeMs = 312, startupMs = 12_400)
+            record(8).copy(
+                elapsedMs = 1738,
+                prepareMs = 1426,
+                executeMs = 312,
+                encodeMs = 120,
+                startupMs = 12_400
+            )
         )
 
         val element = XmlSerializer.serialize(original.getState())
@@ -244,6 +250,7 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
         assertEquals(1738L, record.elapsedMs)
         assertEquals(1426L, record.prepareMs)
         assertEquals(312L, record.executeMs)
+        assertEquals(120L, record.encodeMs)
         assertEquals(12_400L, record.startupMs)
     }
 

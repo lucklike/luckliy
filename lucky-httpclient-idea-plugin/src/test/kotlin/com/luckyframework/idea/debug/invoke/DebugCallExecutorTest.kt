@@ -140,6 +140,22 @@ class DebugCallExecutorTest {
     }
 
     @Test
+    fun `stage timings pass from response to success outcome`() {
+        val executor = DebugCallExecutor { _, _ ->
+            DebugResponse.parse(
+                """{"id":"req-1","op":"invoke","ok":true,"elapsedMs":1500,"prepareMs":1,"executeMs":41,"encodeMs":1432,"payload":{"returnType":"java.util.List","resultKind":"bundle"}}"""
+            )
+        }
+
+        val outcome = executor.invoke(target()) as DebugCallOutcome.Success
+
+        assertEquals(1500L, outcome.elapsedMs)
+        assertEquals(1L, outcome.prepareMs)
+        assertEquals(41L, outcome.executeMs)
+        assertEquals(1432L, outcome.encodeMs)
+    }
+
+    @Test
     fun `void and null results have explicit labels`() {
         val void = executorWith(JsonObject().apply {
             addProperty("returnType", "void")

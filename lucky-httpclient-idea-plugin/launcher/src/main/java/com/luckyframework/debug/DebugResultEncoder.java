@@ -3,9 +3,11 @@ package com.luckyframework.debug;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.lang.reflect.Array;
 import java.lang.reflect.Method;
 import java.net.URI;
@@ -37,8 +39,9 @@ import java.util.UUID;
  * 二进制内容不再经过 Base64，直接作为帧体传输；单值结果的大小上限交给
  * 用户通过 Script 自行裁剪，launcher 不做任何截断；集合结果额外受
  * 条目数与可配置字节预算保护，预算耗尽的条目不再读取，只以 skipped
- * 回传元信息与未加载原因。尚未触碰流的 skipped 条目保留在
- * [EncodedResult#lazyItems] 里，由结果会话通过 OP_BUNDLE_ITEM 按需加载。
+ * 回传元信息与未加载原因。预算耗尽的 skipped 条目保留在
+ * [EncodedResult#lazyItems] 里（未读取的原流，或由已读前缀与剩余流拼回的流），
+ * 由结果会话通过 OP_BUNDLE_ITEM 按需加载。
  */
 final class DebugResultEncoder {
 
@@ -91,7 +94,10 @@ final class DebugResultEncoder {
         final int kind;
         final long size;
         final byte[] bytes;
-        /** 未读取的流；结果会话加载或释放后置空，避免重复读取一次性流。 */
+        /**
+         * 待加载的流：未读取的原流，或由已读前缀与剩余流拼接的重放流；
+         * 结果会话加载或释放后置空，避免重复读取一次性流。
+         */
         InputStream stream;
         final File file;
         final String reason;
@@ -125,7 +131,7 @@ final class DebugResultEncoder {
         }
     }
 
-    /** 按剩余预算读取流的结果：bytes 与 error 二选一。 */
+    /** 按剩余预算读取流的结果：成功时 bytes 为完整内容；超限时 error 非空、bytes 为已读前缀。 */
     private static final class ReadOutcome {
         final byte[] bytes;
         final String error;
@@ -355,6 +361,8 @@ final class DebugResultEncoder {
         List<BundleItem> lazyItems = new ArrayList<BundleItem>();
         long offset = 0L;
         int omitted = 0;
+        // 一旦某条流超出剩余预算，后续流不再试探读取，避免逐一消费只能读一次的流
+        boolean streamBudgetBlocked = false;
 
         for (BundleItem item : items) {
             ObjectNode node = itemNodes.addObject();
@@ -401,10 +409,21 @@ final class DebugResultEncoder {
                 if ((long) bytes.length > remaining) {
                     failure = "budget exhausted";
                 }
+            } else if (streamBudgetBlocked) {
+                failure = "budget exhausted";
             } else {
                 ReadOutcome read = readWithin(item.stream, remaining);
                 bytes = read.bytes;
                 failure = read.error;
+                if ("read exceeded budget".equals(failure)) {
+                    // 流已被读出一段前缀：拼回剩余流，由结果会话按需加载完整内容
+                    byte[] prefix = bytes == null ? new byte[0] : bytes;
+                    item.stream = new SequenceInputStream(
+                            new ByteArrayInputStream(prefix), item.stream);
+                    bytes = null;
+                    failure = "budget exhausted";
+                    streamBudgetBlocked = true;
+                }
             }
             // 已在内存中的 byte[] 超剩余预算时也不能写入帧体，否则预算形同虚设
             if (bytes == null || failure != null) {
@@ -412,8 +431,8 @@ final class DebugResultEncoder {
                 node.put("reason", failure);
                 node.put("size", item.size);
                 omitted++;
-                // 只有“未读取”的条目还能懒加载：byte[] 仍在内存，流未被触碰。
-                // readWithin 超限（read exceeded budget）或读取失败已消费/损坏流，不再保留。
+                // 预算耗尽的条目可懒加载：byte[] 仍在内存，流保持未读或已拼回前缀；
+                // 读取失败（流已损坏或部分消费）不保留。
                 if ("budget exhausted".equals(failure)) {
                     node.put("loadable", true);
                     lazyItems.add(item);
@@ -440,9 +459,9 @@ final class DebugResultEncoder {
     }
 
     /**
-     * 按剩余预算读取流：读取量超过 maxBytes 时立即放弃并返回
-     * "read exceeded budget"（流已被消费，不可懒加载）；
-     * 读取异常返回 "read failed: ..."。
+     * 按剩余预算读取流：读取量超过 maxBytes 时立即停止并返回
+     * "read exceeded budget"，bytes 为已读取的全部前缀（含越界的那一块），
+     * 供调用方拼回剩余流后按需加载；读取异常返回 "read failed: ..."。
      */
     private ReadOutcome readWithin(InputStream stream, long maxBytes) {
         try {
@@ -452,10 +471,10 @@ final class DebugResultEncoder {
             int read;
             while ((read = stream.read(chunk)) > 0) {
                 total += read;
-                if (total > maxBytes) {
-                    return new ReadOutcome(null, "read exceeded budget");
-                }
                 buffer.write(chunk, 0, read);
+                if (total > maxBytes) {
+                    return new ReadOutcome(buffer.toByteArray(), "read exceeded budget");
+                }
             }
             return new ReadOutcome(buffer.toByteArray(), null);
         } catch (Exception e) {

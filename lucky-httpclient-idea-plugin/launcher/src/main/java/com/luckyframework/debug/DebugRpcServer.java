@@ -162,7 +162,7 @@ final class DebugRpcServer {
         Future<?> future = workers.submit(new Runnable() {
             @Override
             public void run() {
-                long started = System.currentTimeMillis();
+                long startedNs = System.nanoTime();
                 ResponseFrame response;
                 try {
                     response = handle(id, op, payload);
@@ -170,7 +170,8 @@ final class DebugRpcServer {
                     response = frame(error(id, op, DebugProtocol.ERROR_INTERNAL,
                             DebugJson.messageOf(e), DebugJson.stackOf(e)));
                 }
-                response.header.put("elapsedMs", System.currentTimeMillis() - started);
+                response.header.put("elapsedMs",
+                        Math.max(0L, (System.nanoTime() - startedNs) / 1_000_000L));
                 send(response);
                 running.remove(id);
             }

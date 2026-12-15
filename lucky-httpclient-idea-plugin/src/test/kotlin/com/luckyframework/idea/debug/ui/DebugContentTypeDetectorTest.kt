@@ -2,6 +2,7 @@ package com.luckyframework.idea.debug.ui
 
 import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -180,6 +181,25 @@ class DebugContentTypeDetectorTest {
     }
 
     @Test
+    fun `text prefix decodes textual content only`() {
+        assertEquals("a=1", DebugContentTypeDetector.textPrefixOf(ascii("a=1")))
+        assertEquals(
+            "a=1",
+            DebugContentTypeDetector.textPrefixOf(
+                byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + ascii("a=1")
+            )
+        )
+        assertNull(DebugContentTypeDetector.textPrefixOf(ByteArray(0)))
+        assertNull(DebugContentTypeDetector.textPrefixOf(byteArrayOf(0, 1, 2, 3)))
+        assertNull(DebugContentTypeDetector.textPrefixOf(byteArrayOf(0xC3.toByte(), 0x28)))
+
+        // 超长文本只取嗅探前缀，裁剪不完整尾字节后仍能解码
+        val chinese = "中".repeat(2000).toByteArray(StandardCharsets.UTF_8)
+        val prefix = DebugContentTypeDetector.textPrefixOf(chinese)
+        assertTrue(prefix != null && prefix.length <= DebugContentTypeDetector.SNIFF_BYTES / 3)
+    }
+
+    @Test
     fun `unknown or invalid content returns null`() {
         assertNull(DebugContentTypeDetector.detect(ByteArray(0)))
         assertNull(DebugContentTypeDetector.detect(byteArrayOf(0, 1, 2, 3)))
@@ -204,6 +224,16 @@ class DebugContentTypeDetectorTest {
         val tarLikeText = ByteArray(512) { 'x'.code.toByte() }
         ascii("ustar").copyInto(tarLikeText, 257)
         assertType("txt", "Txt", "text/plain", tarLikeText)
+    }
+
+    @Test
+    fun `strict json rejects yaml flow sequences and lenient forms`() {
+        assertTrue(DebugContentTypeDetector.isStrictJson("""{"a":1}"""))
+        assertTrue(DebugContentTypeDetector.isStrictJson("[1, 2]"))
+        assertFalse(DebugContentTypeDetector.isStrictJson("[a, b]"))
+        assertFalse(DebugContentTypeDetector.isStrictJson("{'a':1}"))
+        assertFalse(DebugContentTypeDetector.isStrictJson("""{"a":1} tail"""))
+        assertFalse(DebugContentTypeDetector.isStrictJson("""{"a":1"""))
     }
 
     private fun assertType(

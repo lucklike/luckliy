@@ -326,8 +326,8 @@ public final class LegacyFunctions {
         assertEquals(listOf("hello"), component.items.map { it.name })
     }
 
-    /** 方法命中时组件保留全部方法，并默认展开；折叠与展开由视图层按命中集合决定。 */
-    fun testFilterKeepsAllMethodsWhenMethodMatches() {
+    /** 方法命中时只保留命中的方法，并默认展开；折叠与展开由视图层按命中集合决定。 */
+    fun testFilterByMethodKeepsOnlyMatchingMethodAndExpands() {
         val model = demoClientModel()
 
         val filtered = LuckyNavigatorFilter.filter(model, "getUser")
@@ -336,7 +336,7 @@ public final class LegacyFunctions {
             .components
             .single()
 
-        assertEquals(setOf("getUser", "createUser", "plain"), client.items.map { it.name }.toSet())
+        assertEquals(listOf("getUser"), client.items.map { it.name })
         assertEquals(
             setOf("demo.DemoClient"),
             LuckyNavigatorFilter.autoExpandedComponents(filtered, "getUser")
@@ -399,7 +399,7 @@ public interface TdiPathClient {
         assertTrue(LuckyNavigatorFilter.autoExpandedComponents(filtered, "tdi").isEmpty())
     }
 
-    /** 请求方法命中时保留全部方法，并默认展开该组件。 */
+    /** 请求方法命中时只保留命中的方法（未声明注解的标准客户端方法默认 POST），并默认展开该组件。 */
     fun testFilterByHttpMethodMatchesApis() {
         val filtered = LuckyNavigatorFilter.filter(demoClientModel(), "post")
         val client = filtered.projects.flatMap { it.groups }
@@ -407,7 +407,7 @@ public interface TdiPathClient {
             .components
             .single()
 
-        assertEquals(setOf("getUser", "createUser", "plain"), client.items.map { it.name }.toSet())
+        assertEquals(setOf("createUser", "plain"), client.items.map { it.name }.toSet())
         assertEquals(
             setOf("demo.DemoClient"),
             LuckyNavigatorFilter.autoExpandedComponents(filtered, "post")
@@ -417,6 +417,204 @@ public interface TdiPathClient {
     fun testFilterWithoutMatchReturnsEmptyModel() {
         assertTrue(LuckyNavigatorFilter.filter(demoClientModel(), "no-such-api").projects.isEmpty())
     }
+
+    /**
+     * 多级搜索：所有条件都需命中，按输入顺序逐级收窄结果；
+     * 空白条件忽略，没有任何有效条件时返回原模型。
+     */
+    fun testMultiQueryFilterIntersectsResults() {
+        val model = twoClientModel()
+
+        // 第一级 "demo"：包名命中两个组件
+        val byPackage = LuckyNavigatorFilter.filter(model, listOf("demo"))
+        assertEquals(setOf("DemoClient", "OrderClient"), componentTitles(byPackage))
+
+        // 第二级 "post"：只剩含 POST 方法的 DemoClient，而不是 OR 放大结果
+        val narrowed = LuckyNavigatorFilter.filter(model, listOf("demo", "post"))
+        assertEquals(setOf("DemoClient"), componentTitles(narrowed))
+        assertEquals(
+            setOf("createUser", "plain"),
+            narrowed.projects.flatMap { it.groups }
+                .flatMap { it.components }
+                .single()
+                .items
+                .map { it.name }
+                .toSet()
+        )
+        assertEquals(
+            setOf("demo.DemoClient"),
+            LuckyNavigatorFilter.autoExpandedComponents(narrowed, listOf("demo", "post"))
+        )
+
+        // 多条件与单条件委托结果一致，空白条件被忽略
+        assertSame(model, LuckyNavigatorFilter.filter(model, listOf("  ", "")))
+        assertEquals(
+            LuckyNavigatorFilter.filter(model, "getUser").contentSignature(),
+            LuckyNavigatorFilter.filter(model, listOf("getUser")).contentSignature()
+        )
+        assertEquals(
+            LuckyNavigatorFilter.autoExpandedComponents(model, "getUser"),
+            LuckyNavigatorFilter.autoExpandedComponents(model, listOf("getUser"))
+        )
+
+        // 互斥条件得到空模型
+        assertTrue(
+            LuckyNavigatorFilter.filter(model, listOf("demo", "listorders", "post"))
+                .projects.isEmpty()
+        )
+    }
+
+    /**
+     * 长注释只匹配行内 50 字预览：类注释尾部与某方法注释各自命中一个条件时
+     * 不能合成命中，也不能把不匹配的方法一并展示。
+     */
+    fun testMultiQueryFilterIgnoresHiddenCommentTail() {
+        addClass(
+            "LongDocApi",
+            """
+import io.github.lucklike.httpclient.discovery.HttpClient;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+
+/**
+ * OAuth2 认证客户端（RFC 6749）。
+ * <pre>
+ *     演示如何使用框架级OAuth2注解套件（oauth2.annotation包）声明式地对接OAuth2认证服务器，
+ *     服务器地址、超时时间以及各方法的Mock配置在httpclient-configuration.yml中配置，
+ *     授权码模式中生成授权URL的步骤由 GenerateAuthorizationUrlProxyPlugin 插件实现，
+ * </pre>
+ */
+@HttpClient
+public interface LongDocApi {
+
+    /** 生成授权请求URL，由 GenerateAuthorizationUrlProxyPlugin 插件拦截执行，返回完整授权地址。 */
+    @Get("/oauth2/authorize")
+    String buildAuthorizationUrl(String clientId);
+
+    @Get("/userinfo")
+    String userInfo(String accessToken);
+
+    @Get("/profile")
+    String profile();
+}
+"""
+        )
+        val model = LuckyNavigatorModelBuilder().build(project)
+        val component = model.projects.flatMap { it.groups }
+            .single { it.kind == LuckyGroupKind.API }
+            .components
+            .single { it.title == "LongDocApi" }
+        // 夹具确认：完整类注释含 mock/plugin，但超出 50 字预览；方法注释只命中 plugin
+        assertTrue(component.comment!!.text.contains("Mock", ignoreCase = true))
+        assertTrue(component.comment.text.contains("Plugin", ignoreCase = true))
+        assertTrue(
+            component.items.first { it.name == "buildAuthorizationUrl" }
+                .comment!!.text.contains("Plugin", ignoreCase = true)
+        )
+
+        val queries = listOf("mock", "plugin")
+        val filtered = LuckyNavigatorFilter.filter(model, queries)
+        assertTrue(filtered.projects.isEmpty())
+        assertTrue(LuckyNavigatorFilter.autoExpandedComponents(filtered, queries).isEmpty())
+    }
+
+    /**
+     * 条件可由组件行与方法行共同满足，但必须落在同一个方法上；
+     * 组件行自身覆盖全部条件时保留全部方法且不自动展开。
+     */
+    fun testMultiQueryFilterCombinesComponentAndMethod() {
+        addClass(
+            "MockPluginApi",
+            """
+import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponent;
+import com.luckyframework.httpclient.proxy.spel.meta.LuckyComponentType;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+/** 使用插件实现的模拟接口。 */
+@LuckyComponent(type = LuckyComponentType.API)
+@HttpRequest("http://localhost:9999/mock-plugin")
+public interface MockPluginApi {
+
+    /** 获取资源列表。 */
+    @Get("/resources")
+    String resources();
+
+    @Get("/stream")
+    String inputStreamArray();
+}
+"""
+        )
+        val model = LuckyNavigatorModelBuilder().build(project)
+        fun singleComponent(filtered: LuckyNavigatorModel): LuckyComponentNode =
+            filtered.projects.flatMap { it.groups }
+                .flatMap { it.packages }
+                .flatMap { it.components }
+                .single()
+
+        val queries = listOf("plugin", "resources")
+        val filtered = LuckyNavigatorFilter.filter(model, queries)
+        val component = singleComponent(filtered)
+        assertEquals("MockPluginApi", component.title)
+        assertEquals(listOf("resources"), component.items.map { it.name })
+        assertEquals(
+            setOf("demo.MockPluginApi"),
+            LuckyNavigatorFilter.autoExpandedComponents(filtered, queries)
+        )
+
+        val wholeQueries = listOf("mock", "plugin")
+        val whole = LuckyNavigatorFilter.filter(model, wholeQueries)
+        val wholeComponent = singleComponent(whole)
+        assertEquals(
+            setOf("resources", "inputStreamArray"),
+            wholeComponent.items.map { it.name }.toSet()
+        )
+        assertTrue(LuckyNavigatorFilter.autoExpandedComponents(whole, wholeQueries).isEmpty())
+    }
+
+    private fun twoClientModel(): LuckyNavigatorModel {
+        addClass(
+            "DemoClient",
+            """
+import io.github.lucklike.httpclient.std.StdHttpClient;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+import com.luckyframework.httpclient.proxy.annotations.Post;
+
+@StdHttpClient
+public interface DemoClient {
+
+    @Get("/users/{id}")
+    String getUser(String id);
+
+    @Post("/users")
+    String createUser(String body);
+
+    String plain();
+}
+"""
+        )
+        addClass(
+            "OrderClient",
+            """
+import io.github.lucklike.httpclient.std.StdHttpClient;
+import com.luckyframework.httpclient.proxy.annotations.Get;
+
+@StdHttpClient
+public interface OrderClient {
+
+    @Get("/orders")
+    String listOrders();
+}
+"""
+        )
+        return LuckyNavigatorModelBuilder().build(project)
+    }
+
+    private fun componentTitles(model: LuckyNavigatorModel): Set<String> =
+        model.projects.flatMap { it.groups }
+            .flatMap { it.packages }
+            .flatMap { it.components }
+            .map { it.title }
+            .toSet()
 
     private fun demoClientModel(): LuckyNavigatorModel {
         addClass(

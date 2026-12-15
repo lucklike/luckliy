@@ -272,22 +272,40 @@ class DebugResultEncoderTest {
     }
 
     @Test
-    fun `stream larger than remaining budget is not lazy loadable`() {
+    fun `stream over remaining budget keeps prefix and stays lazy loadable`() {
+        val content = ByteArray(9000) { (it % 251).toByte() }
+        val overflow = CountingInputStream(content)
+        val untouched = CountingInputStream(byteArrayOf(6, 7))
         val limited = DebugResultEncoder(4L, 10)
 
         val encoded = limited.encode(
             method("objectList"),
-            listOf(ByteArrayInputStream(byteArrayOf(1, 2, 3, 4, 5))),
+            listOf(overflow, untouched),
             false
         )
 
-        val skipped = encoded.payload.get("items").get(0)
+        val items = encoded.payload.get("items")
+        val skipped = items.get(0)
         assertEquals("skipped", skipped.get("kind").asText())
-        assertEquals("read exceeded budget", skipped.get("reason").asText())
-        assertFalse("consumed stream must not be offered for lazy load", skipped.has("loadable"))
-        assertEquals(1, encoded.payload.get("omittedCount").asInt())
+        assertEquals("budget exhausted", skipped.get("reason").asText())
+        assertTrue("overflowed stream must stay lazy loadable", skipped.get("loadable").asBoolean())
+        assertEquals("overflow probe stops at the first oversized chunk", 1, overflow.readCalls)
+        assertEquals("later stream must not be probed", 0, untouched.readCalls)
+        assertTrue("later untouched stream must be lazy loadable", items.get(1).get("loadable").asBoolean())
+        assertEquals(2, encoded.payload.get("omittedCount").asInt())
         assertNull(encoded.body)
-        assertNull(encoded.lazyItems)
+
+        val lazy = requireNotNull(encoded.lazyItems)
+        assertEquals(2, lazy.size)
+        val session = DebugResultSession(lazy)
+        try {
+            assertArrayEquals("prefix and remaining stream recombine", content, session.load(0, 10000L))
+            assertArrayEquals(byteArrayOf(6, 7), session.load(1, 10000L))
+            assertTrue("underlying overflow stream must be closed", overflow.closed)
+            assertTrue("untouched stream must be closed after load", untouched.closed)
+        } finally {
+            session.close()
+        }
     }
 
     @Test
@@ -436,9 +454,11 @@ class DebugResultEncoderTest {
         override fun read(): Int = throw IOException("boom")
     }
 
-    /** 记录实际读取次数：预算耗尽后的流必须保持零读取。 */
+    /** 记录实际读取次数与关闭状态的流：预算耗尽后的流必须保持零读取。 */
     private class CountingInputStream(private val bytes: ByteArray) : InputStream() {
         var readCalls = 0
+            private set
+        var closed = false
             private set
 
         private var position = 0
@@ -461,6 +481,10 @@ class DebugResultEncoderTest {
             System.arraycopy(bytes, position, b, off, count)
             position += count
             return count
+        }
+
+        override fun close() {
+            closed = true
         }
     }
 }

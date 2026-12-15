@@ -1,6 +1,7 @@
 package com.luckyframework.idea.debug.history
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -86,6 +87,31 @@ class DebugCallHistoryGroupingTest {
 
         assertTrue(rows.filterIsInstance<DebugCallHistoryRow.Group>().all { it.expanded })
         assertEquals(2, rows.filterIsInstance<DebugCallHistoryRow.Call>().size)
+    }
+
+    @Test
+    fun `day title appends W weekday code after date`() {
+        assertEquals("2026-12-15 W2", DebugCallHistoryGrouping.dayTitle("2026-12-15"))
+        assertEquals("2026-12-14 W1", DebugCallHistoryGrouping.dayTitle("2026-12-14"))
+        assertEquals("2026-12-13 W7", DebugCallHistoryGrouping.dayTitle("2026-12-13"))
+        // 非法日期保持原样，不影响分组标题渲染
+        assertEquals("not-a-day", DebugCallHistoryGrouping.dayTitle("not-a-day"))
+        assertNull(DebugCallHistoryGrouping.weekdayIndex("not-a-day"))
+    }
+
+    @Test
+    fun `weekday labels cover W1 through W7`() {
+        val days = listOf(
+            "2026-12-14" to "W1",
+            "2026-12-15" to "W2",
+            "2026-12-16" to "W3",
+            "2026-12-17" to "W4",
+            "2026-12-18" to "W5",
+            "2026-12-19" to "W6",
+            "2026-12-20" to "W7"
+        )
+        assertEquals((0..6).toList(), days.map { DebugCallHistoryGrouping.weekdayIndex(it.first) })
+        assertEquals(days.map { it.second }, (0..6).map { DebugCallHistoryGrouping.weekdayLabel(it) })
     }
 
     @Test

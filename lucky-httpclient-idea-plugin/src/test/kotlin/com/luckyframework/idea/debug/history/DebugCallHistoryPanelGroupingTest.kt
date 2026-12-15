@@ -70,6 +70,31 @@ class DebugCallHistoryPanelGroupingTest : BasePlatformTestCase() {
         }
     }
 
+    fun testGroupTitlesIncludeFullDateAndCount() {
+        val service = DebugCallHistoryService.getInstance(project)
+        service.clear()
+        service.record(record(1, "lucky-client"))
+        service.record(record(2, "lucky-client"))
+
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel = DebugCallHistoryPanel(project) {}
+                assertEquals("▾ lucky-client 2", panel.groupTitleForTest(0))
+                assertEquals("▾ W4 1970-01-01 2", panel.groupTitleForTest(1))
+                panel.toggleGroupForTest("day:lucky-client:1970-01-01")
+                assertEquals("▸ W4 1970-01-01 2", panel.groupTitleForTest(1))
+                // 周一至周日胶囊使用 7 种不同底色
+                val colors = (14..20).map { day ->
+                    panel.weekdayChipColorForTest("2026-12-$day")
+                }
+                assertTrue(colors.all { it != null })
+                assertEquals(7, colors.filterNotNull().toSet().size)
+            }
+        } finally {
+            disposePanel()
+        }
+    }
+
     fun testDeleteSelectedRecord() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()

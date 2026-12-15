@@ -65,6 +65,8 @@ class DebugCallHistoryService(private val project: Project) :
         /** 准备阶段与方法执行耗时；旧版本历史没有这两个字段，读取后为 -1。 */
         var prepareMs: Long = -1
         var executeMs: Long = -1
+        /** 结果编码耗时；旧版本历史没有该字段，读取后为 -1。 */
+        var encodeMs: Long = -1
         /** 本次调用前容器启动耗时；调用时容器已就绪或旧记录为 -1。 */
         var startupMs: Long = -1
         var returnType: String? = null
@@ -252,6 +254,7 @@ class DebugCallHistoryService(private val project: Project) :
         elapsedMs = this@toPersisted.elapsedMs
         prepareMs = this@toPersisted.prepareMs
         executeMs = this@toPersisted.executeMs
+        encodeMs = this@toPersisted.encodeMs
         startupMs = this@toPersisted.startupMs
         returnType = this@toPersisted.returnType
         resultKind = this@toPersisted.resultKind
@@ -289,6 +292,7 @@ class DebugCallHistoryService(private val project: Project) :
         elapsedMs = elapsedMs,
         prepareMs = prepareMs,
         executeMs = executeMs,
+        encodeMs = encodeMs,
         startupMs = startupMs,
         returnType = returnType,
         resultKind = resultKind,

@@ -892,61 +892,72 @@ internal fun isAncestorPath(ancestor: String, path: String): Boolean {
 /**
  * 导航树的搜索过滤。
  *
- * 大小写不敏感的包含匹配，匹配范围包括模块/依赖库名、包名、分组标题、
- * 组件名/全限定名/副标题/注释，以及方法名/路径/请求方法/注释。没有任何
- * 命中的模块、依赖库、分组不展示；命中的组件保留它的全部方法，默认展开
- * 与否由视图层按 [autoExpandedComponents] 决定——组件保留方法清单是为了
- * 让折叠的组件行仍有展开箭头，展开后能看到完整方法。
+ * 大小写不敏感的包含匹配，匹配范围是行内可见信息：模块/依赖库名、分组标题、
+ * 包名、组件名/全限定名/副标题/注释预览，以及方法名/路径/请求方法/签名/
+ * 继承来源/注释预览。多级搜索为 AND 语义：
+ *
+ * - 祖先节点或组件行自身可见信息已覆盖的条件不再向下要求；
+ * - 组件行自身覆盖全部条件时保留它的全部方法，并保持折叠；
+ * - 剩余条件需要由方法满足时，只保留同时覆盖全部剩余条件的方法；没有
+ *   命中方法时整个组件不展示。默认展开由视图层按 [autoExpandedComponents]
+ *   决定。
  */
 object LuckyNavigatorFilter {
 
-    fun filter(model: LuckyNavigatorModel, query: String): LuckyNavigatorModel {
-        val needle = query.trim().lowercase()
-        if (needle.isEmpty()) {
+    fun filter(model: LuckyNavigatorModel, query: String): LuckyNavigatorModel =
+        filter(model, listOf(query))
+
+    /**
+     * 多级搜索：每个条件都须命中（AND 语义）。空白条件忽略；没有任何有效
+     * 条件时返回原模型。
+     */
+    fun filter(model: LuckyNavigatorModel, queries: Collection<String>): LuckyNavigatorModel {
+        val needles = normalize(queries)
+        if (needles.isEmpty()) {
             return model
         }
         return LuckyNavigatorModel(
-            model.projects.mapNotNull { project -> filterContainer(project, needle, false) }
+            model.projects.mapNotNull { project -> filterContainer(project, emptyList(), needles) }
         )
     }
 
     /**
-     * 搜索时默认展开的组件：自身有方法命中关键字的组件全限定名。
-     *
-     * 组件行保留全部方法后需要有选择地展开：方法名、路径或方法注释命中的
-     * 组件默认展开，只有组件名/路径/组件注释/上层节点命中时保持折叠，用户
-     * 仍可手动展开查看全部方法。
+     * 搜索时默认展开的组件：仍有条件需要由方法满足、且存在方法命中的组件
+     * 全限定名。组件行自身（含祖先可见信息）已覆盖全部条件时保持折叠，
+     * 展开后显示全部方法。
      */
-    fun autoExpandedComponents(model: LuckyNavigatorModel, query: String): Set<String> {
-        val needle = query.trim().lowercase()
-        if (needle.isEmpty()) {
+    fun autoExpandedComponents(model: LuckyNavigatorModel, query: String): Set<String> =
+        autoExpandedComponents(model, listOf(query))
+
+    /** 多级搜索时默认展开的组件，判断规则与单条件一致。 */
+    fun autoExpandedComponents(
+        model: LuckyNavigatorModel,
+        queries: Collection<String>
+    ): Set<String> {
+        val needles = normalize(queries)
+        if (needles.isEmpty()) {
             return emptySet()
         }
         val result = HashSet<String>()
-        fun collect(container: LuckyProjectNode) {
-            for (group in container.groups) {
-                for (component in group.components) {
-                    if (component.items.any { matches(it, needle) }) {
-                        result += component.qualifiedName
-                    }
-                }
-            }
-            for (child in container.children) {
-                collect(child)
-            }
+        model.projects.forEach { project ->
+            collectAutoExpanded(project, emptyList(), needles, result)
         }
-        model.projects.forEach { collect(it) }
         return result
     }
 
+    private fun normalize(queries: Collection<String>): List<String> =
+        queries.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+
     private fun filterContainer(
         container: LuckyProjectNode,
-        needle: String,
-        inherited: Boolean
+        inheritedTexts: List<String>,
+        needles: List<String>
     ): LuckyProjectNode? {
-        val matched = inherited || container.name.lowercase().contains(needle)
-        val groups = container.groups.mapNotNull { group -> filterGroup(group, needle, matched) }
-        val children = container.children.mapNotNull { child -> filterContainer(child, needle, matched) }
+        val context = inheritedTexts + container.name.lowercase()
+        val groups = container.groups.mapNotNull { group -> filterGroup(group, context, needles) }
+        val children = container.children.mapNotNull { child ->
+            filterContainer(child, context, needles)
+        }
         if (groups.isEmpty() && children.isEmpty()) {
             return null
         }
@@ -955,14 +966,14 @@ object LuckyNavigatorFilter {
 
     private fun filterGroup(
         group: LuckyGroupNode,
-        needle: String,
-        inherited: Boolean
+        inheritedTexts: List<String>,
+        needles: List<String>
     ): LuckyGroupNode? {
-        val matched = inherited || group.title.lowercase().contains(needle)
+        val context = inheritedTexts + group.title.lowercase()
         val packages = group.packages.mapNotNull { pkg ->
-            val packageMatched = matched || pkg.name.lowercase().contains(needle)
+            val packageContext = context + pkg.name.lowercase()
             val components = pkg.components.mapNotNull { component ->
-                filterComponent(component, needle, packageMatched)
+                filterComponent(component, packageContext, needles)
             }
             if (components.isEmpty()) null else pkg.copy(components = components)
         }
@@ -971,35 +982,94 @@ object LuckyNavigatorFilter {
 
     private fun filterComponent(
         component: LuckyComponentNode,
-        needle: String,
-        inherited: Boolean
+        inheritedTexts: List<String>,
+        needles: List<String>
     ): LuckyComponentNode? {
-        val componentMatched = inherited || listOfNotNull(
-            component.title,
-            component.qualifiedName,
-            component.subtitle,
-            component.comment?.text
-        ).any { it.lowercase().contains(needle) }
-        // 命中组件保留全部方法：折叠时只展示组件行，展开后能看到完整方法清单
-        if (componentMatched || component.items.any { matches(it, needle) }) {
+        val rowContext = rowContextOf(component, inheritedTexts)
+        val remaining = unmatched(needles, rowContext)
+        // 组件行自身可见信息已覆盖全部条件：保留完整方法清单供手动展开
+        if (remaining.isEmpty()) {
             return component
         }
-        return null
+        val items = component.items.filter { item -> matchesItem(rowContext, item, remaining) }
+        if (items.isEmpty()) {
+            return null
+        }
+        return component.copy(items = items)
     }
 
-    private fun matches(item: LuckyItemNode, needle: String): Boolean {
-        val texts = when (item) {
-            is LuckyItemNode.Api ->
-                listOfNotNull(
-                    item.name,
-                    item.httpMethod,
-                    item.subtitle,
-                    item.signature,
-                    item.declaredIn,
-                    item.comment?.text
-                )
-            is LuckyItemNode.Function -> listOfNotNull(item.name, item.subtitle, item.comment?.text)
+    private fun rowContextOf(
+        component: LuckyComponentNode,
+        inheritedTexts: List<String>
+    ): List<String> = buildList(inheritedTexts.size + 4) {
+        addAll(inheritedTexts)
+        add(component.title.lowercase())
+        add(component.qualifiedName.lowercase())
+        component.subtitle?.let { add(it.lowercase()) }
+        component.comment?.text?.let { add(visibleCommentText(it).lowercase()) }
+    }
+
+    private fun itemTexts(item: LuckyItemNode): List<String> = when (item) {
+        is LuckyItemNode.Api -> listOfNotNull(
+            item.name,
+            item.httpMethod,
+            item.subtitle,
+            item.signature,
+            item.declaredIn,
+            item.comment?.text?.let(::visibleCommentText)
+        )
+        is LuckyItemNode.Function -> listOfNotNull(
+            item.name,
+            item.subtitle,
+            item.comment?.text?.let(::visibleCommentText)
+        )
+    }.map { it.lowercase() }
+
+    private fun matchesItem(
+        rowContext: List<String>,
+        item: LuckyItemNode,
+        needles: Collection<String>
+    ): Boolean {
+        val texts = rowContext + itemTexts(item)
+        return needles.all { needle -> texts.any { it.contains(needle) } }
+    }
+
+    private fun unmatched(needles: Collection<String>, texts: Collection<String>): List<String> =
+        needles.filter { needle -> texts.none { it.contains(needle) } }
+
+    private fun collectAutoExpanded(
+        container: LuckyProjectNode,
+        inheritedTexts: List<String>,
+        needles: List<String>,
+        result: MutableSet<String>
+    ) {
+        val context = inheritedTexts + container.name.lowercase()
+        container.groups.forEach { group ->
+            collectGroupAutoExpanded(group, context, needles, result)
         }
-        return texts.any { it.lowercase().contains(needle) }
+        container.children.forEach { child ->
+            collectAutoExpanded(child, context, needles, result)
+        }
+    }
+
+    private fun collectGroupAutoExpanded(
+        group: LuckyGroupNode,
+        inheritedTexts: List<String>,
+        needles: List<String>,
+        result: MutableSet<String>
+    ) {
+        val context = inheritedTexts + group.title.lowercase()
+        group.packages.forEach { pkg ->
+            val packageContext = context + pkg.name.lowercase()
+            pkg.components.forEach { component ->
+                val rowContext = rowContextOf(component, packageContext)
+                val remaining = unmatched(needles, rowContext)
+                if (remaining.isNotEmpty() &&
+                    component.items.any { item -> matchesItem(rowContext, item, remaining) }
+                ) {
+                    result += component.qualifiedName
+                }
+            }
+        }
     }
 }
