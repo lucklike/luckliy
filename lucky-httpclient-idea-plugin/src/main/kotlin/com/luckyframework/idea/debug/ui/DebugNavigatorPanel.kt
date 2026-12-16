@@ -190,7 +190,16 @@ class DebugNavigatorPanel(
 
     private val executor = DebugCallExecutor { request, timeout ->
         val current = module ?: throw IllegalStateException("Module not found: ${target.moduleName}")
-        service.invoke(current, request, timeout)
+        // 记录正在等待的请求 id：取消按钮据此中断容器侧执行并放弃等待
+        pendingInvokeId = request.id
+        try {
+            service.invoke(current, request, timeout)
+        } finally {
+            // 只清理自己那次请求；取消后用户可能已经开始新的调用
+            if (pendingInvokeId == request.id) {
+                pendingInvokeId = null
+            }
+        }
     }
 
     private val alarmDisposable = Disposer.newDisposable("lucky.debug.panel")
@@ -572,10 +581,12 @@ class DebugNavigatorPanel(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            if (ApplicationManager.getApplication().isDispatchThread) {
-                installJsonFoldRegions(editor)
-            } else {
-                scheduleJsonFoldRegions(editor)
+            // EditorTextField 可能在 Hierarchy/Component 事件里创建编辑器（非用户活动），
+            // 折叠与校验会提交文档；写安全时同步执行，否则排到写安全事件
+            runInWriteSafeContext {
+                if (!editor.isDisposed) {
+                    installJsonFoldRegions(editor)
+                }
             }
         }
     }.apply {
@@ -1397,28 +1408,32 @@ class DebugNavigatorPanel(
          * 画错误（波浪线 + 行尾红字）。
          */
         fun refreshValidation() {
-            when (mode) {
-                DebugLabelMode.SIMPLE -> {
-                    refreshJsonHints(emptyList())
-                    showPageError(DebugParameterValidator.validateText(currentText, parameter))
-                }
-
-                DebugLabelMode.JSON -> {
-                    showPageError(null)
-                    refreshJsonHints(jsonIssues())
-                    // 立即给 key 上色，避免 daemon 触发前的绿→紫闪烁
-                    editors[DebugLabelMode.JSON]?.currentEditor(false)?.let {
-                        JsonPropertyKeyHighlighter.refresh(it)
+            // 校验会按 PSI 提交 JSON 文档（inlay 与 key 高亮）；文档变更等非用户
+            // 活动事件下不在写安全上下文，写安全时同步执行，否则排到写安全事件
+            runInWriteSafeContext {
+                when (mode) {
+                    DebugLabelMode.SIMPLE -> {
+                        refreshJsonHints(emptyList())
+                        showPageError(DebugParameterValidator.validateText(currentText, parameter))
                     }
-                }
 
-                DebugLabelMode.JAVA -> {
-                    // 骨架错误直接标在代码区域；执行前会再次拦截，避免编译错误进后台
-                    showPageError(null)
-                    refreshJsonHints(emptyList())
-                    refreshSkeletonHints()
-                    // 骨架文本变化会改变重置按钮的可用状态
-                    javaToolbar.updateActionsIfMounted()
+                    DebugLabelMode.JSON -> {
+                        showPageError(null)
+                        refreshJsonHints(jsonIssues())
+                        // 立即给 key 上色，避免 daemon 触发前的绿→紫闪烁
+                        editors[DebugLabelMode.JSON]?.currentEditor(false)?.let {
+                            JsonPropertyKeyHighlighter.refresh(it)
+                        }
+                    }
+
+                    DebugLabelMode.JAVA -> {
+                        // 骨架错误直接标在代码区域；执行前会再次拦截，避免编译错误进后台
+                        showPageError(null)
+                        refreshJsonHints(emptyList())
+                        refreshSkeletonHints()
+                        // 骨架文本变化会改变重置按钮的可用状态
+                        javaToolbar.updateActionsIfMounted()
+                    }
                 }
             }
         }
@@ -1724,7 +1739,8 @@ class DebugNavigatorPanel(
     private val resultView = DebugResultView(
         project,
         moduleProvider = { module },
-        targetProvider = { target }
+        targetProvider = { target },
+        onCancelInvoke = { cancelInvoke() }
     )
 
     /** Result 页：只读结果视图；容器未启动时由执行按钮自动启动，不再单独提示。 */
@@ -2350,6 +2366,25 @@ class DebugNavigatorPanel(
 
     /** busy 期间的进度文案；失败时 [refreshSnapshot] 会优先展示失败提示。 */
     private var busyMessage = ""
+
+    /**
+     * 正在等待响应的调用 id；由后台请求线程写入，取消时读。
+     *
+     * 容器侧的执行线程与本地等待都按这个 id 中断，请求结束或取消后清空。
+     */
+    @Volatile
+    private var pendingInvokeId: String? = null
+
+    /**
+     * 调用代次。
+     *
+     * 每次发起调用与手动取消都会递增，后台回调据此丢弃过期结果——
+     * 取消后容器里迟到的响应不能再覆盖已经切到取消态的 Result 页。
+     */
+    private var invokeGeneration = 0
+
+    /** 当前调用的日志窗口；取消时需要手动关闭，否则 Logs 会持续追加。 */
+    private var invokeLogWindow: LogWindow? = null
 
     /**
      * 本次调用前刚完成（或正在等待）的容器启动耗时。
@@ -3960,9 +3995,13 @@ class DebugNavigatorPanel(
         pendingStartupMs = -1L
         clearLogs()
         val logWindow = openLogWindow()
+        invokeLogWindow = logWindow
+        // 取消后后台线程仍会回到这里，代次不一致就丢弃这次结果，不再覆盖取消态
+        val generation = ++invokeGeneration
         setBusy(true, "Invoking…")
-        // 执行期间清空上一次结果并展示加载动画，结果回来后覆盖
-        resultView.showLoading("Invoking method…", target.displayName)
+        // 执行期间清空上一次结果并展示加载动画，结果回来后覆盖；
+        // 加载卡片带 Cancel 按钮，长耗时调用不用一直干等
+        resultView.showLoading("Invoking method…", target.displayName, cancellable = true)
         AppExecutorUtil.getAppExecutorService().execute {
             try {
                 val outcome = executor.invoke(
@@ -3974,6 +4013,10 @@ class DebugNavigatorPanel(
                     scriptSource = scriptSource
                 )
                 ui {
+                    if (generation != invokeGeneration) {
+                        return@ui
+                    }
+                    invokeLogWindow = null
                     closeLogWindow(logWindow)
                     recordCallHistory(values, jsonText, labelInputs, scriptSource, outcome, startupMs)
                     renderOutcome(outcome)
@@ -3986,6 +4029,10 @@ class DebugNavigatorPanel(
                     e.message ?: e.javaClass.name
                 )
                 ui {
+                    if (generation != invokeGeneration) {
+                        return@ui
+                    }
+                    invokeLogWindow = null
                     closeLogWindow(logWindow)
                     recordCallHistory(values, jsonText, labelInputs, scriptSource, failure, startupMs)
                     showMessage("Unexpected error: ${e.message ?: e.javaClass.name}")
@@ -3993,6 +4040,33 @@ class DebugNavigatorPanel(
                 }
             }
         }
+    }
+
+    /**
+     * 取消正在等待的调用。
+     *
+     * 让后台等待线程立即返回，同时请求容器中断目标方法的执行线程，界面直接切到取消态；
+     * 之后到达的响应由 [invokeGeneration] 丢弃。中断只是设置标志，方法若忽略中断仍会跑完，
+     * 因此这里只说明“停止等待”，不谎称已经终止。
+     */
+    private fun cancelInvoke() {
+        if (!busy) {
+            return
+        }
+        invokeGeneration++
+        val current = module
+        val requestId = pendingInvokeId
+        if (current != null && requestId != null) {
+            service.cancelInvoke(current, requestId)
+        }
+        pendingInvokeId = null
+        invokeLogWindow?.let { closeLogWindow(it) }
+        invokeLogWindow = null
+        showMessage(
+            "Invocation cancelled\n\n${target.displayName}\n" +
+                "Waiting for the response stopped. The method may still be running inside the container."
+        )
+        setBusy(false, "")
     }
 
     /** 当前模块的轻量容器状态：只读 volatile 状态，不复制日志。 */
@@ -4045,7 +4119,10 @@ class DebugNavigatorPanel(
             // 用户感知的“启动容器”包含停旧容器、编译与 Spring 启动，整段计时
             val startedNs = System.nanoTime()
             val result = try {
-                service.start(current, programArgs = DebugContainerService.programArgsFor(webServer))
+                service.start(
+                    current,
+                    programArgs = DebugContainerService.programArgsFor(webServer)
+                )
             } catch (e: Throwable) {
                 DebugContainerService.StartResult.Failed(e.message ?: e.javaClass.name, emptyList())
             }
@@ -4897,14 +4974,24 @@ class DebugNavigatorPanel(
             object : EditorTextField(text, project, fileType) {
                 override fun onEditorAdded(editor: Editor) {
                     super.onEditorAdded(editor)
-                    onEditorAdded?.invoke(editor)
+                    // onEditorAdded 可能由 Hierarchy/Component 事件触发（非用户活动），
+                    // 回调里的 key 上色会提交文档；写安全时同步，否则排到写安全事件
+                    onEditorAdded?.let { callback ->
+                        runInWriteSafeContext {
+                            if (!editor.isDisposed) callback(editor)
+                        }
+                    }
                 }
             }
         } else {
             object : EditorTextField(document, project, fileType) {
                 override fun onEditorAdded(editor: Editor) {
                     super.onEditorAdded(editor)
-                    onEditorAdded?.invoke(editor)
+                    onEditorAdded?.let { callback ->
+                        runInWriteSafeContext {
+                            if (!editor.isDisposed) callback(editor)
+                        }
+                    }
                 }
             }
         }

@@ -21,6 +21,7 @@ import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
+import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Dimension
@@ -453,13 +454,19 @@ internal class DebugCallHistoryComparePanel(
                 psiEnabled = wantsPsi
             }
             val currentField = field ?: return
-            if (currentField.text != text) {
-                currentField.text = text
+            // 主题切换、服务通知等非用户活动路径刷新对比视图时不处于写安全上下文，
+            // 写文本与安装差异高亮需要写安全调度；写安全时同步执行
+            runInWriteSafeContext {
+                val existing = currentField.getEditor(false)
+                if (existing?.isDisposed == true) return@runInWriteSafeContext
+                if (currentField.text != text) {
+                    currentField.text = text
+                }
+                textLength = text.length
+                ranges = diffRanges
+                captureEditor(currentField.getEditor(false) as? EditorEx)
+                applyHighlights()
             }
-            textLength = text.length
-            ranges = diffRanges
-            captureEditor(currentField.getEditor(false) as? EditorEx)
-            applyHighlights()
         }
 
         private fun captureEditor(candidate: EditorEx?) {

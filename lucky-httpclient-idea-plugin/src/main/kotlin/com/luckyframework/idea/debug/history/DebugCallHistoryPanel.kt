@@ -9,6 +9,8 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.JBColor
@@ -52,7 +54,6 @@ import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
 import javax.swing.table.AbstractTableModel
-import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.table.TableCellRenderer
 
 /** 调用历史行右键菜单的动作位置；平台要求唯一，避免日志输出来源告警。 */
@@ -103,6 +104,18 @@ class DebugCallHistoryPanel(
 
     /** 鼠标悬停的记录行；分组行与空白区域为 -1。 */
     private var hoveredRow = -1
+
+    /**
+     * 表格字体：与 JSON 结果表格一致的编辑器等宽字体。
+     *
+     * JTable 不会像编辑器文本层那样自动补 CJK 字形，这里用平台组合字体
+     * 保住等宽 ASCII 字形同时让中文有可用字形；取不到时退回 UI 标签字体。
+     * 分组标题、单元格渲染器都读 `table.font`，这里统一设置即可全部生效。
+     */
+    private val cellFont: Font = runCatching {
+        val editor = EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN)
+        UIUtil.getFontWithFallback(editor) ?: editor
+    }.getOrDefault(UIUtil.getLabelFont())
 
     private val tableModel = object : AbstractTableModel() {
         override fun getRowCount(): Int = visibleRows.size
@@ -174,7 +187,9 @@ class DebugCallHistoryPanel(
             }
         }
     }.apply {
-        rowHeight = JBUI.scale(24)
+        font = cellFont
+        // 行高按等宽字体实际高度兜底，避免中文回退字体被裁切
+        rowHeight = maxOf(JBUI.scale(24), getFontMetrics(cellFont).height + JBUI.scale(2))
         showHorizontalLines = false
         showVerticalLines = false
         intercellSpacing = Dimension(0, 0)
@@ -271,8 +286,30 @@ class DebugCallHistoryPanel(
         add(tableScroll, TABLE_CARD)
     }
 
-    private val countLabel = JBLabel("").apply {
-        foreground = UIUtil.getLabelDisabledForeground()
+    /** 命中计数胶囊：灰色圆角背景，贴在搜索框内右侧单行展示。 */
+    private val countLabel = object : JBLabel("") {
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(
+                    RenderingHints.KEY_ANTIALIASING,
+                    RenderingHints.VALUE_ANTIALIAS_ON
+                )
+                g2.color = GROUP_PILL_BACKGROUND
+                // 圆角半径取高度，与搜索框内其它胶囊同一形态
+                g2.fillRoundRect(0, 0, width - 1, height - 1, height, height)
+            } finally {
+                g2.dispose()
+            }
+            super.paintComponent(g)
+        }
+    }.apply {
+        isOpaque = false
+        // 与日期分组文案同一字体与前景色（加粗、略小一号）
+        font = table.font.deriveFont(Font.BOLD)
+            .deriveFont((table.font.size2D - 1f).coerceAtLeast(6f))
+        foreground = UIUtil.getLabelForeground()
+        border = JBUI.Borders.empty(1, 8, 1, 8)
     }
 
     private val clearButton = JButton(AllIcons.Actions.GC).apply {
@@ -290,11 +327,12 @@ class DebugCallHistoryPanel(
     /** 方法过滤胶囊：从调试标签右键进入时贴在搜索框内，作为前置组件展示。 */
     private val methodChip = MethodFilterChip(::clearMethodFilter)
 
-    /** 过滤搜索框：圆角外框内嵌方法过滤胶囊与搜索条件胶囊，回车固化当前搜索词。 */
+    /** 过滤搜索框：圆角外框内嵌方法过滤胶囊、搜索条件胶囊与计数胶囊，回车固化当前搜索词。 */
     private val searchField = TieredSearchField().apply {
         textEditor.emptyText.text = "Filter calls by time, method, status, duration, or arguments"
         toolTipText = "Filter recorded calls"
         setLeadingComponent(methodChip)
+        setTrailingComponent(countLabel)
         addSearchListener { onFilterChanged() }
     }
 
@@ -304,7 +342,6 @@ class DebugCallHistoryPanel(
         add(
             JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
                 isOpaque = false
-                add(countLabel)
                 add(clearButton)
             },
             BorderLayout.EAST
@@ -560,6 +597,33 @@ class DebugCallHistoryPanel(
             row,
             column
         )
+    }
+
+    /** 渲染指定行列的单元格；测试据此验证命中态下单元格仍是纯文本、绝不折行。 */
+    internal fun cellForTest(row: Int, column: Int): Component? {
+        if (row < 0 || row >= visibleRows.size) {
+            return null
+        }
+        return table.columnModel.getColumn(column).cellRenderer?.getTableCellRendererComponent(
+            table,
+            tableModel.getValueAt(row, column),
+            false,
+            false,
+            row,
+            column
+        )
+    }
+
+    /** 计数胶囊当前文案；供测试验证搜索框内右侧的命中计数。 */
+    internal fun countLabelForTest(): String = countLabel.text
+
+    /** 计数胶囊是否挂在搜索框内部（而非工具栏独立位置）。 */
+    internal fun countLabelInsideSearchFieldForTest(): Boolean {
+        var parent: Component? = countLabel.parent
+        while (parent != null && parent !== searchField) {
+            parent = parent.parent
+        }
+        return parent === searchField
     }
 
     /** 重建过滤结果、模块分组并同步表格、计数与详情。 */
@@ -859,9 +923,8 @@ class DebugCallHistoryPanel(
     private fun updateCount(scopedTotal: Int, allTotal: Int) {
         val filtered = visibleRecords.size
         countLabel.text = when {
-            filtered != scopedTotal -> "$filtered of $scopedTotal calls"
-            scopedTotal == 1 -> "1 call"
-            else -> "$scopedTotal calls"
+            filtered != scopedTotal -> "$filtered/$scopedTotal"
+            else -> "$scopedTotal"
         }
         clearButton.isEnabled = allTotal > 0
     }
@@ -919,23 +982,10 @@ class DebugCallHistoryPanel(
     }
 
     /**
-     * 命中过滤词的单元格片段高亮。
-     *
-     * 高亮只包裹匹配文本，其余文本继承各列原本的前景色；无命中时返回纯文本，
-     * 避免没必要的 HTML 解析。
-     */
-    private fun highlighted(value: Any?): String = DebugCallHistorySearch.highlight(
-        value as? String ?: "",
-        activeQueries,
-        if (JBColor.isBright()) MATCH_BACKGROUND_LIGHT else MATCH_BACKGROUND_DARK,
-        if (JBColor.isBright()) MATCH_FOREGROUND_LIGHT else MATCH_FOREGROUND_DARK
-    )
-
-    /**
      * 分组标题行底色：标题文字由 [paintGroupTitles] 按整行宽度统一绘制，
      * 单元格只负责填充分组底色。返回 true 表示已处理，调用方不再走普通记录的高亮逻辑。
      */
-    private fun DefaultTableCellRenderer.renderGroupRow(row: Int): Boolean {
+    private fun JLabel.renderGroupRow(row: Int): Boolean {
         val group = visibleRows.getOrNull(row) as? DebugCallHistoryRow.Group ?: return false
         icon = null
         text = ""
@@ -1087,7 +1137,13 @@ class DebugCallHistoryPanel(
     }
 
     /** 时间列：正常前景色；记录行再缩进一级，视觉上明确挂在日期分组下。 */
-    private inner class DimRenderer : DefaultTableCellRenderer() {
+    private inner class DimRenderer : HistoryCellLabel(), TableCellRenderer {
+
+        init {
+            // 填满整格矩形底色，滚动/局部重绘时清除分组胶囊残影
+            isOpaque = true
+        }
+
         override fun getTableCellRendererComponent(
             table: JTable,
             value: Any?,
@@ -1096,9 +1152,10 @@ class DebugCallHistoryPanel(
             row: Int,
             column: Int
         ): Component {
-            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
             if (renderGroupRow(row)) return this
-            text = highlighted(value)
+            font = table.font
+            val text = value as? String ?: ""
+            setCellText(text, DebugCallHistorySearch.matchRanges(text, activeQueries))
             foreground = if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
             // 模块 8px → 日期 24px → 记录 40px，三级缩进形成清晰的树形层次
@@ -1117,7 +1174,7 @@ class DebugCallHistoryPanel(
 
         private val chip = DebugTagChip()
 
-        private val nameLabel = JLabel().apply {
+        private val nameLabel = HistoryCellLabel().apply {
             verticalAlignment = SwingConstants.CENTER
         }
 
@@ -1167,7 +1224,8 @@ class DebugCallHistoryPanel(
             nameLabel.isVisible = true
             font = table.font
             nameLabel.font = table.font
-            nameLabel.text = highlighted(value)
+            val text = value as? String ?: ""
+            nameLabel.setCellText(text, DebugCallHistorySearch.matchRanges(text, activeQueries))
             nameLabel.foreground =
                 if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
@@ -1196,7 +1254,13 @@ class DebugCallHistoryPanel(
     }
 
     /** 状态列：成功绿色、失败红色，与结果页的状态徽标同一套颜色。 */
-    private inner class StatusRenderer : DefaultTableCellRenderer() {
+    private inner class StatusRenderer : HistoryCellLabel(), TableCellRenderer {
+
+        init {
+            // 填满整格矩形底色，滚动/局部重绘时清除分组胶囊残影
+            isOpaque = true
+        }
+
         override fun getTableCellRendererComponent(
             table: JTable,
             value: Any?,
@@ -1205,9 +1269,9 @@ class DebugCallHistoryPanel(
             row: Int,
             column: Int
         ): Component {
-            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
             if (renderGroupRow(row)) return this
-            text = highlighted(value)
+            val text = value as? String ?: ""
+            setCellText(text, DebugCallHistorySearch.matchRanges(text, activeQueries))
             foreground = if (isSelected) {
                 table.selectionForeground
             } else if (value == "SUCCESS") {
@@ -1215,7 +1279,7 @@ class DebugCallHistoryPanel(
             } else {
                 FAILURE_COLOR
             }
-            font = font.deriveFont(Font.BOLD)
+            font = table.font.deriveFont(Font.BOLD)
             background = rowBackground(table, isSelected, row)
             border = JBUI.Borders.empty(0, 8)
             return this
@@ -1227,7 +1291,14 @@ class DebugCallHistoryPanel(
      * （首次容器/代理初始化）明显时，用次要色括号补充耗时构成（
      * startup / exec），总耗时保持原有展示语义。
      */
-    private inner class DurationRenderer : DefaultTableCellRenderer() {
+    private inner class DurationRenderer : HistoryCellLabel(), TableCellRenderer {
+
+        init {
+            horizontalAlignment = SwingConstants.RIGHT
+            // 填满整格矩形底色，滚动/局部重绘时清除分组胶囊残影
+            isOpaque = true
+        }
+
         override fun getTableCellRendererComponent(
             table: JTable,
             value: Any?,
@@ -1236,41 +1307,31 @@ class DebugCallHistoryPanel(
             row: Int,
             column: Int
         ): Component {
-            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
             if (renderGroupRow(row)) return this
+            font = table.font
             val record = (visibleRows.getOrNull(row) as? DebugCallHistoryRow.Call)?.record
-            text = durationCellText(record, highlighted(value), table, isSelected)
-            horizontalAlignment = SwingConstants.RIGHT
+            val text = value as? String ?: ""
+            val matches = DebugCallHistorySearch.matchRanges(text, activeQueries)
+            // 无过滤命中时把括号里的阶段构成画成次要色；命中时让高亮优先，
+            // 避免两套前景色互相覆盖
+            val suffix = record?.let { DebugCallHistorySearch.durationSuffix(it) }
+            val secondary = if (matches.isEmpty() && suffix != null && text.endsWith(" ($suffix)")) {
+                listOf(text.lastIndexOf(" (") until text.length)
+            } else {
+                emptyList()
+            }
+            setCellText(
+                text,
+                matches,
+                secondary,
+                if (isSelected) table.selectionForeground else UIUtil.getLabelDisabledForeground()
+            )
             foreground = if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
             border = JBUI.Borders.empty(0, 8)
             return this
         }
-
-        /**
-         * 无过滤命中时把括号部分画成次要色；命中过滤词或不需要拆分时
-         * 沿用统一的纯文本/高亮文本，避免与搜索高亮互相覆盖。
-         */
-        private fun durationCellText(
-            record: DebugCallRecord?,
-            richText: String,
-            table: JTable,
-            isSelected: Boolean
-        ): String {
-            val suffix = record?.let { DebugCallHistorySearch.durationSuffix(it) }
-            if (record == null || suffix == null) {
-                return richText
-            }
-            if (richText != DebugCallHistorySearch.formatDuration(record)) {
-                return richText
-            }
-            val secondary = if (isSelected) table.selectionForeground else UIUtil.getLabelDisabledForeground()
-            return "<html>${DebugElapsedFormat.format(record.elapsedMs)}&nbsp;" +
-                "<span style='color:${hex(secondary)};'>($suffix)</span></html>"
-        }
     }
-
-    private fun hex(color: Color): String = String.format("#%06X", color.rgb and 0xFFFFFF)
 
     override fun dispose() {
         disposed = true
@@ -1313,12 +1374,6 @@ class DebugCallHistoryPanel(
             Color(0x2F6FBE), // Sat 蓝
             Color(0x7150A8)  // Sun 紫
         )
-
-        /** 搜索命中片段：浅色主题黄底深字，深色主题暗金底亮字。 */
-        private const val MATCH_BACKGROUND_LIGHT = "#FFE58A"
-        private const val MATCH_BACKGROUND_DARK = "#5C4A12"
-        private const val MATCH_FOREGROUND_LIGHT = "#1F2328"
-        private const val MATCH_FOREGROUND_DARK = "#FFE58A"
     }
 }
 

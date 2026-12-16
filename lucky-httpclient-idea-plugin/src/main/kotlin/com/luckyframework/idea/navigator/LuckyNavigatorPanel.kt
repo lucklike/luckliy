@@ -91,6 +91,7 @@ import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.std.StdHttpClientIndex
 import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.AWTEvent
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -100,7 +101,6 @@ import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
-import java.awt.Font
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.HeadlessException
@@ -127,9 +127,7 @@ import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JLabel
-import javax.swing.JMenuItem
 import javax.swing.JPanel
-import javax.swing.JPopupMenu
 import javax.swing.JTree
 import javax.swing.KeyStroke
 import javax.swing.ScrollPaneConstants
@@ -169,6 +167,15 @@ private const val COLOR_PAGE_CONFIGURABLE_ID_PREFIX = "reference.settingsdialog.
 
 /** Navigator 右键「Add to Favorites」收藏夹选择菜单的动作位置。 */
 private const val ADD_TO_FAVORITES_POPUP_PLACE = "LuckyAddToFavoritesPopup"
+
+/** 容器栏电源按钮右键菜单的动作位置。 */
+private const val CONTAINER_POPUP_PLACE = "LuckyContainerPopup"
+
+/** 导航树节点右键菜单的动作位置。 */
+private const val NAVIGATOR_POPUP_PLACE = "LuckyNavigatorNodePopup"
+
+/** gutter 与调用历史入口的「Run With...」菜单动作位置。 */
+private const val RUN_WITH_POPUP_PLACE = "LuckyRunWithPopup"
 
 private val LOG = Logger.getInstance(LuckyNavigatorPanel::class.java)
 
@@ -1021,8 +1028,10 @@ class LuckyNavigatorPanel(
      * 导航树右键菜单。
      *
      * 模块源码方法提供「Debug Method」，点击直接打开调试页；依赖 jar 中的
-     * 方法没有模块归属，菜单直接列出「Run With...」与候选模块，每个
-     * 模块前带容器状态电源图标，点击即用该模块打开调试页。其它行不弹菜单。
+     * 方法没有模块归属，菜单列出「Run With...」与候选模块，每个模块前带
+     * 容器状态电源图标，点击即用该模块打开调试页。其它行不弹菜单。
+     *
+     * 菜单统一由平台 [ActionManager] 生成，项间距、图标列与悬停样式与 IDE 原生菜单一致。
      */
     private fun showNavigatorContextMenu(event: MouseEvent): Boolean {
         if (!event.isPopupTrigger) {
@@ -1031,23 +1040,22 @@ class LuckyNavigatorPanel(
         val path = tree.getPathForLocation(event.x, event.y) ?: return false
         val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return false
         // 组件行：提供跳转源码与整组件收藏入口；其余行没有菜单
-        val component = (node.userObject as? NodeData.Component)?.node
-        if (component != null) {
+        val componentNode = (node.userObject as? NodeData.Component)?.node
+        if (componentNode != null) {
             tree.requestFocusInWindow()
             selectContextRow(path)
-            val targets = selectedFavoriteTargets()
-            val menu = JPopupMenu()
-            val jumpItem = JMenuItem("Jump to Source", AllIcons.General.Locate)
-            jumpItem.addActionListener {
-                if (component.psiClass.isValid) {
-                    navigate(component.psiClass)
-                } else {
-                    refresh()
+            val group = DefaultActionGroup()
+            group.add(
+                platformAction("Jump to Source", AllIcons.General.Locate) {
+                    if (componentNode.psiClass.isValid) {
+                        navigate(componentNode.psiClass)
+                    } else {
+                        refresh()
+                    }
                 }
-            }
-            menu.add(jumpItem)
-            appendFavoriteMenuItem(menu, targets, event)
-            menu.show(tree, event.x, event.y)
+            )
+            appendFavoriteAction(group, selectedFavoriteTargets(), event)
+            showTreePopup(group, event)
             return true
         }
         val item = debugItemOf(node) ?: return false
@@ -1055,21 +1063,27 @@ class LuckyNavigatorPanel(
         tree.requestFocusInWindow()
         selectContextRow(path)
         val targets = selectedFavoriteTargets()
-        val menu = JPopupMenu()
         if (projectNodeFor(path)?.kind == LuckyProjectKind.MODULE) {
-            val debugMenuItem = JMenuItem(DEBUG_METHOD_TOOLTIP, DEBUG_ICON)
-            debugMenuItem.addActionListener { openDebug(item) }
-            menu.add(debugMenuItem)
-            appendFavoriteMenuItem(menu, targets, event)
-        } else {
-            // 依赖 jar 方法：先显示标题与加载态，候选模块在后台解析后填入；
-            // 收藏入口由 populateDebugWithModules 在重建菜单时补回
-            menu.add(debugWithHeader())
-            menu.add(disabledMenuItem(MODULES_LOADING))
-            populateDebugWithModules(menu, item, event, targets)
+            val group = DefaultActionGroup()
+            group.add(platformAction(DEBUG_METHOD_TOOLTIP, DEBUG_ICON) { openDebug(item) })
+            appendFavoriteAction(group, targets, event)
+            showTreePopup(group, event)
+            return true
         }
-        menu.show(tree, event.x, event.y)
+        // 依赖 jar 方法：候选模块需要 read action，后台解析完成后再弹菜单
+        populateDebugWithModules(item, event, targets)
         return true
+    }
+
+    /** 在鼠标位置弹出导航树菜单，数据上下文用面板根组件（见 [showContainerContextMenu]）。 */
+    private fun showTreePopup(group: DefaultActionGroup, event: MouseEvent) {
+        if (!event.component.isShowing) {
+            return
+        }
+        val popup = ActionManager.getInstance()
+            .createActionPopupMenu(NAVIGATOR_POPUP_PLACE, group)
+        popup.setTargetComponent(component)
+        popup.component.show(event.component, event.x, event.y)
     }
 
     /**
@@ -1107,22 +1121,24 @@ class LuckyNavigatorPanel(
         return targets
     }
 
-    /** 右键菜单末尾的收藏入口；异步重建菜单后也要重新追加。 */
-    private fun appendFavoriteMenuItem(
-        menu: JPopupMenu,
+    /** 右键菜单末尾的收藏入口；平台菜单里用分隔线 + 动作呈现。 */
+    private fun appendFavoriteAction(
+        group: DefaultActionGroup,
         targets: List<FavoriteTarget>,
         event: MouseEvent
     ) {
-        menu.addSeparator()
-        val addFavorite = JMenuItem(ADD_TO_FAVORITES, LuckyIcons.Favorites)
-        addFavorite.toolTipText = when {
+        group.add(Separator.getInstance())
+        val description = when {
             targets.size > 1 -> "Organize the selected ${targets.size} items into a favorite folder"
             targets.singleOrNull() is FavoriteTarget.Component ->
                 "Organize this component into a favorite folder"
             else -> "Organize this API into a favorite folder"
         }
-        addFavorite.addActionListener { showAddToFavoritesMenu(targets, event.component, Point(event.x, event.y)) }
-        menu.add(addFavorite)
+        group.add(
+            platformAction(ADD_TO_FAVORITES, LuckyIcons.Favorites, description = description) {
+                showAddToFavoritesMenu(targets, event.component, Point(event.x, event.y))
+            }
+        )
     }
 
     /**
@@ -1472,21 +1488,20 @@ class LuckyNavigatorPanel(
         return null
     }
 
-    /** 「Run With...」分组标题：禁用项让平台按菜单标题样式绘制。 */
-    private fun debugWithHeader(): JMenuItem = JMenuItem(RUN_WITH_TOOLTIP, DEBUG_ICON).apply {
-        isEnabled = false
-        // 禁用项默认把图标灰化，固定禁用态也使用原色小飞机
-        disabledIcon = DEBUG_ICON
-        font = font.deriveFont(Font.BOLD)
-    }
+    /** 「Run With...」分组标题：禁用动作让平台按普通项绘制但不可点击。 */
+    private fun runWithHeader(): AnAction =
+        platformAction(RUN_WITH_TOOLTIP, DEBUG_ICON, enabled = false) {}
 
-    private fun disabledMenuItem(text: String): JMenuItem = JMenuItem(text).apply {
-        isEnabled = false
-    }
+    /**
+     * 「Run With...」菜单的右键代次。
+     *
+     * 候选模块要后台解析，菜单只能在回调里弹出；连续右键时只保留最后一次，
+     * 避免旧结果迟到后再叠出一个菜单。
+     */
+    private var moduleMenuGeneration = 0
 
-    /** 后台解析候选模块后填入菜单；菜单已关闭时修改不会产生副作用。 */
+    /** 后台解析候选模块后再弹菜单；解析需要 read action，不能同步在菜单构建时做。 */
     private fun populateDebugWithModules(
-        menu: JPopupMenu,
         item: LuckyItemNode.Api,
         event: MouseEvent,
         favoriteTargets: List<FavoriteTarget>
@@ -1494,40 +1509,46 @@ class LuckyNavigatorPanel(
         val method = item.element as? PsiMethod ?: return
         // 继承方法按展示它的组件类反查依赖，代理对象也按组件类创建
         val owner = item.ownerClass?.takeIf { it.isValid } ?: method.containingClass
+        val generation = ++moduleMenuGeneration
         ReadAction.nonBlocking<List<String>> {
             owner?.let { LibraryModuleResolver.resolve(it) }.orEmpty().map { it.name }
         }.finishOnUiThread(ModalityState.nonModal()) { moduleNames ->
-            if (disposed || project.isDisposed) {
+            if (disposed || project.isDisposed || generation != moduleMenuGeneration) {
                 return@finishOnUiThread
             }
-            menu.removeAll()
-            menu.add(debugWithHeader())
-            addModuleItems(menu, method, moduleNames, prefill = null, ownerClass = owner)
-            appendFavoriteMenuItem(menu, favoriteTargets, event)
-            // 菜单已经显示时，内容变化不会自动调整尺寸，重新 pack 才能看到新项
-            menu.pack()
-            menu.revalidate()
-            menu.repaint()
+            val group = DefaultActionGroup()
+            addModuleActions(group, method, moduleNames, prefill = null, ownerClass = owner)
+            appendFavoriteAction(group, favoriteTargets, event)
+            showTreePopup(group, event)
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /** 模块项：带状态的电源图标 + 模块名，点击直接用该模块打开调试页。 */
-    private fun addModuleItems(
-        menu: JPopupMenu,
+    private fun addModuleActions(
+        group: DefaultActionGroup,
         method: PsiMethod,
         moduleNames: List<String>,
         prefill: DebugCallRecord?,
         ownerClass: PsiClass?
     ) {
+        group.add(runWithHeader())
         if (moduleNames.isEmpty()) {
-            menu.add(disabledMenuItem(NO_DEBUG_MODULE))
+            group.add(platformAction(NO_DEBUG_MODULE, enabled = false) {})
             return
         }
         for (name in moduleNames) {
-            val item = JMenuItem(name, ContainerPowerIcon(containerStateOf(name)))
-            item.toolTipText = "Debug ${method.name} with module $name"
-            item.addActionListener { openLibraryMethod(method, name, prefill, ownerClass) }
-            menu.add(item)
+            // 已连接调试会话的容器在模块名后标注，图标也换成绿色小虫子，与容器栏保持一致
+            val debug = containerDebugOf(name)
+            val label = if (debug) "$name (Debug)" else name
+            group.add(
+                platformAction(
+                    label,
+                    ContainerPowerIcon(containerStateOf(name), debug),
+                    description = "Debug ${method.name} with module $name"
+                ) {
+                    openLibraryMethod(method, name, prefill, ownerClass)
+                }
+            )
         }
     }
 
@@ -1536,26 +1557,30 @@ class LuckyNavigatorPanel(
         if (disposed || project.isDisposed || !request.method.isValid) {
             return
         }
-        val menu = JPopupMenu()
-        menu.add(debugWithHeader())
-        addModuleItems(
-            menu,
+        val group = DefaultActionGroup()
+        // 与导航树右键共用代次：让可能还在后台解析的旧菜单不再叠在上面
+        moduleMenuGeneration++
+        addModuleActions(
+            group,
             request.method,
             request.moduleNames,
             request.prefill,
             request.ownerClass
         )
         val pointer = MouseInfo.getPointerInfo()?.location ?: return
-        // 平台弹窗工厂要求 owner 非空且正在显示；gutter 点击后焦点可能落回工具窗，
-        // 依次回退到面板与 IDE 主窗口，避免 getPopup 抛空指针
+        // 平台弹窗要求 owner 非空且正在显示；gutter 点击后焦点可能落回工具窗，
+        // 依次回退到面板与 IDE 主窗口，避免弹不出菜单
         val owner = WindowManager.getInstance().getFocusedComponent(project)?.takeIf { it.isShowing }
             ?: component.takeIf { it.isShowing }
             ?: WindowManager.getInstance().getIdeFrame(project)?.component?.takeIf { it.isShowing }
             ?: return
-        // JPopupMenu.show 的坐标相对 owner，屏幕坐标需要先换算
+        val popup = ActionManager.getInstance()
+            .createActionPopupMenu(RUN_WITH_POPUP_PLACE, group)
+        popup.setTargetComponent(component)
+        // 菜单.show 的坐标相对 invoker，屏幕坐标需要先换算
         val local = Point(pointer)
         SwingUtilities.convertPointFromScreen(local, owner)
-        menu.show(owner, local.x, local.y)
+        popup.component.show(owner, local.x, local.y)
     }
 
     /** 用用户选中的模块打开依赖 jar 方法的调试页。 */
@@ -2004,16 +2029,56 @@ class LuckyNavigatorPanel(
 
     private fun iconOf(action: ContainerAction): Icon = when (action) {
         ContainerAction.START -> AllIcons.Actions.Execute
+        ContainerAction.DEBUG_START -> AllIcons.Actions.StartDebugger
+        ContainerAction.START_DEBUG -> AllIcons.Actions.StartDebugger
         ContainerAction.RESTART -> AllIcons.Actions.Restart
         ContainerAction.STOP -> AllIcons.Actions.Suspend
         ContainerAction.LOG -> AllIcons.Debugger.Console
+    }
+
+    /** 调试会话发起失败统一弹通知；启动后附加与运行中附加共用。 */
+    private fun notifyDebugSessionFailure(failure: String) {
+        NotificationGroupManager.getInstance()
+            .getNotificationGroup(NOTIFICATION_GROUP_ID)
+            .createNotification("Unable to Start Debug Session", failure, NotificationType.ERROR)
+            .notify(project)
+    }
+
+    /**
+     * 「Debug Start」：启动容器，就绪后立即发起 Remote JVM Debug 会话。
+     *
+     * 启动是阻塞的（编译 + 等子进程就绪）只能放后台，而调试配置必须在 EDT 上
+     * 创建，所以启动成功后再切回 EDT 附加。启动本身失败时不附加：容器栏与
+     * Logs 已经展示了失败原因，再叠一个调试弹窗只会重复。
+     */
+    private fun startContainerWithDebug(module: Module) {
+        AppExecutorUtil.getAppExecutorService().execute {
+            val result = runCatching {
+                containerService.start(
+                    module,
+                    programArgs = DebugContainerService.programArgsFor(
+                        LuckyHttpClientSettings.getInstance().isDebugWebServerEnabled
+                    )
+                )
+            }.getOrNull()
+            if (result !is DebugContainerService.StartResult.Ready) {
+                return@execute
+            }
+            ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed || disposed) {
+                    return@invokeLater
+                }
+                containerService.attachDebugSession(module)?.let { notifyDebugSessionFailure(it) }
+            }
+        }
     }
 
     /**
      * 执行容器动作。
      *
      * 启动/重启/停止会阻塞（编译、等待子进程退出），统一丢到后台线程；
-     * 查看日志只操作界面，直接在当前线程打开日志页。
+     * 查看日志只操作界面，直接在当前线程打开日志页；发起调试会话需要在 EDT
+     * 上创建平台 Remote JVM Debug 配置，直接在当前线程执行。
      */
     private fun performContainerModuleAction(moduleName: String, action: ContainerAction) {
         if (action == ContainerAction.LOG) {
@@ -2021,6 +2086,17 @@ class LuckyNavigatorPanel(
             return
         }
         val module = ModuleManager.getInstance(project).findModuleByName(moduleName) ?: return
+        if (action == ContainerAction.DEBUG_START) {
+            startContainerWithDebug(module)
+            return
+        }
+        if (action == ContainerAction.START_DEBUG) {
+            val failure = containerService.attachDebugSession(module)
+            if (failure != null) {
+                notifyDebugSessionFailure(failure)
+            }
+            return
+        }
         AppExecutorUtil.getAppExecutorService().execute {
             when (action) {
                 ContainerAction.START,
@@ -2036,6 +2112,8 @@ class LuckyNavigatorPanel(
                 ContainerAction.STOP -> runCatching { containerService.stop(module) }
 
                 // 已在上面直接处理，不会走到后台执行器
+                ContainerAction.DEBUG_START,
+                ContainerAction.START_DEBUG,
                 ContainerAction.LOG -> Unit
             }
         }
@@ -2049,8 +2127,8 @@ class LuckyNavigatorPanel(
      * 电源按钮：容器栏唯一的操作入口。
      *
      * 图标颜色表达容器状态：灰=未启动、黄=启动/重启/停止中（呼吸动效）、
-     * 绿=运行中、红=启动失败或熔断。左键在「启动」与「关闭」之间切换，
-     * 右键按状态弹出可用操作菜单。
+     * 绿=运行中、红=启动失败或熔断；容器已连接调试会话时换成绿色小虫子图标。
+     * 左键在「启动」与「关闭」之间切换，右键按状态弹出可用操作菜单。
      */
     private inner class PowerButton(private val moduleName: String) : JButton() {
 
@@ -2060,6 +2138,7 @@ class LuckyNavigatorPanel(
         }
 
         private var state: DebugContainerService.State? = null
+        private var debugActive = false
         private var stateInitialized = false
         private var pulseFrame = 0
 
@@ -2075,11 +2154,11 @@ class LuckyNavigatorPanel(
             addMouseListener(
                 object : MouseAdapter() {
                     override fun mousePressed(event: MouseEvent) {
-                        showContainerContextMenu(moduleName, state, event)
+                        showContainerContextMenu(moduleName, state, debugActive, event)
                     }
 
                     override fun mouseReleased(event: MouseEvent) {
-                        if (showContainerContextMenu(moduleName, state, event)) {
+                        if (showContainerContextMenu(moduleName, state, debugActive, event)) {
                             return
                         }
                         if (SwingUtilities.isLeftMouseButton(event) && contains(event.point)) {
@@ -2092,12 +2171,13 @@ class LuckyNavigatorPanel(
             )
         }
 
-        fun update(newState: DebugContainerService.State?) {
-            if (stateInitialized && state == newState) {
+        fun update(newState: DebugContainerService.State?, newDebugActive: Boolean) {
+            if (stateInitialized && state == newState && debugActive == newDebugActive) {
                 return
             }
             stateInitialized = true
             state = newState
+            debugActive = newDebugActive
             toolTipText = when (containerPowerAction(newState)) {
                 ContainerAction.START -> ContainerAction.START.tooltip
                 ContainerAction.STOP -> ContainerAction.STOP.tooltip
@@ -2120,23 +2200,37 @@ class LuckyNavigatorPanel(
         override fun paintComponent(g: Graphics) {
             val g2 = g.create() as Graphics2D
             try {
-                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
-                val base = containerPowerColor(state)
-                g2.color = if (containerBusy(state)) {
-                    // 呼吸动效：透明度在 35% 到 100% 之间往复
-                    val pulse = ((sin(pulseFrame * POWER_PULSE_SPEED) + 1.0) / 2.0).toFloat()
-                    Color(base.red, base.green, base.blue, (255 * (0.35f + 0.65f * pulse)).toInt())
+                if (debugActive) {
+                    // 已连接调试会话的容器：电源符号换成平台 Debug 小虫子图标，与「Start Debug Session」菜单一致；
+                    // 过渡态沿用呼吸动效，通过透明度表达启动/重启/停止中
+                    val alpha = if (containerBusy(state)) {
+                        val pulse = ((sin(pulseFrame * POWER_PULSE_SPEED) + 1.0) / 2.0).toFloat()
+                        0.35f + 0.65f * pulse
+                    } else {
+                        1f
+                    }
+                    g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha)
+                    val icon = AllIcons.Actions.StartDebugger
+                    icon.paintIcon(this, g2, (width - icon.iconWidth) / 2, (height - icon.iconHeight) / 2)
                 } else {
-                    base
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+                    val base = containerPowerColor(state)
+                    g2.color = if (containerBusy(state)) {
+                        // 呼吸动效：透明度在 35% 到 100% 之间往复
+                        val pulse = ((sin(pulseFrame * POWER_PULSE_SPEED) + 1.0) / 2.0).toFloat()
+                        Color(base.red, base.green, base.blue, (255 * (0.35f + 0.65f * pulse)).toInt())
+                    } else {
+                        base
+                    }
+                    g2.stroke = BasicStroke(JBUIScale.scale(1.6f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                    val diameter = JBUI.scale(POWER_ARC_SIZE)
+                    val left = (width - diameter) / 2
+                    val top = (height - diameter) / 2
+                    // 电源符号：顶部留缺口的圆环，加一根穿过缺口的竖线
+                    g2.drawArc(left, top, diameter, diameter, 135, 270)
+                    g2.drawLine(width / 2, top - JBUI.scale(1), width / 2, top + diameter / 2 - JBUI.scale(1))
                 }
-                g2.stroke = BasicStroke(JBUIScale.scale(1.6f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
-                val diameter = JBUI.scale(POWER_ARC_SIZE)
-                val left = (width - diameter) / 2
-                val top = (height - diameter) / 2
-                // 电源符号：顶部留缺口的圆环，加一根穿过缺口的竖线
-                g2.drawArc(left, top, diameter, diameter, 135, 270)
-                g2.drawLine(width / 2, top - JBUI.scale(1), width / 2, top + diameter / 2 - JBUI.scale(1))
             } finally {
                 g2.dispose()
             }
@@ -2149,26 +2243,42 @@ class LuckyNavigatorPanel(
      *
      * 按当前状态给出可用操作，并在事件来源组件上弹出；已弹出时返回 true，
      * 调用方据此避免同一次点击再触发左键动作。
+     *
+     * 菜单由平台 [ActionManager] 生成（与齿轮菜单同一套实现），项间距、图标列
+     * 与悬停样式跟 IDE 原生菜单一致；数据上下文用面板根组件，避免容器栏条目
+     * 重建后菜单动作被平台以“target component is not showing”跳过。
      */
     private fun showContainerContextMenu(
         moduleName: String,
         state: DebugContainerService.State?,
+        debugActive: Boolean,
         event: MouseEvent
     ): Boolean {
         if (!event.isPopupTrigger) {
             return false
         }
-        val actions = containerContextMenuActions(state)
+        val actions = containerContextMenuActions(state, debugActive)
         if (actions.isEmpty()) {
             return true
         }
-        val menu = JPopupMenu()
-        for (action in actions) {
-            val item = JMenuItem(action.tooltip, iconOf(action))
-            item.addActionListener { performContainerModuleAction(moduleName, action) }
-            menu.add(item)
+        val group = DefaultActionGroup()
+        actions.forEachIndexed { index, action ->
+            // 日志与调试各自成组：在其前加分隔线；首个菜单项前不留分隔线
+            if (index > 0 &&
+                (action == ContainerAction.LOG || action == ContainerAction.START_DEBUG)
+            ) {
+                group.add(Separator.getInstance())
+            }
+            group.add(
+                platformAction(action.tooltip, iconOf(action)) {
+                    performContainerModuleAction(moduleName, action)
+                }
+            )
         }
-        menu.show(event.component, event.x, event.y)
+        val popup = ActionManager.getInstance()
+            .createActionPopupMenu(CONTAINER_POPUP_PLACE, group)
+        popup.setTargetComponent(component)
+        popup.component.show(event.component, event.x, event.y)
         return true
     }
 
@@ -2196,6 +2306,8 @@ class LuckyNavigatorPanel(
         private var stateInitialized = false
         private var mainClass: String? = null
         private var failure: String? = null
+        private var debugActive = false
+        private var debugPort: Int? = null
 
         /** 当前调试页是否属于该模块；选中时使用高亮背景框。 */
         private var selected = false
@@ -2212,11 +2324,11 @@ class LuckyNavigatorPanel(
             nameLabel.addMouseListener(
                 object : MouseAdapter() {
                     override fun mousePressed(event: MouseEvent) {
-                        showContainerContextMenu(moduleName, state, event)
+                        showContainerContextMenu(moduleName, state, debugActive, event)
                     }
 
                     override fun mouseReleased(event: MouseEvent) {
-                        showContainerContextMenu(moduleName, state, event)
+                        showContainerContextMenu(moduleName, state, debugActive, event)
                     }
                 }
             )
@@ -2264,16 +2376,27 @@ class LuckyNavigatorPanel(
             val newState = status?.state
             val newMainClass = status?.mainClass ?: discoveredMainClass
             val newFailure = status?.failure
-            if (!stateInitialized || state != newState) {
+            val newDebugActive = status?.debugActive == true
+            val newDebugPort = status?.debugPort
+            val debugChanged = debugActive != newDebugActive
+            if (!stateInitialized || state != newState || debugChanged) {
                 stateInitialized = true
                 state = newState
-                powerButton.update(newState)
+                powerButton.update(newState, newDebugActive)
             }
-            if (mainClass != newMainClass || failure != newFailure) {
+            debugActive = newDebugActive
+            if (mainClass != newMainClass || failure != newFailure ||
+                debugPort != newDebugPort || debugChanged
+            ) {
                 mainClass = newMainClass
                 failure = newFailure
+                debugPort = newDebugPort
                 toolTipText = buildString {
                     append(moduleName)
+                    if (newDebugActive) {
+                        append(" — Debug")
+                        newDebugPort?.let { append(":").append(it) }
+                    }
                     newMainClass?.let { append(" — ").append(it) }
                     newFailure?.let { append(" — ").append(it) }
                 }
@@ -3014,8 +3137,9 @@ class LuckyNavigatorPanel(
         icon: Icon? = null,
         enabled: Boolean = true,
         shortcut: KeyStroke? = null,
+        description: String? = null,
         action: () -> Unit
-    ): AnAction = object : AnAction(text, null, icon) {
+    ): AnAction = object : AnAction(text, description, icon) {
         override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
 
         override fun update(event: AnActionEvent) {
@@ -3023,6 +3147,9 @@ class LuckyNavigatorPanel(
             // 动作状态只能在每次更新事件的 presentation 上设置
             event.presentation.isEnabled = enabled
             event.presentation.isVisible = true
+            if (description != null) {
+                event.presentation.description = description
+            }
         }
 
         override fun actionPerformed(event: AnActionEvent) = action()
@@ -3340,8 +3467,10 @@ class LuckyNavigatorPanel(
             val innerWidth = parent.width - insets.left - insets.right
             val fullWidth = buttons.sumOf { it.fullSize.width } + fullGap * (buttons.size - 1)
             val compactWidth = buttons.sumOf { it.compactSize.width } + compactGap * (buttons.size - 1)
+            // 齿轮菜单「Compact Mode」开启后无视宽度，始终只展示图标
+            val forceCompact = LuckyHttpClientSettings.getInstance().isTopPageCompactMode
             // 放不下全部文字时整排退化为图标；恢复文字多留一段缓冲，避免临界宽度反复切换
-            val useText = TopPageBarSizing.useText(
+            val useText = !forceCompact && TopPageBarSizing.useText(
                 innerWidth, fullWidth, compact, JBUI.scale(TOP_PAGE_BAR_HYSTERESIS)
             )
             compact = !useText
@@ -3835,6 +3964,23 @@ class LuckyNavigatorPanel(
                 }
             }
         )
+        group.add(
+            object : ToggleAction(
+                "Compact Mode",
+                "Show the top tabs as icons only",
+                null
+            ) {
+                override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+                override fun isSelected(event: AnActionEvent): Boolean = settings.isTopPageCompactMode
+
+                override fun setSelected(event: AnActionEvent, state: Boolean) {
+                    settings.isTopPageCompactMode = state
+                    // 重新布局页签栏：布局读取该开关决定是否强制纯图标态
+                    topPageBar.revalidate()
+                }
+            }
+        )
         group.add(Separator.getInstance())
         group.add(
             platformAction(
@@ -3921,6 +4067,10 @@ class LuckyNavigatorPanel(
     private fun containerStateForIcon(moduleName: String): DebugContainerService.State? =
         containerService.statuses().firstOrNull { it.moduleName == moduleName }?.state
 
+    /** 模块容器当前是否已连接调试会话；只读 volatile 标记，树行渲染每帧都会调用。 */
+    private fun containerDebugOf(moduleName: String): Boolean =
+        containerService.statuses().firstOrNull { it.moduleName == moduleName }?.debugActive == true
+
     /** 导航树右键收藏的目标节点：组件行或接口方法行。 */
     private sealed interface FavoriteTarget {
         data class Component(val component: LuckyComponentNode) : FavoriteTarget
@@ -3968,11 +4118,19 @@ class LuckyNavigatorPanel(
                         LuckyProjectKind.JAR -> AllIcons.Nodes.PpJar
                     }
                     appendHighlighted(data.node.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+                    // 模块行带 Debug 标识：与电源按钮上的 Debug 小虫子呼应，直观区分已连接调试会话的容器
+                    val debug = data.node.kind == LuckyProjectKind.MODULE &&
+                        containerDebugOf(data.node.name)
+                    if (debug) {
+                        append("  ")
+                        append(DEBUG_MODE_LABEL, DEBUG_MODE_ATTRIBUTES)
+                    }
                     if (data.node.componentCount > 0) {
                         append("  ${data.node.componentCount}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     }
                     toolTipText = when (data.node.kind) {
-                        LuckyProjectKind.MODULE -> data.node.name
+                        LuckyProjectKind.MODULE ->
+                            if (debug) "${data.node.name} (Debug mode)" else data.node.name
                         LuckyProjectKind.LIBRARY -> "Lucky components from dependency jars (framework built-ins and third-party extensions)"
                         LuckyProjectKind.JAR -> "Lucky components from this dependency"
                     }
@@ -4089,9 +4247,8 @@ class LuckyNavigatorPanel(
         /** 收藏成功通知组；与 plugin.xml 中 notificationGroup 的 id 保持一致。 */
         private const val NOTIFICATION_GROUP_ID = "Lucky.HttpClient.Notifications"
 
-        /** 依赖 jar 方法的模块菜单标题与加载/空状态文案。 */
+        /** 依赖 jar 方法的模块菜单标题与空状态文案。 */
         private const val RUN_WITH_TOOLTIP = "Run With..."
-        private const val MODULES_LOADING = "Loading modules..."
         private const val NO_DEBUG_MODULE = "No module depends on this library"
 
         /** 项目行容器动作图标：尺寸、图标之间的间距、与选区右端的留白（逻辑像素）。 */
@@ -4187,6 +4344,12 @@ class LuckyNavigatorPanel(
         private val REGULAR_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.REGULAR_ATTRIBUTES
 
         private val GRAYED_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.GRAYED_ATTRIBUTES
+
+        /** 模块行 Debug 标识：紫色加粗文字，提示该模块容器已连接调试会话。 */
+        private const val DEBUG_MODE_LABEL = "Debug"
+        private val DEBUG_MODE_TEXT_COLOR: Color = JBColor(Color(0x6E56CF), Color(0x9A8BF5))
+        private val DEBUG_MODE_ATTRIBUTES: SimpleTextAttributes =
+            SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, DEBUG_MODE_TEXT_COLOR)
     }
 }
 

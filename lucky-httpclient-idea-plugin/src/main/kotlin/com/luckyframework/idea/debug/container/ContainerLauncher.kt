@@ -32,6 +32,8 @@ class ContainerLauncher {
         val launcherJar: Path,
         val programArgs: List<String> = emptyList(),
         val jvmArgs: List<String> = emptyList(),
+        /** 追加的 JDWP 参数；容器默认全部携带，仅测试或特殊场景为 null。 */
+        val jdwpArgument: String? = null,
         val workingDirectory: File? = null,
         val environment: Map<String, String> = emptyMap(),
         val handshakeTimeoutMillis: Long = DEFAULT_HANDSHAKE_TIMEOUT_MILLIS,
@@ -42,6 +44,7 @@ class ContainerLauncher {
             add("-D${DebugProtocol.MAIN_CLASS_PROPERTY}=$mainClass")
             add("-Dfile.encoding=UTF-8")
             addAll(jvmArgs)
+            jdwpArgument?.let { add(it) }
             add("-cp")
             add(classpath.joinToString(File.pathSeparator))
             add(LAUNCHER_MAIN_CLASS)

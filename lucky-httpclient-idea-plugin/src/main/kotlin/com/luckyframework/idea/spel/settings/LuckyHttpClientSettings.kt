@@ -21,6 +21,9 @@ import com.luckyframework.idea.debug.protocol.DebugProtocol
  *
  * 侧边导航栏可关闭包名展示：关闭后不再渲染包节点与包名副标题。
  *
+ * 顶层页签栏可开启紧凑模式 [isTopPageCompactMode]：开启后四个页签只展示图标、
+ * 不显示文字，不受窗口宽度影响。
+ *
  * 接口调试容器默认以非 Web 方式启动，不占用端口；需要 Servlet 上下文时
  * 可打开 [isDebugWebServerEnabled] 让容器启动内嵌 Web 服务器。
  *
@@ -39,6 +42,7 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         var stdConfigMissingHint: Boolean = true,
         var environmentPreviewEnabled: Boolean = true,
         var showPackageNames: Boolean = true,
+        var topPageCompactMode: Boolean = false,
         var debugWebServerEnabled: Boolean = false,
         var debugHeaderShowsMethodPath: Boolean = true,
         var debugBundleMaxBytesMb: Int = DebugProtocol.DEFAULT_BUNDLE_MAX_BYTES_MB
@@ -96,6 +100,16 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         get() = state.showPackageNames
         set(value) {
             state.showPackageNames = value
+        }
+
+    /**
+     * 顶层页签栏紧凑模式：开启后四个页签始终只展示图标、不显示文字，
+     * 不受窗口宽度影响；关闭时按宽度自适应（宽度不足仍会自动退化为纯图标）。
+     */
+    var isTopPageCompactMode: Boolean
+        get() = state.topPageCompactMode
+        set(value) {
+            state.topPageCompactMode = value
         }
 
     /** 调试容器是否启动内嵌 Web 服务器；默认关闭，以非 Web 方式运行 Spring。 */

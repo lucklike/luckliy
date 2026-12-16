@@ -13,7 +13,8 @@ import org.junit.Test
  * [EntityCodeGenerator] 与 [EntityJavaNames] 的规则：
  *
  * - 命名清洗、默认包名/类名、关键字与保留类型名；
- * - 单文件静态内部类与独立文件两种多级结构输出；
+ * - 单文件静态内部类、独立文件与泛型包装类（BaseResult<T>）三种多级结构输出；
+ * - 属性相同或存在包含关系的类会自动合并并共享同一个类型；
  * - 类型推断（整数/长整数/大数/小数、数组并集、全 null/空集合/混合类型的 TODO 回退）；
  * - Lombok 注解覆盖关系与手动 getter/setter/toString 补齐；
  * - 各序列化框架注解保留原始 key，Fastjson 与 Fastjson2 同时选中不产生 import 冲突。
@@ -632,6 +633,71 @@ class EntityCodeGeneratorTest {
     }
 
     @Test
+    fun `non root classes extend and implement types in both nested modes`() {
+        val data = json("""{"id": 1, "child": {"name": "a"}}""")
+        val childOverride = EntityClassOverride(
+            className = "ChildInfo",
+            superClassName = "com.example.ChildBase",
+            interfaceNames = listOf("com.example.response.ChildMarker", "java.lang.Cloneable")
+        )
+        val nested = EntityCodeGenerator.generate(
+            data,
+            config(
+                className = "InheritedResponse",
+                superClassName = "com.example.BaseEntity",
+                interfaceNames = listOf("java.io.Serializable"),
+                classOverrides = mapOf(1 to childOverride)
+            )
+        )
+        val nestedContent = nested.files.single().content
+        assertTrue(
+            nestedContent.contains(
+                "public class InheritedResponse extends BaseEntity implements Serializable {"
+            )
+        )
+        assertTrue(
+            nestedContent.contains(
+                "public static class ChildInfo extends ChildBase implements ChildMarker, Cloneable {"
+            )
+        )
+        assertTrue(nestedContent.contains("import com.example.ChildBase;"))
+        assertTrue(nestedContent.contains("import com.example.BaseEntity;"))
+        // 同包与 java.lang 类型不生成多余 import
+        assertFalse(nestedContent.contains("import com.example.response.ChildMarker;"))
+        assertFalse(nestedContent.contains("import java.lang.Cloneable;"))
+
+        val separate = EntityCodeGenerator.generate(
+            data,
+            config(
+                className = "InheritedResponse",
+                nestedMode = NestedClassMode.SEPARATE_CLASS,
+                superClassName = "com.example.BaseEntity",
+                interfaceNames = listOf("java.io.Serializable"),
+                classOverrides = mapOf(1 to childOverride)
+            )
+        )
+        val root = separate.files.first { it.className == "InheritedResponse" }.content
+        assertTrue(
+            root.contains(
+                "public class InheritedResponse extends BaseEntity implements Serializable {"
+            )
+        )
+        assertTrue(root.contains("import com.example.BaseEntity;"))
+        assertFalse(root.contains("import com.example.ChildBase;"))
+        val child = separate.files.first { it.className == "ChildInfo" }.content
+        assertTrue(
+            child.contains(
+                "public class ChildInfo extends ChildBase implements ChildMarker, Cloneable {"
+            )
+        )
+        assertTrue(child.contains("import com.example.ChildBase;"))
+        assertFalse(child.contains("import com.example.BaseEntity;"))
+        assertFalse(child.contains("import java.io.Serializable;"))
+        assertFalse(child.contains("import com.example.response.ChildMarker;"))
+        assertFalse(child.contains("import java.lang.Cloneable;"))
+    }
+
+    @Test
     fun `nested class name conflicts are renamed and identical structures reuse`() {
         val renamed = EntityCodeGenerator.generate(
             json("""{"user": {"name": "a"}, "order": {"user": {"id": 1}}}"""),
@@ -649,6 +715,196 @@ class EntityCodeGeneratorTest {
         assertEquals(1, Regex("public static class UserInfo").findAll(reused).count())
         assertEquals(2, Regex("private UserInfo user;").findAll(reused).count())
         assertTrue(reused.contains("public static class OrderInfo {"))
+    }
+
+    @Test
+    fun `classes with identical properties merge and share one type`() {
+        val data = json(
+            """
+            {
+              "dict": {"url": "yddict://m.youdao.com/dict?le=eng&q=good"},
+              "webdict": {"url": "http://m.youdao.com/dict?le=eng&q=good"}
+            }
+            """.trimIndent()
+        )
+        val outcome = EntityCodeGenerator.generate(data, config(className = "TransResponse"))
+        assertEquals(listOf("TransResponse", "DictInfo"), outcome.classes.map { it.name })
+        val content = outcome.files.single().content
+        assertTrue(content.contains("private DictInfo dict;"))
+        assertTrue(content.contains("private DictInfo webdict;"))
+        assertEquals(1, Regex("class DictInfo").findAll(content).count())
+        assertFalse(content.contains("WebdictInfo"))
+        assertEquals(1, Regex("private String url;").findAll(content).count())
+
+        val separate = EntityCodeGenerator.generate(
+            data,
+            config(className = "TransResponse", nestedMode = NestedClassMode.SEPARATE_CLASS)
+        )
+        assertEquals(
+            listOf("TransResponse.java", "DictInfo.java"),
+            separate.files.map { it.fileName }
+        )
+        val root = separate.files.first { it.className == "TransResponse" }.content
+        assertTrue(root.contains("private DictInfo dict;"))
+        assertTrue(root.contains("private DictInfo webdict;"))
+        val dict = separate.files.first { it.className == "DictInfo" }.content
+        assertTrue(dict.contains("private String url;"))
+    }
+
+    @Test
+    fun `classes with contained properties merge into the superset class`() {
+        val data = json(
+            """{"summary":{"url":"a"},"dict":{"url":"b","title":"t"}}"""
+        )
+        val subsetFirst = EntityCodeGenerator.generate(data, config(className = "MergeResponse"))
+        assertEquals(listOf("MergeResponse", "DictInfo"), subsetFirst.classes.map { it.name })
+        val subsetFirstCode = subsetFirst.files.single().content
+        assertTrue(subsetFirstCode.contains("private DictInfo summary;"))
+        assertTrue(subsetFirstCode.contains("private DictInfo dict;"))
+        assertFalse(subsetFirstCode.contains("SummaryInfo"))
+        assertTrue(subsetFirstCode.contains("public static class DictInfo {"))
+        assertTrue(subsetFirstCode.contains("private String url;"))
+        assertTrue(subsetFirstCode.contains("private String title;"))
+
+        val supersetFirst = EntityCodeGenerator.generate(
+            json("""{"dict":{"url":"b","title":"t"},"summary":{"url":"a"}}"""),
+            config(className = "MergeResponse")
+        )
+        assertEquals(listOf("MergeResponse", "DictInfo"), supersetFirst.classes.map { it.name })
+        val supersetFirstCode = supersetFirst.files.single().content
+        assertTrue(supersetFirstCode.contains("private DictInfo dict;"))
+        assertTrue(supersetFirstCode.contains("private DictInfo summary;"))
+        assertFalse(supersetFirstCode.contains("SummaryInfo"))
+    }
+
+    @Test
+    fun `nested containment and array elements merge recursively`() {
+        val outcome = EntityCodeGenerator.generate(
+            json(
+                """
+                {
+                  "brief": {"meta": {"id": 1}, "items": [{"code": "A"}]},
+                  "detail": {"meta": {"id": 2, "name": "n"}, "items": [{"code": "B", "count": 3}]}
+                }
+                """.trimIndent()
+            ),
+            config(className = "NestedMergeResponse")
+        )
+        val names = outcome.classes.map { it.name }
+        assertEquals(listOf("NestedMergeResponse", "DetailInfo"), names.take(2))
+        assertFalse("BriefInfo" in names)
+        assertFalse(names.any { it.contains("Brief") })
+        val content = outcome.files.single().content
+        assertTrue(content.contains("private DetailInfo brief;"))
+        assertTrue(content.contains("private DetailInfo detail;"))
+        assertTrue(content.contains("private DetailInfoMetaInfo meta;"))
+        assertTrue(content.contains("private List<DetailInfoItem> items;"))
+        assertTrue(content.contains("private String name;"))
+        assertTrue(content.contains("private Integer count;"))
+        assertFalse(content.contains("BriefInfo"))
+        assertFalse(content.contains("class MetaInfo"))
+        assertFalse(content.contains("class Item"))
+    }
+
+    @Test
+    fun `equal classes ignore field order while overlapping and root classes stay separate`() {
+        val reordered = EntityCodeGenerator.generate(
+            json("""{"first":{"x":1,"y":"a"},"second":{"y":"b","x":2}}"""),
+            config(className = "OrderResponse")
+        )
+        assertEquals(listOf("OrderResponse", "FirstInfo"), reordered.classes.map { it.name })
+        val code = reordered.files.single().content
+        assertTrue(code.contains("private FirstInfo first;"))
+        assertTrue(code.contains("private FirstInfo second;"))
+        assertFalse(code.contains("SecondInfo"))
+
+        // 仅部分属性重叠，不构成包含关系时不合并
+        val partial = EntityCodeGenerator.generate(
+            json("""{"left":{"id":1,"name":"a"},"right":{"id":2,"enabled":true}}"""),
+            config(className = "PartialResponse")
+        )
+        assertEquals(
+            listOf("PartialResponse", "LeftInfo", "RightInfo"),
+            partial.classes.map { it.name }
+        )
+
+        // 主类不参与合并，避免重复结构与接口返回类型混用
+        val root = EntityCodeGenerator.generate(
+            json("""{"url":"root","dict":{"url":"child"}}"""),
+            config(className = "RootResponse")
+        )
+        assertEquals(listOf("RootResponse", "DictInfo"), root.classes.map { it.name })
+    }
+
+    @Test
+    fun `separate class overrides rename package module and update references`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""{"id": 1, "child": {"name": "a"}}"""),
+            config(
+                className = "OverrideResponse",
+                nestedMode = NestedClassMode.SEPARATE_CLASS,
+                moduleName = "main-module",
+                classOverrides = mapOf(
+                    1 to EntityClassOverride(
+                        className = "ChildDetail",
+                        packageName = "com.example.model",
+                        moduleName = "model-module"
+                    )
+                )
+            )
+        )
+        assertEquals(listOf(0, 1), outcome.classes.map { it.id })
+        val childDescriptor = outcome.classes[1]
+        assertEquals("ChildDetail", childDescriptor.name)
+        assertEquals("com.example.model", childDescriptor.packageName)
+        assertEquals("model-module", childDescriptor.moduleName)
+        assertFalse(childDescriptor.isRoot)
+
+        val root = outcome.files.first { it.className == "OverrideResponse" }
+        assertEquals("main-module", root.moduleName)
+        assertEquals(listOf(0), root.classIds)
+        assertTrue(root.content.contains("import com.example.model.ChildDetail;"))
+        assertTrue(root.content.contains("private ChildDetail child;"))
+        assertFalse(root.content.contains("ChildInfo"))
+
+        val child = outcome.files.first { it.className == "ChildDetail" }
+        assertEquals("com.example.model", child.packageName)
+        assertEquals("model-module", child.moduleName)
+        assertEquals(listOf(1), child.classIds)
+        assertTrue(child.content.startsWith("package com.example.model;"))
+        assertTrue(child.content.contains("public class ChildDetail {"))
+        assertEquals("com/example/model/ChildDetail.java", child.relativePath)
+    }
+
+    @Test
+    fun `inner class overrides rename references and ignore child package and module`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""{"id": 1, "child": {"name": "a"}}"""),
+            config(
+                className = "InnerResponse",
+                moduleName = "main-module",
+                classOverrides = mapOf(
+                    1 to EntityClassOverride(
+                        className = "ChildDetail",
+                        packageName = "com.other.pkg",
+                        moduleName = "other-module"
+                    )
+                )
+            )
+        )
+        val file = outcome.files.single()
+        assertEquals("InnerResponse.java", file.fileName)
+        assertEquals("com.example.response", file.packageName)
+        assertEquals("main-module", file.moduleName)
+        assertEquals(listOf(0, 1), file.classIds)
+        assertTrue(file.content.contains("public static class ChildDetail {"))
+        assertTrue(file.content.contains("private ChildDetail child;"))
+        assertFalse(file.content.contains("import com.other.pkg.ChildDetail;"))
+        assertFalse(file.content.contains("class ChildInfo"))
+        val child = outcome.classes[1]
+        assertEquals("ChildDetail", child.name)
+        assertEquals("com.example.response", child.packageName)
+        assertEquals("main-module", child.moduleName)
     }
 
     @Test
@@ -675,6 +931,165 @@ class EntityCodeGeneratorTest {
         }
     }
 
+    @Test
+    fun `generic wrapper mode splits envelope into BaseResult and payload classes`() {
+        val outcome = EntityCodeGenerator.generate(
+            json(
+                """
+                {
+                  "code": 0,
+                  "message": "ok",
+                  "data": {
+                    "category": "Video",
+                    "windowStart": "2026-11-13",
+                    "dataSource": {"topApps": "MYSQL", "mode": "DUCKDB"}
+                  }
+                }
+                """.trimIndent()
+            ),
+            config(
+                className = "GenericsResponse",
+                nestedMode = NestedClassMode.GENERIC_WRAPPER,
+                sourceDescription = "DemoApi#query (JSON)"
+            )
+        )
+        assertFalse(outcome.rootIsArray)
+        assertEquals(
+            listOf("GenericsResponse.java", "BaseResult.java", "DataSourceInfo.java"),
+            outcome.files.map { it.fileName }
+        )
+
+        // 信封结构单独成类：data 换成类型形参 T，来源注释写在对外类型上
+        val wrapper = outcome.files[1].content
+        assertTrue(wrapper.contains("public class BaseResult<T> {"))
+        assertTrue(wrapper.contains("private Integer code;"))
+        assertTrue(wrapper.contains("private String message;"))
+        assertTrue(wrapper.contains("private T data;"))
+        assertTrue(wrapper.contains("<p>来源：DemoApi#query (JSON)"))
+        assertFalse(wrapper.contains("GenericsResponse"))
+        assertFalse(wrapper.contains("import com.example.response.DataSourceInfo;"))
+
+        // 数据体占用主类槽位，仍按普通类渲染
+        val payload = outcome.files.first().content
+        assertTrue(payload.contains("public class GenericsResponse {"))
+        assertTrue(payload.contains("private String category;"))
+        assertTrue(payload.contains("private DataSourceInfo dataSource;"))
+        assertFalse(payload.contains("<p>来源"))
+
+        assertEquals(listOf(false, true, false), outcome.classes.map { it.isWrapper })
+        assertTrue(outcome.classes.first().isRoot)
+
+        val generic = requireNotNull(outcome.genericReturnType)
+        assertEquals("BaseResult<GenericsResponse>", generic.displayText)
+        assertEquals("com.example.response.BaseResult", generic.wrapperQualifiedName)
+        assertEquals("com.example.response.GenericsResponse", generic.argumentText)
+        assertEquals("data", generic.argumentSourceField)
+        assertEquals("BaseResult<GenericsResponse>", outcome.returnTypeDisplay())
+    }
+
+    @Test
+    fun `generic wrapper mode renders object array payload as list type argument`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""{"code": 0, "data": [{"sku": "x", "quantity": 2}]}"""),
+            config(className = "ProductResponse", nestedMode = NestedClassMode.GENERIC_WRAPPER)
+        )
+        val wrapper = outcome.files.first { it.className == "BaseResult" }.content
+        assertTrue(wrapper.contains("private List<T> data;"))
+        assertTrue(wrapper.contains("import java.util.List;"))
+        val generic = requireNotNull(outcome.genericReturnType)
+        assertEquals("BaseResult<List<ProductResponse>>", generic.displayText)
+        assertEquals("java.util.List<com.example.response.ProductResponse>", generic.argumentText)
+        assertEquals("BaseResult<List<ProductResponse>>", outcome.returnTypeDisplay())
+    }
+
+    @Test
+    fun `generic wrapper mode wraps array root result in list`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""[{"code": 0, "data": {"id": 1}}]"""),
+            config(className = "RowResponse", nestedMode = NestedClassMode.GENERIC_WRAPPER)
+        )
+        assertTrue(outcome.rootIsArray)
+        assertEquals("BaseResult<RowResponse>", outcome.genericReturnType!!.displayText)
+        assertEquals("List<BaseResult<RowResponse>>", outcome.returnTypeDisplay())
+    }
+
+    @Test
+    fun `generic wrapper mode keeps wrapper and payload out of merging`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""{"code": 0, "data": {"id": 1, "name": "a"}, "extra": {"id": 2, "name": "b"}}"""),
+            config(className = "PayloadResponse", nestedMode = NestedClassMode.GENERIC_WRAPPER)
+        )
+        assertEquals(
+            listOf("PayloadResponse.java", "BaseResult.java", "ExtraInfo.java"),
+            outcome.files.map { it.fileName }
+        )
+        assertTrue(outcome.files[1].content.contains("private ExtraInfo extra;"))
+        assertTrue(outcome.files[2].content.contains("public class ExtraInfo {"))
+        assertEquals("BaseResult<PayloadResponse>", outcome.genericReturnType!!.displayText)
+    }
+
+    @Test
+    fun `generic wrapper mode honors wrapper name config and per class override`() {
+        val renamedPackage = EntityCodeGenerator.generate(
+            json("""{"code": 0, "data": {"id": 1, "name": "a"}}"""),
+            config(
+                className = "UserInfoResponse",
+                nestedMode = NestedClassMode.GENERIC_WRAPPER,
+                classOverrides = mapOf(
+                    1 to EntityClassOverride(
+                        className = "ApiResponse",
+                        packageName = "com.example.common"
+                    )
+                )
+            )
+        )
+        val wrapper = renamedPackage.files.first { it.className == "ApiResponse" }
+        assertEquals("com.example.common", wrapper.packageName)
+        assertTrue(wrapper.content.startsWith("package com.example.common;"))
+        assertTrue(wrapper.content.contains("public class ApiResponse<T> {"))
+        assertEquals("ApiResponse<UserInfoResponse>", renamedPackage.genericReturnType!!.displayText)
+        assertEquals("com.example.common.ApiResponse", renamedPackage.genericReturnType!!.wrapperQualifiedName)
+        assertEquals("com.example.response.UserInfoResponse", renamedPackage.genericReturnType!!.argumentText)
+
+        val customName = EntityCodeGenerator.generate(
+            json("""{"code": 0, "result": {"id": 1}}"""),
+            config(
+                className = "DetailResponse",
+                nestedMode = NestedClassMode.GENERIC_WRAPPER,
+                wrapperClassName = "Result"
+            )
+        )
+        assertEquals(listOf("DetailResponse.java", "Result.java"), customName.files.map { it.fileName })
+        assertEquals("Result<DetailResponse>", customName.genericReturnType!!.displayText)
+    }
+
+    @Test
+    fun `generic wrapper mode without lombok renders generic accessors`() {
+        val outcome = EntityCodeGenerator.generate(
+            json("""{"code": 0, "data": {"id": 1}}"""),
+            config(
+                className = "DetailResponse",
+                nestedMode = NestedClassMode.GENERIC_WRAPPER,
+                useLombok = false
+            )
+        )
+        val wrapper = outcome.files.first { it.className == "BaseResult" }.content
+        assertTrue(wrapper.contains("public T getData() {"))
+        assertTrue(wrapper.contains("public void setData(T data) {"))
+        assertFalse(wrapper.contains("import lombok.Data;"))
+    }
+
+    @Test
+    fun `generic wrapper mode requires an object field to generalize`() {
+        val error = assertThrows(EntityGenerationException::class.java) {
+            EntityCodeGenerator.generate(
+                json("""{"code": 0, "message": "ok"}"""),
+                config(nestedMode = NestedClassMode.GENERIC_WRAPPER)
+            )
+        }
+        assertEquals(EntityCodeGenerator.GENERIC_WRAPPER_FIELD_REQUIRED, error.message)
+    }
+
     private fun json(text: String): JsonElement =
         EntityDataParser.parse(text, DebugDataFormat.JSON)!!
 
@@ -688,7 +1103,10 @@ class EntityCodeGeneratorTest {
         fieldNamingStrategy: FieldNamingStrategy = FieldNamingStrategy.SAME_AS_DATA,
         sourceDescription: String = "",
         superClassName: String? = null,
-        interfaceNames: List<String> = emptyList()
+        interfaceNames: List<String> = emptyList(),
+        moduleName: String = "",
+        classOverrides: Map<Int, EntityClassOverride> = emptyMap(),
+        wrapperClassName: String = "BaseResult"
     ): EntityGenerationConfig = EntityGenerationConfig(
         packageName = packageName,
         className = className,
@@ -699,6 +1117,9 @@ class EntityCodeGeneratorTest {
         fieldNamingStrategy = fieldNamingStrategy,
         sourceDescription = sourceDescription,
         superClassName = superClassName,
-        interfaceNames = interfaceNames
+        interfaceNames = interfaceNames,
+        moduleName = moduleName,
+        classOverrides = classOverrides,
+        wrapperClassName = wrapperClassName
     )
 }

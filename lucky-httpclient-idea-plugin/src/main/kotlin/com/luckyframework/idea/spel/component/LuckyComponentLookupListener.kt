@@ -88,7 +88,7 @@ class LuckyComponentLookupListener(private val project: Project) : LookupManager
         }
         ApplicationManager.getApplication().invokeLater({
             refreshActiveLookup()
-        }, ModalityState.any())
+        }, ModalityState.current())
     }
 
     /**
@@ -247,7 +247,7 @@ class LuckyComponentLookupListener(private val project: Project) : LookupManager
                 return@invokeLater
             }
             retry(lookup, componentNames, icon, left - 1)
-        }, ModalityState.any())
+        }, ModalityState.current())
     }
 
     /**

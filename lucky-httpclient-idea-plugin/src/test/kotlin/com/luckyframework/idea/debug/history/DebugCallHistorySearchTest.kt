@@ -229,76 +229,41 @@ class DebugCallHistorySearchTest {
     }
 
     @Test
-    fun `highlight wraps matched fragment and keeps original case`() {
-        val html = DebugCallHistorySearch.highlight(
-            "SUCCESS",
-            "ces",
-            "#FFE58A",
-            "#1F2328"
-        )
-
-        assertTrue(html.startsWith("<html>"))
-        assertTrue(html.endsWith("</html>"))
-        assertTrue(html.contains("SU"))
-        assertTrue(html.contains(">CES</span>"))
-        assertTrue(html.contains("background-color:#FFE58A"))
+    fun `matchRanges locates matched fragment case-insensitively`() {
+        // 区间基于原文偏移：success 中 ces 在下标 3..5，大小写不敏感
+        assertEquals(listOf(3 until 6), DebugCallHistorySearch.matchRanges("SUCCESS", listOf("ces")))
     }
 
     @Test
-    fun `highlight returns plain text when nothing matches`() {
+    fun `matchRanges returns empty when nothing matches`() {
+        assertEquals(emptyList<IntRange>(), DebugCallHistorySearch.matchRanges("SUCCESS", listOf("xyz")))
+        assertEquals(emptyList<IntRange>(), DebugCallHistorySearch.matchRanges("SUCCESS", emptyList()))
+        assertEquals(emptyList<IntRange>(), DebugCallHistorySearch.matchRanges("", listOf("a")))
+    }
+
+    @Test
+    fun `matchRanges covers every occurrence`() {
         assertEquals(
-            "SUCCESS",
-            DebugCallHistorySearch.highlight("SUCCESS", "xyz", "#FFE58A", "#1F2328")
+            listOf(2 until 4, 8 until 10),
+            DebugCallHistorySearch.matchRanges("1 ms 11 ms", listOf("ms"))
         )
+    }
+
+    @Test
+    fun `matchRanges merges overlaps of every query in order`() {
         assertEquals(
-            "SUCCESS",
-            DebugCallHistorySearch.highlight("SUCCESS", "", "#FFE58A", "#1F2328")
+            listOf(0 until 3, 8 until 15),
+            DebugCallHistorySearch.matchRanges("getUser success", listOf("get", "success"))
         )
-    }
 
-    @Test
-    fun `highlight escapes html characters`() {
-        val html = DebugCallHistorySearch.highlight("<a>", "a", "#FFE58A", "#1F2328")
-
-        assertTrue(html.contains("&lt;"))
-        assertTrue(html.contains("a</span>"))
-        assertFalse(html.contains("<a>"))
-    }
-
-    @Test
-    fun `highlight wraps every occurrence`() {
-        val html = DebugCallHistorySearch.highlight("1 ms 11 ms", "ms", "#FFE58A", "#1F2328")
-
-        assertEquals(2, Regex("background-color:").findAll(html).count())
-    }
-
-    @Test
-    fun `highlight wraps matches of every query and merges overlaps`() {
-        val html = DebugCallHistorySearch.highlight(
-            "getUser success",
-            listOf("get", "success"),
-            "#FFE58A",
-            "#1F2328"
-        )
-        assertEquals(2, Regex("background-color:").findAll(html).count())
-        assertTrue(html.contains(">get</span>"))
-        assertTrue(html.contains(">success</span>"))
-
-        // 重叠命中合并成一段，只包裹一次
-        val merged = DebugCallHistorySearch.highlight(
-            "abcdef",
-            listOf("bcd", "cde"),
-            "#FFE58A",
-            "#1F2328"
-        )
-        assertEquals(1, Regex("background-color:").findAll(merged).count())
-        assertTrue(merged.contains(">bcde</span>"))
-
-        // 没有有效条件时返回纯文本
+        // 重叠命中合并成一段
         assertEquals(
-            "abcdef",
-            DebugCallHistorySearch.highlight("abcdef", listOf(" ", ""), "#FFE58A", "#1F2328")
+            listOf(1 until 5),
+            DebugCallHistorySearch.matchRanges("abcdef", listOf("bcd", "cde"))
         )
+
+        // 没有有效条件时无命中区间
+        assertEquals(emptyList<IntRange>(), DebugCallHistorySearch.matchRanges("abcdef", listOf(" ", "")))
     }
 
     private fun record(): DebugCallRecord = DebugCallRecord(

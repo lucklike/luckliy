@@ -56,29 +56,71 @@ class LuckyNavigatorContainerActionsTest {
 
     @Test
     fun `power context menu follows container state`() {
-        assertEquals(listOf(ContainerAction.START), containerContextMenuActions(null))
-        assertEquals(listOf(ContainerAction.START), containerContextMenuActions(State.STOPPED))
         assertEquals(
-            listOf(ContainerAction.LOG, ContainerAction.START),
-            containerContextMenuActions(State.FAILED)
+            listOf(ContainerAction.START, ContainerAction.DEBUG_START),
+            containerContextMenuActions(null, debugActive = false)
         )
         assertEquals(
-            listOf(ContainerAction.LOG, ContainerAction.START),
-            containerContextMenuActions(State.SUSPENDED)
+            listOf(ContainerAction.START, ContainerAction.DEBUG_START),
+            containerContextMenuActions(State.STOPPED, debugActive = false)
+        )
+        assertEquals(
+            listOf(ContainerAction.LOG, ContainerAction.START, ContainerAction.DEBUG_START),
+            containerContextMenuActions(State.FAILED, debugActive = false)
+        )
+        assertEquals(
+            listOf(ContainerAction.LOG, ContainerAction.START, ContainerAction.DEBUG_START),
+            containerContextMenuActions(State.SUSPENDED, debugActive = false)
         )
         assertEquals(
             listOf(ContainerAction.STOP, ContainerAction.LOG),
-            containerContextMenuActions(State.STARTING)
+            containerContextMenuActions(State.STARTING, debugActive = false)
         )
         assertEquals(
             listOf(ContainerAction.STOP, ContainerAction.LOG),
-            containerContextMenuActions(State.RESTARTING)
+            containerContextMenuActions(State.RESTARTING, debugActive = false)
         )
         assertEquals(
-            listOf(ContainerAction.STOP, ContainerAction.LOG, ContainerAction.RESTART),
-            containerContextMenuActions(State.READY)
+            listOf(
+                ContainerAction.STOP,
+                ContainerAction.RESTART,
+                ContainerAction.LOG,
+                ContainerAction.START_DEBUG
+            ),
+            containerContextMenuActions(State.READY, debugActive = false)
         )
-        assertEquals(listOf(ContainerAction.LOG), containerContextMenuActions(State.STOPPING))
+        assertEquals(
+            listOf(ContainerAction.STOP, ContainerAction.RESTART, ContainerAction.LOG),
+            containerContextMenuActions(State.READY, debugActive = true)
+        )
+        assertEquals(
+            listOf(ContainerAction.LOG),
+            containerContextMenuActions(State.STOPPING, debugActive = false)
+        )
+    }
+
+    @Test
+    fun `debug session menu item is labelled for starting a debug session`() {
+        assertEquals("Start Debug Session", ContainerAction.START_DEBUG.tooltip)
+    }
+
+    /**
+     * 「Debug Start」只在容器未运行时出现，紧跟普通启动；
+     * 运行中的容器仍用「Start Debug Session」单独发起会话。
+     */
+    @Test
+    fun `debug start is offered together with plain start`() {
+        assertEquals("Debug Start", ContainerAction.DEBUG_START.tooltip)
+        assertTrue(containerContextMenuActions(State.STOPPED, debugActive = false).contains(ContainerAction.DEBUG_START))
+        assertTrue(containerContextMenuActions(State.FAILED, debugActive = false).contains(ContainerAction.DEBUG_START))
+        assertTrue(
+            "running container should not offer Debug Start",
+            !containerContextMenuActions(State.READY, debugActive = false).contains(ContainerAction.DEBUG_START)
+        )
+        assertTrue(
+            "transitioning container should not offer Debug Start",
+            !containerContextMenuActions(State.STARTING, debugActive = false).contains(ContainerAction.DEBUG_START)
+        )
     }
 
     @Test

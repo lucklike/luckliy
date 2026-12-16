@@ -1203,7 +1203,7 @@ private class ExpressionPill(
     /** 落定：胶囊内部扫光从左走到右并淡出，提示这条表达式已生效；[onDone] 在动画结束后执行。 */
     fun settle(onDone: (() -> Unit)? = null) {
         if (effect == Effect.EXIT) {
-            onDone?.invoke()
+            onDone?.let { callback -> runInWriteSafeContext { callback() } }
             return
         }
         onSettle = onDone
@@ -1238,20 +1238,22 @@ private class ExpressionPill(
     private fun endEffect() {
         effectTimer.stop()
         // 落定扫光的收尾（结果美化）在动画结束时执行；中途被挤掉也同样收尾，
-        // 保证正文最终会从紧凑 JSON 变成格式化文本
+        // 保证正文最终会从紧凑 JSON 变成格式化文本。
+        // 回调来自 Swing Timer 或 removeNotify（Component/Hierarchy 事件）等
+        // 非用户活动路径，直接写文档会触发 Write-unsafe context，交给写安全调度
         val settled = onSettle
         onSettle = null
         effect = Effect.NONE
         effectStart = 0L
         repaint()
-        settled?.invoke()
+        settled?.let { callback -> runInWriteSafeContext { callback() } }
     }
 
     private fun finishExit() {
         endEffect()
         val callback = onExit
         onExit = null
-        callback?.invoke()
+        callback?.let { onDone -> runInWriteSafeContext { onDone() } }
     }
 
     private fun effectMillis(): Float =

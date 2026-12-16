@@ -1,5 +1,6 @@
 package com.luckyframework.idea.debug.container
 
+import com.intellij.execution.remote.RemoteConfiguration
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
@@ -18,6 +19,9 @@ import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.xdebugger.XDebugProcess
+import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.XDebuggerManagerListener
 import com.google.gson.JsonObject
 import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.debug.protocol.DebugRequest
@@ -43,6 +47,11 @@ import kotlin.concurrent.withLock
  *
  * 启动与停止会阻塞（最多数秒到数分钟），必须在后台线程调用；
  * [invoke] 只做请求转发，可以在任意线程调用。
+ *
+ * 所有容器启动时都会分配 loopback 空闲端口并附加 JDWP 参数（`suspend=n`），
+ * 由用户通过右键菜单按需调用 [attachDebugSession] 发起 Remote JVM Debug 会话。
+ * 调试会话连接成功后 [Snapshot.debugActive] 为 true，此时 [invoke] 不设超时
+ * （方法可能停在断点上），并暂停编译触发的自动重启；关闭调试会话后恢复普通行为。
  */
 @Service(Service.Level.PROJECT)
 class DebugContainerService(private val project: Project) : Disposable {
@@ -62,7 +71,11 @@ class DebugContainerService(private val project: Project) : Disposable {
         /** [logs] 第一行在日志缓冲中的序号。 */
         val logStartSequence: Long = 0L,
         /** 下一行日志的序号；界面清空显示后用于跳过旧日志。 */
-        val logNextSequence: Long = 0L
+        val logNextSequence: Long = 0L,
+        /** 当前容器是否已连接 Remote JVM Debug 会话（连接成功后为 true，关闭会话后恢复 false）。 */
+        val debugActive: Boolean = false,
+        /** 容器子进程监听的 JDWP 端口；容器启动成功后有效。 */
+        val debugPort: Int? = null
     )
 
     /**
@@ -72,7 +85,9 @@ class DebugContainerService(private val project: Project) : Disposable {
         val moduleName: String,
         val state: State,
         val mainClass: String?,
-        val failure: String?
+        val failure: String?,
+        val debugActive: Boolean = false,
+        val debugPort: Int? = null
     )
 
     sealed interface StartResult {
@@ -105,6 +120,10 @@ class DebugContainerService(private val project: Project) : Disposable {
         var handle: ContainerLauncher.Started? = null
         @Volatile
         var failure: String? = null
+        @Volatile
+        var debugActive = false
+        @Volatile
+        var debugPort: Int? = null
     }
 
     private sealed interface MainClassResolution {
@@ -119,6 +138,12 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     init {
         CompilationWatcher.getInstance(project).addListener({ module -> onCompiled(module) }, this)
+        // 监听平台调试会话：连接成功/关闭时同步容器调试状态，驱动界面小虫子图标切换
+        project.messageBus.connect(this).subscribe(XDebuggerManager.TOPIC, object : XDebuggerManagerListener {
+            override fun processStarted(process: XDebugProcess) = onDebugProcessStarted(process)
+
+            override fun processStopped(process: XDebugProcess) = onDebugProcessStopped(process)
+        })
     }
 
     fun start(
@@ -136,6 +161,8 @@ class DebugContainerService(private val project: Project) : Disposable {
             holder.guard.reset()
             holder.programArgs = programArgs
             holder.autoRestartEnabled = autoRestart
+            holder.debugActive = false
+            holder.debugPort = null
             holder.failure = null
             // 解析主类也可能耗时；先清空旧日志并对外呈现 STARTING，
             // 避免 Logs 里残留上一次启动的失败堆栈。
@@ -176,12 +203,40 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     fun restart(module: Module): StartResult {
         val holder = holderOf(module)
-        return start(module, holder.mainClass, holder.programArgs, holder.autoRestartEnabled)
+        return start(
+            module,
+            holder.mainClass,
+            holder.programArgs,
+            holder.autoRestartEnabled
+        )
     }
 
     fun stop(module: Module) {
         val holder = holders[module] ?: return
         holder.lock.withLock { stopLocked(holder) }
+    }
+
+    /**
+     * 为已就绪的容器发起 Remote JVM Debug 会话。
+     *
+     * 必须在 EDT 上调用；成功返回 null，失败返回原因并追加到容器日志。
+     * 调试会话真正连接成功后由 [onDebugProcessStarted] 更新调试状态。
+     */
+    fun attachDebugSession(module: Module): String? {
+        if (project.isDisposed) {
+            return "项目已关闭"
+        }
+        val holder = holders[module] ?: return "模块 ${module.name} 未启动调试容器"
+        when {
+            holder.state != State.READY -> return "容器尚未就绪（${holder.state}）"
+            holder.debugActive -> return "调试会话已连接"
+        }
+        val port = holder.debugPort ?: return "容器未开启 JDWP 端口"
+        val failure = RemoteDebugAttacher.attach(project, module.name, port)
+        if (failure != null) {
+            holder.logs.append("附加调试器失败（端口 $port）：$failure", stderr = true)
+        }
+        return failure
     }
 
     fun invoke(
@@ -193,7 +248,18 @@ class DebugContainerService(private val project: Project) : Disposable {
             ?: throw IllegalStateException("模块 ${module.name} 未启动调试容器")
         val handle = holder.handle
             ?: throw IllegalStateException("模块 ${module.name} 的容器未就绪（${holder.state}）")
-        return handle.client.request(request, timeoutMillis)
+        // 调试会话连接后目标方法可能停在断点上，不能按普通超时放弃等待
+        val effectiveTimeout = if (holder.debugActive) 0L else timeoutMillis
+        return handle.client.request(request, effectiveTimeout)
+    }
+
+    /**
+     * 取消一次正在等待的调用。
+     *
+     * 容器已停止或连接已断开时静默返回：界面按已取消处理，不需要再区分原因。
+     */
+    fun cancelInvoke(module: Module, requestId: String) {
+        holders[module]?.handle?.client?.cancel(requestId)
     }
 
     /**
@@ -233,7 +299,9 @@ class DebugContainerService(private val project: Project) : Disposable {
             moduleName = holder.module.name,
             state = holder.state,
             mainClass = holder.mainClass,
-            failure = holder.failure
+            failure = holder.failure,
+            debugActive = holder.debugActive,
+            debugPort = holder.debugPort
         )
     }
 
@@ -253,6 +321,8 @@ class DebugContainerService(private val project: Project) : Disposable {
         holders.values.forEach { holder ->
             runCatching { holder.handle?.close() }
             holder.handle = null
+            holder.debugActive = false
+            holder.debugPort = null
             holder.state = State.STOPPED
         }
         holders.clear()
@@ -308,6 +378,9 @@ class DebugContainerService(private val project: Project) : Disposable {
         // 集合结果预算通过系统属性传给 launcher；修改设置只影响之后启动的容器
         val bundleMaxBytes = LuckyHttpClientSettings.getInstance().debugBundleMaxBytesMb
             .toLong() * 1024L * 1024L
+        // 所有容器默认携带 JDWP 参数；端口每次启动重新分配，
+        // 开启调试会话时再由用户通过右键菜单按需发起
+        val debugPort = DebugJdwpSupport.allocateFreePort()
         val spec = ContainerLauncher.Spec(
             javaExecutable = javaExecutable,
             classpath = classpath.entries,
@@ -315,10 +388,13 @@ class DebugContainerService(private val project: Project) : Disposable {
             launcherJar = launcherJar,
             programArgs = holder.programArgs,
             jvmArgs = listOf("-D${DebugProtocol.BUNDLE_MAX_BYTES_PROPERTY}=$bundleMaxBytes"),
+            jdwpArgument = DebugJdwpSupport.jdwpArgument(debugPort, javaMajorVersion(module)),
             workingDirectory = File(project.basePath ?: moduleContentRoot(module) ?: ".")
         )
         return try {
             holder.handle = launcher.launch(spec, holder.logs)
+            holder.debugPort = debugPort
+            holder.debugActive = false
             holder.state = State.READY
             holder.failure = null
             CompilationWatcher.getInstance(project).watch(module)
@@ -333,10 +409,12 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     private fun stopLocked(holder: Holder) {
         val handle = holder.handle
-        if (handle == null && holder.state == State.STOPPED) {
+        if (handle == null && holder.state == State.STOPPED && !holder.debugActive && holder.debugPort == null) {
             return
         }
         holder.state = State.STOPPING
+        holder.debugActive = false
+        holder.debugPort = null
         notifyChanged(holder.module)
         runCatching { handle?.close() }
         holder.handle = null
@@ -347,6 +425,10 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     private fun onCompiled(module: Module) {
         val holder = holders[module] ?: return
+        // 容器已连接调试会话时编译自动重启会中断断点，由用户手动重启
+        if (holder.debugActive) {
+            return
+        }
         if (!holder.autoRestartEnabled || !holder.guard.canAutoRestart()) {
             return
         }
@@ -367,10 +449,16 @@ class DebugContainerService(private val project: Project) : Disposable {
             if (holder.state != State.READY && holder.state != State.FAILED) {
                 return
             }
+            // onCompiled 已过滤已连接调试会话的容器，这里在锁内再确认一次，防止期间建立调试会话
+            if (holder.debugActive) {
+                return
+            }
             if (!holder.autoRestartEnabled || !holder.guard.canAutoRestart()) {
                 return
             }
             holder.state = State.RESTARTING
+            holder.debugActive = false
+            holder.debugPort = null
             notifyChanged(holder.module)
             runCatching { holder.handle?.close() }
             holder.handle = null
@@ -479,6 +567,50 @@ class DebugContainerService(private val project: Project) : Disposable {
         return javaIn(System.getProperty("java.home"))
     }
 
+    /** 按与 [javaExecutable] 相同的 SDK 回退顺序，解析实际启动容器的 JDK 主版本。 */
+    private fun javaMajorVersion(module: Module): Int {
+        val moduleSdk = ModuleRootManager.getInstance(module).sdk
+        val projectSdk = ProjectRootManager.getInstance(project).projectSdk
+        val version = when {
+            javaIn(moduleSdk?.homePath) != null -> moduleSdk?.versionString
+            javaIn(projectSdk?.homePath) != null -> projectSdk?.versionString
+            else -> System.getProperty("java.version")
+        }
+        return DebugJdwpSupport.parseJavaMajorVersion(version)
+    }
+
+    /** 把平台调试进程映射回容器与其 JDWP 端口；不是本插件发起的调试会话返回 null。 */
+    private fun debugHolderOf(process: XDebugProcess): Pair<Holder, Int>? {
+        val configuration = process.session.runProfile as? RemoteConfiguration ?: return null
+        val port = configuration.PORT?.toIntOrNull() ?: return null
+        val moduleName = RemoteDebugAttacher.moduleNameOf(configuration.name) ?: return null
+        val holder = holders.values.firstOrNull { it.module.name == moduleName } ?: return null
+        return holder to port
+    }
+
+    private fun onDebugProcessStarted(process: XDebugProcess) {
+        val (holder, port) = debugHolderOf(process) ?: return
+        // 只接受当前 READY 容器对应端口的调试会话；连接成功才切换界面为调试状态
+        if (holder.state != State.READY || holder.debugPort != port) {
+            return
+        }
+        if (holder.debugActive) {
+            return
+        }
+        holder.debugActive = true
+        notifyChanged(holder.module)
+    }
+
+    private fun onDebugProcessStopped(process: XDebugProcess) {
+        val (holder, port) = debugHolderOf(process) ?: return
+        // 校验端口：容器重启后旧调试会话关闭时不能清掉新容器的调试状态
+        if (!holder.debugActive || holder.debugPort != port) {
+            return
+        }
+        holder.debugActive = false
+        notifyChanged(holder.module)
+    }
+
     private fun javaIn(home: String?): String? {
         if (home.isNullOrBlank()) {
             return null
@@ -490,6 +622,8 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     private fun failure(holder: Holder, message: String): StartResult.Failed {
         holder.state = State.FAILED
+        holder.debugActive = false
+        holder.debugPort = null
         holder.failure = message
         notifyChanged(holder.module)
         return StartResult.Failed(message, holder.logs.tail())
@@ -510,7 +644,9 @@ class DebugContainerService(private val project: Project) : Disposable {
             logs = all.lines,
             autoRestartSuspended = !holder.guard.canAutoRestart(),
             logStartSequence = all.startSequence,
-            logNextSequence = all.nextSequence
+            logNextSequence = all.nextSequence,
+            debugActive = holder.debugActive,
+            debugPort = holder.debugPort
         )
     }
 

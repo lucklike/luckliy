@@ -190,32 +190,49 @@ internal object EntityGenerationService {
         return rootManager.contentRoots.firstOrNull { it.isDirectory }
     }
 
-    /** 目标位置已存在的文件（相对目标模块源码根目录的路径）。 */
+    /** 目标位置已存在的文件（相对各自目标模块源码根目录的路径）。 */
     fun conflicts(
         context: EntityGenerationContext,
         files: List<GeneratedJavaFile>,
         moduleName: String = context.module.name
     ): List<String> {
-        val sourceRoot = resolveSourceRoot(context, moduleName) ?: return emptyList()
-        return files.map { it.relativePath }.filter { relative ->
-            val existing = sourceRoot.findFileByRelativePath(relative)
-            existing != null && !existing.isDirectory
+        val defaultModule = moduleName.trim().ifEmpty { context.module.name }
+        val roots = HashMap<String, VirtualFile?>()
+        val conflicts = LinkedHashSet<String>()
+        files.forEach { file ->
+            val targetModule = file.moduleName.trim().ifEmpty { defaultModule }
+            val sourceRoot = roots.getOrPut(targetModule) {
+                resolveSourceRoot(context, targetModule)
+            } ?: return@forEach
+            val existing = sourceRoot.findFileByRelativePath(file.relativePath)
+            if (existing != null && !existing.isDirectory) {
+                conflicts.add(file.relativePath)
+            }
         }
+        return conflicts.toList()
     }
 
     /** 把确认后的生成计划写入磁盘，并按需替换接口方法的返回值类型。 */
     fun applyPlan(context: EntityGenerationContext, plan: EntityGenerationPlan) {
-        val moduleName = plan.config.moduleName.trim().ifEmpty { context.module.name }
-        val sourceRoot = resolveSourceRoot(context, moduleName)
-        if (sourceRoot == null) {
-            Messages.showWarningDialog(
-                context.project,
-                "Cannot locate the source root of the target module: $moduleName",
-                TITLE
-            )
-            return
+        val defaultModuleName = plan.config.moduleName.trim().ifEmpty { context.module.name }
+        val moduleByFile = HashMap<GeneratedJavaFile, String>()
+        plan.outcome.files.forEach { file ->
+            moduleByFile[file] = file.moduleName.trim().ifEmpty { defaultModuleName }
         }
-        val existing = conflicts(context, plan.outcome.files, moduleName)
+        val sourceRoots = HashMap<String, VirtualFile>()
+        moduleByFile.values.toSet().forEach { targetModule ->
+            val root = resolveSourceRoot(context, targetModule)
+            if (root == null) {
+                Messages.showWarningDialog(
+                    context.project,
+                    "Cannot locate the source root of the target module: $targetModule",
+                    TITLE
+                )
+                return
+            }
+            sourceRoots[targetModule] = root
+        }
+        val existing = conflicts(context, plan.outcome.files, defaultModuleName)
         if (existing.isNotEmpty() && !plan.overwriteExisting) {
             Messages.showWarningDialog(
                 context.project,
@@ -231,15 +248,30 @@ internal object EntityGenerationService {
             WriteCommandAction.runWriteCommandAction(context.project, "Generate Entity Classes", null, {
                 val project = context.project
                 val manager = PsiManager.getInstance(project)
-                val rootDirectory = manager.findDirectory(sourceRoot)
-                    ?: throw EntityGenerationException(
-                        "Cannot find source root directory: ${sourceRoot.path}"
-                    )
-                val packageDirectory = ensurePackageDirectory(rootDirectory, plan.config.packageName)
+                val rootDirectories = HashMap<String, PsiDirectory>()
+                sourceRoots.forEach { (targetModule, sourceRoot) ->
+                    rootDirectories[targetModule] = manager.findDirectory(sourceRoot)
+                        ?: throw EntityGenerationException(
+                            "Cannot find source root directory: ${sourceRoot.path}"
+                        )
+                }
+                val packageDirectories = HashMap<String, PsiDirectory>()
                 val docManager = PsiDocumentManager.getInstance(project)
                 for (file in plan.outcome.files) {
-                    val psiFile = writeJavaFile(project, packageDirectory, file, plan.overwriteExisting, docManager)
-                    if (file.className == plan.outcome.rootClassName) {
+                    val targetModule = moduleByFile.getValue(file)
+                    val rootDirectory = rootDirectories.getValue(targetModule)
+                    val cacheKey = "$targetModule|${file.packageName}"
+                    val packageDirectory = packageDirectories.getOrPut(cacheKey) {
+                        ensurePackageDirectory(rootDirectory, file.packageName)
+                    }
+                    val psiFile = writeJavaFile(
+                        project,
+                        packageDirectory,
+                        file,
+                        plan.overwriteExisting,
+                        docManager
+                    )
+                    if (mainFile == null && file.className == plan.outcome.rootClassName) {
                         mainFile = psiFile.virtualFile
                     }
                 }
@@ -263,7 +295,10 @@ internal object EntityGenerationService {
         }
         val mainEntityFile = mainFile ?: plan.outcome.files
             .firstOrNull { it.className == plan.outcome.rootClassName }
-            ?.let { sourceRoot.findFileByRelativePath(it.relativePath) }
+            ?.let { rootFile ->
+                val targetModule = moduleByFile[rootFile] ?: defaultModuleName
+                sourceRoots[targetModule]?.findFileByRelativePath(rootFile.relativePath)
+            }
         if (mainEntityFile != null && !context.project.isDisposed) {
             FileEditorManager.getInstance(context.project).openFile(mainEntityFile, true)
         }
@@ -467,7 +502,11 @@ internal object EntityGenerationService {
         return created
     }
 
-    /** 将接口方法的返回值类型替换为生成的实体类（根为数组时替换为 `List<实体>`）。 */
+    /**
+     * 将接口方法的返回值类型替换为生成的实体类。
+     *
+     * 根为数组时套一层 `List`；泛型包装模式下替换为 `BaseResult<数据类>`。
+     */
     private fun replaceReturnType(context: EntityGenerationContext, plan: EntityGenerationPlan) {
         val project = context.project
         val target = context.target
@@ -480,7 +519,11 @@ internal object EntityGenerationService {
         val returnTypeElement = method.returnTypeElement
             ?: throw EntityGenerationException("The current method has no return type to replace.")
         val elementFactory = JavaPsiFacade.getElementFactory(project)
-        val typeText = if (plan.outcome.rootIsArray) {
+        val outcome = plan.outcome
+        val typeText = outcome.genericReturnType?.let { generic ->
+            val wrapped = "${generic.wrapperQualifiedName}<${generic.argumentText}>"
+            if (outcome.rootIsArray) "java.util.List<$wrapped>" else wrapped
+        } ?: if (outcome.rootIsArray) {
             "java.util.List<${plan.config.qualifiedName}>"
         } else {
             plan.config.qualifiedName
@@ -508,11 +551,7 @@ internal object EntityGenerationService {
             append('.')
             if (plan.replaceReturnType) {
                 append(" Return type replaced with ")
-                if (plan.outcome.rootIsArray) {
-                    append("List<").append(plan.outcome.rootClassName).append('>')
-                } else {
-                    append(plan.outcome.rootClassName)
-                }
+                append(plan.outcome.returnTypeDisplay())
                 append('.')
             }
         }

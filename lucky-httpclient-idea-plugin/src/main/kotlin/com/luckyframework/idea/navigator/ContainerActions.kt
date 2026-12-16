@@ -7,6 +7,8 @@ import java.awt.Color
 /** 项目行右侧的容器动作；由容器状态决定当前行展示哪些图标。 */
 internal enum class ContainerAction(val tooltip: String) {
     START("Start Container"),
+    DEBUG_START("Debug Start"),
+    START_DEBUG("Start Debug Session"),
     RESTART("Restart Container"),
     STOP("Stop Container"),
     LOG("View Container Logs")
@@ -61,24 +63,40 @@ internal fun containerPowerAction(state: DebugContainerService.State?): Containe
 /**
  * 电源按钮右键菜单：按状态给出可用操作，顺序与容器栏展示一致。
  *
+ * 所有容器都以 JDWP 参数启动，调试会话在容器运行后按需发起；
+ * 未启动时额外提供「Debug Start」，一次完成启动容器 + 发起调试会话。
  * 未启动只能启动；失败先看日志再重新启动；启动中只能停止与看日志；
- * 运行中提供停止、日志与重启；正在停止时只保留日志。
+ * 运行中提供停止、重启与日志（停止、重启相邻，日志独立成组），
+ * 未连接调试会话时末尾追加「Start Debug Session」；正在停止时只保留日志。
  */
-internal fun containerContextMenuActions(state: DebugContainerService.State?): List<ContainerAction> =
+internal fun containerContextMenuActions(
+    state: DebugContainerService.State?,
+    debugActive: Boolean
+): List<ContainerAction> =
     when (state) {
         null,
-        DebugContainerService.State.STOPPED -> listOf(ContainerAction.START)
+        DebugContainerService.State.STOPPED ->
+            listOf(ContainerAction.START, ContainerAction.DEBUG_START)
 
         DebugContainerService.State.FAILED,
         DebugContainerService.State.SUSPENDED ->
-            listOf(ContainerAction.LOG, ContainerAction.START)
+            listOf(ContainerAction.LOG, ContainerAction.START, ContainerAction.DEBUG_START)
 
         DebugContainerService.State.STARTING,
         DebugContainerService.State.RESTARTING ->
             listOf(ContainerAction.STOP, ContainerAction.LOG)
 
         DebugContainerService.State.READY ->
-            listOf(ContainerAction.STOP, ContainerAction.LOG, ContainerAction.RESTART)
+            if (debugActive) {
+                listOf(ContainerAction.STOP, ContainerAction.RESTART, ContainerAction.LOG)
+            } else {
+                listOf(
+                    ContainerAction.STOP,
+                    ContainerAction.RESTART,
+                    ContainerAction.LOG,
+                    ContainerAction.START_DEBUG
+                )
+            }
 
         DebugContainerService.State.STOPPING -> listOf(ContainerAction.LOG)
     }

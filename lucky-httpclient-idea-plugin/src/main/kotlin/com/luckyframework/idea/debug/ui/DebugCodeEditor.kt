@@ -75,7 +75,8 @@ internal class DebugCodeEditorHost private constructor(
         if (application.isDispatchThread) {
             release()
         } else {
-            application.invokeAndWait(release, ModalityState.any())
+            // 非模态模态状态在写安全表中，平台会为回调提供写安全包装；any() 不会
+            application.invokeAndWait(release, ModalityState.nonModal())
         }
     }
 
@@ -120,7 +121,7 @@ internal class DebugCodeEditorHost private constructor(
                 return create()
             }
             var host: DebugCodeEditorHost? = null
-            application.invokeAndWait({ host = create() }, ModalityState.any())
+            application.invokeAndWait({ host = create() }, ModalityState.nonModal())
             return host
         }
 

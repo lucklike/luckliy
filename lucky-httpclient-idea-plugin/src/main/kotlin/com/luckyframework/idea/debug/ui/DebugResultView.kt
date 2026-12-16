@@ -222,7 +222,9 @@ internal class DebugResultView(
         Messages.showErrorDialog(project, message, "SpEL 表达式错误")
     },
     /** 当前调试页对应的接口目标；由导航面板提供，用于生成实体类时定位接口与替换返回值。 */
-    private val targetProvider: () -> DebugTarget? = { null }
+    private val targetProvider: () -> DebugTarget? = { null },
+    /** 加载卡片里取消按钮的动作；由导航面板取消正在等待的调用。 */
+    private val onCancelInvoke: () -> Unit = {}
 ) : Disposable {
 
     private val disposable = Disposer.newDisposable("lucky.debug.result")
@@ -499,11 +501,16 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            // 编辑器首次创建时文档可能已有内容（结果先于显示写入）
-            installFoldRegions(editor, ResultLanguage.JSON)
-            // 从 YAML/XML/Properties/表格切回 JSON 时编辑器往往在这一拍才创建；
-            // 注释开关已开启时在这里补画行尾注释，否则 refreshComments 会因编辑器为空而跳过
-            refreshComments(editor)
+            // onEditorAdded 可能由 Hierarchy/Component 事件触发（非用户活动事件），
+            // 折叠与注释都会提交文档；写安全时同步执行，否则排到写安全事件
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                // 编辑器首次创建时文档可能已有内容（结果先于显示写入）
+                installFoldRegions(editor, ResultLanguage.JSON)
+                // 从 YAML/XML/Properties/表格切回 JSON 时编辑器往往在这一拍才创建；
+                // 注释开关已开启时在这里补画行尾注释，否则 refreshComments 会因编辑器为空而跳过
+                refreshComments(editor)
+            }
         }
     }.apply { configureEditor() }
 
@@ -514,9 +521,12 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.XML)
-            // 编辑器首次创建时补画 XML 行尾注释
-            refreshComments(editor)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.XML)
+                // 编辑器首次创建时补画 XML 行尾注释
+                refreshComments(editor)
+            }
         }
     }.apply { configureEditor() }
 
@@ -533,7 +543,10 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.HTML)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.HTML)
+            }
         }
     }.apply { configureEditor() }
 
@@ -544,9 +557,12 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.YAML)
-            // 编辑器首次创建时补画 YAML 行尾注释
-            refreshComments(editor)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.YAML)
+                // 编辑器首次创建时补画 YAML 行尾注释
+                refreshComments(editor)
+            }
         }
     }.apply { configureEditor() }
 
@@ -557,9 +573,12 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.PROPERTIES)
-            // 编辑器首次创建时补画 Properties 行尾注释
-            refreshComments(editor)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.PROPERTIES)
+                // 编辑器首次创建时补画 Properties 行尾注释
+                refreshComments(editor)
+            }
         }
     }.apply { configureEditor() }
 
@@ -570,7 +589,10 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.JAVA)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.JAVA)
+            }
         }
     }.apply { configureEditor() }
 
@@ -581,7 +603,10 @@ internal class DebugResultView(
     ) {
         override fun onEditorAdded(editor: Editor) {
             super.onEditorAdded(editor)
-            installFoldRegions(editor, ResultLanguage.SQL)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.SQL)
+            }
         }
     }.apply { configureEditor() }
 
@@ -783,7 +808,34 @@ internal class DebugResultView(
         alignmentX = Component.CENTER_ALIGNMENT
     }
 
-    /** 加载动画的竖排内容：圆弧、主文案、副文案依次居中。 */
+    /**
+     * 取消按钮：只在调用方法时出现。
+     *
+     * 启动容器、重启等不可取消的加载态隐藏它；点击后立即禁用，
+     * 避免取消到卡片切换之间重复触发。
+     */
+    private val cancelInvokeButton = JButton("Cancel").apply {
+        alignmentX = Component.CENTER_ALIGNMENT
+        toolTipText = "Stop waiting for this invocation; the running method gets interrupted"
+        isVisible = false
+        addActionListener {
+            isEnabled = false
+            onCancelInvoke()
+        }
+    }
+
+    /**
+     * 取消按钮行。
+     *
+     * BoxLayout 会把直接子项拉伸到整个文本宽度，长方法名下按钮会变成一条横栏，
+     * 因此套一层 FlowLayout 让按钮保持自身尺寸并居中；按钮隐藏时整行高度归零。
+     */
+    private val cancelInvokeRow = JPanel(FlowLayout(FlowLayout.CENTER, 0, JBUI.scale(14))).apply {
+        isOpaque = false
+        add(cancelInvokeButton)
+    }
+
+    /** 加载动画的竖排内容：圆弧、主文案、副文案、取消按钮依次居中。 */
     private val loadingBox = JPanel().apply {
         isOpaque = false
         layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -792,6 +844,7 @@ internal class DebugResultView(
         add(loadingTitleLabel)
         add(Box.createVerticalStrut(JBUI.scale(6)))
         add(loadingDetailLabel)
+        add(cancelInvokeRow)
     }
 
     /** 加载卡片：内容整体居中，底色与主题面板一致。 */
@@ -3119,11 +3172,12 @@ internal class DebugResultView(
     /**
      * 执行中：清空上一次结果，正文区展示居中的加载动画。
      *
-     * [title] 是正在执行的动作，[detail] 是方法全名或模块名。
+     * [title] 是正在执行的动作，[detail] 是方法全名或模块名，
+     * [cancellable] 为真时在副文案下方给出取消按钮。
      * 旧的正文、状态胶囊、类型下拉与表达式栈一起清掉，
      * 结果回来后再由 [showSuccess]/[showFailure]/[showMessage] 覆盖。
      */
-    fun showLoading(title: String, detail: String? = null) {
+    fun showLoading(title: String, detail: String? = null, cancellable: Boolean = false) {
         resetResultState()
         clearEditors()
         metaPanel.isVisible = false
@@ -3132,6 +3186,9 @@ internal class DebugResultView(
         loadingDetailLabel.text = fitLoadingDetail(detailText)
         loadingDetailLabel.toolTipText = detailText.takeIf { it.length > LOADING_DETAIL_MAX_CHARS }
         loadingDetailLabel.isVisible = detailText.isNotEmpty()
+        cancelInvokeButton.isVisible = cancellable
+        cancelInvokeRow.isVisible = cancellable
+        cancelInvokeButton.isEnabled = true
         loadingBox.revalidate()
         loadingBox.repaint()
         loadingSpinner.start()
@@ -3142,9 +3199,11 @@ internal class DebugResultView(
         toolbar.updateActionsAsync()
     }
 
-    /** 结果替换加载卡片：停止转圈，避免不可见的定时器继续刷新。 */
+    /** 结果替换加载卡片：停止转圈并收起取消按钮，避免不可见的定时器继续刷新。 */
     private fun stopLoading() {
         loadingSpinner.stop()
+        cancelInvokeButton.isVisible = false
+        cancelInvokeRow.isVisible = false
     }
 
     /** 清空结果正文卡片：执行期间不保留上一次正文。 */
@@ -5108,6 +5167,17 @@ internal class DebugResultView(
 
     /** 加载动画是否在运行。 */
     internal fun loadingAnimationRunningForTest(): Boolean = loadingSpinner.isRunning()
+
+    /** 加载卡片是否给出取消按钮。 */
+    internal fun loadingCancellableForTest(): Boolean = cancelInvokeButton.isVisible
+
+    /** 取消按钮是否可点击；点击后立刻禁用，避免重复取消。 */
+    internal fun cancelInvokeEnabledForTest(): Boolean = cancelInvokeButton.isEnabled
+
+    /** 模拟点击取消按钮。 */
+    internal fun cancelInvokeClickForTest() {
+        cancelInvokeButton.doClick()
+    }
 
     /** 模拟点击结果工具栏的 Format；按当前卡片语言分派。 */
     internal fun formatForTest() = formatCurrent()

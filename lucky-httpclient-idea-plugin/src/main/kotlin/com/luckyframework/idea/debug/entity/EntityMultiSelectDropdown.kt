@@ -10,6 +10,7 @@ import com.intellij.util.ui.UIUtil
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Component
 import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
@@ -21,9 +22,11 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.geom.RoundRectangle2D
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.Icon
+import javax.swing.JComponent
 import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.JScrollPane
@@ -36,6 +39,9 @@ import javax.swing.SwingUtilities
  * 摘要区域把已选项显示为胶囊标签（可带图标）；点击整个控件弹出带复选框的选项面板，
  * 勾选后立即回调并保持弹出面板打开，方便连续多选。空选择显示占位文本并表示不启用
  * 对应功能（如不使用 Lombok 或序列化注解）。选项行可带图标与悬停提示。
+ *
+ * [trailingComponent] 可为每个选项行末尾追加一个组件（如 Lombok 齿轮按钮），点击它
+ * 不会切换该行复选框；每次弹出面板重建行时都会重新调用，因此其状态能反映最新配置。
  */
 internal class MultiSelectDropdown<T>(
     availableItems: List<T>,
@@ -43,6 +49,7 @@ internal class MultiSelectDropdown<T>(
     private val optionText: (T) -> String,
     private val optionIcon: (T) -> Icon? = { null },
     private val optionTooltip: (T) -> String? = { null },
+    private val trailingComponent: (T) -> JComponent? = { null },
     private val emptyText: String = "None",
     private val onSelectionChanged: (Set<T>) -> Unit = {}
 ) : JPanel(BorderLayout(JBUI.scale(4), 0)) {
@@ -196,13 +203,8 @@ internal class MultiSelectDropdown<T>(
         popup.showUnderneathOf(this)
     }
 
-    private fun buildOptionRow(item: T): JPanel {
-        val row = JPanel().apply {
-            layout = BoxLayout(this, BoxLayout.X_AXIS)
-            isOpaque = false
-            border = JBUI.Borders.empty(JBUI.scale(3), JBUI.scale(4))
-            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-        }
+    private fun buildOptionRow(item: T): OptionRow {
+        val row = OptionRow()
         val checkBox = JBCheckBox().apply {
             isOpaque = false
             isSelected = item in selected
@@ -237,14 +239,49 @@ internal class MultiSelectDropdown<T>(
             }
         )
         row.add(Box.createHorizontalGlue())
+        trailingComponent(item)?.let { trailing ->
+            row.add(trailing)
+        }
         row.addMouseListener(toggleOnClick)
+        installOptionRowHover(row)
         return row
+    }
+
+    /** 为整行及其子组件安装悬停监听，鼠标在复选框、图标、文字与空白区域间移动时高亮保持连续。 */
+    private fun installOptionRowHover(row: OptionRow) {
+        val hoverListener = object : MouseAdapter() {
+            override fun mouseEntered(e: MouseEvent) {
+                row.isHovered = true
+            }
+
+            override fun mouseExited(e: MouseEvent) {
+                val pointInRow = SwingUtilities.convertPoint(e.component, e.point, row)
+                if (!row.contains(pointInRow)) {
+                    row.isHovered = false
+                }
+            }
+        }
+        fun install(component: Component) {
+            component.addMouseListener(hoverListener)
+            if (component is Container) {
+                component.components.forEach { install(it) }
+            }
+        }
+        install(row)
     }
 
     /** 模拟点击指定胶囊的删除区域，供弹窗测试验证胶囊删除。 */
     internal fun removeChipForTest(index: Int) {
         chipAt(index)?.clickRemoveForTest()
     }
+
+    /** 构造指定选项行，供测试验证悬停效果。 */
+    internal fun optionRowForTest(index: Int): JPanel? =
+        if (index in items.indices) buildOptionRow(items[index]) else null
+
+    /** 指定选项行当前是否处于悬停高亮状态。 */
+    internal fun optionRowHoveredForTest(row: JPanel): Boolean =
+        (row as? OptionRow)?.isHovered == true
 
     /** 指定胶囊是否预留了可点击的删除区域。 */
     internal fun chipHasRemoveAreaForTest(index: Int): Boolean =
@@ -255,6 +292,46 @@ internal class MultiSelectDropdown<T>(
             return null
         }
         return summaryPanel.getComponent(index) as? ChipLabel
+    }
+
+    internal fun chipComponentForTest(index: Int): Component? =
+        if (index in 0 until summaryPanel.componentCount) summaryPanel.getComponent(index) else null
+
+    /** 选项行：鼠标移入时绘制圆角高亮背景，提升可点击区域的可感知性。 */
+    private class OptionRow : JPanel() {
+
+        var isHovered: Boolean = false
+            set(value) {
+                if (field != value) {
+                    field = value
+                    repaint()
+                }
+            }
+
+        init {
+            layout = BoxLayout(this, BoxLayout.X_AXIS)
+            isOpaque = false
+            border = JBUI.Borders.empty(JBUI.scale(3), JBUI.scale(4))
+            cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        }
+
+        override fun getMaximumSize(): Dimension =
+            Dimension(Int.MAX_VALUE, preferredSize.height)
+
+        override fun paintComponent(g: Graphics) {
+            if (isHovered && width > 0 && height > 0) {
+                val g2 = g.create() as Graphics2D
+                try {
+                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                    g2.color = OPTION_HOVER_BACKGROUND
+                    val arc = JBUI.scale(6)
+                    g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
+                } finally {
+                    g2.dispose()
+                }
+            }
+            super.paintComponent(g)
+        }
     }
 
     /** 摘要中的圆角胶囊标签：品牌浅色底、细边框、圆角，右侧带删除符号。 */
@@ -293,14 +370,18 @@ internal class MultiSelectDropdown<T>(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                val width = width - 1
-                val height = height - 1
-                if (width > 0 && height > 0) {
-                    val arc = height
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+                // 半像素内缩让 1px 轮廓完整落在组件内，避免顶部/左侧描边被边界裁掉一半
+                val shapeWidth = width - 1f
+                val shapeHeight = height - 1f
+                if (shapeWidth > 0f && shapeHeight > 0f) {
+                    val arc = shapeHeight
+                    val shape = RoundRectangle2D.Float(0.5f, 0.5f, shapeWidth, shapeHeight, arc, arc)
                     g2.color = CHIP_BACKGROUND
-                    g2.fillRoundRect(0, 0, width, height, arc, arc)
+                    g2.fill(shape)
                     g2.color = CHIP_BORDER
-                    g2.drawRoundRect(0, 0, width, height, arc, arc)
+                    g2.stroke = BasicStroke(1f)
+                    g2.draw(shape)
                 }
             } finally {
                 g2.dispose()
@@ -359,8 +440,8 @@ internal class MultiSelectDropdown<T>(
         }
     }
 
-    /** 支持自动换行的 FlowLayout，保证多选胶囊超出宽度时摘要高度正确。 */
-    private class WrapLayout(
+    /** 支持自动换行的 FlowLayout，保证多选胶囊超出宽度时摘要高度正确；Lombok 属性弹窗的字段候选也复用。 */
+    class WrapLayout(
         align: Int,
         hgap: Int,
         vgap: Int
@@ -425,5 +506,6 @@ internal class MultiSelectDropdown<T>(
         val CHIP_BORDER = JBColor(Color(0xBBD4FA), Color(0x4A6A96))
         val CHIP_FOREGROUND = JBColor(Color(0x1E3A5F), Color(0xD7E6FA))
         val CLOSE_FOREGROUND = JBColor(Color(0x3D5A80), Color(0xBFD6F5))
+        val OPTION_HOVER_BACKGROUND = JBColor(Color(0xE9EBEE), Color(0x3F4248))
     }
 }

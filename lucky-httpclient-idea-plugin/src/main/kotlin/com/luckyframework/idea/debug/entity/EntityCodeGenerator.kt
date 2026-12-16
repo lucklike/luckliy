@@ -12,7 +12,13 @@ import java.util.Locale
 /** 嵌套类的组织方式。 */
 internal enum class NestedClassMode(val label: String) {
     INNER_CLASS("Static inner classes (single file)"),
-    SEPARATE_CLASS("Separate files");
+    SEPARATE_CLASS("Separate files"),
+
+    /**
+     * 泛型包装类：把响应里的信封结构（如 `code`/`message`/`data`）抽成可复用的
+     * `BaseResult<T>`，`data` 等对象字段单独生成数据类并作为类型实参，每个类一个文件。
+     */
+    GENERIC_WRAPPER("Generic wrapper class (BaseResult<T>)");
 
     override fun toString(): String = label
 }
@@ -29,6 +35,58 @@ internal enum class LombokAnnotation(val annotationName: String, val importPath:
     ALL_ARGS_CONSTRUCTOR("AllArgsConstructor", "lombok.AllArgsConstructor");
 
     val displayName: String get() = "@$annotationName"
+}
+
+/**
+ * Lombok 注解里 `access` 属性可选的访问级别，映射到 `lombok.AccessLevel` 常量。
+ *
+ * [label] 用于设置界面展示，[expression] 是写进生成代码的枚举引用。
+ */
+internal enum class LombokAccessLevel(val label: String, val expression: String) {
+    PUBLIC("public", "AccessLevel.PUBLIC"),
+    PROTECTED("protected", "AccessLevel.PROTECTED"),
+    PACKAGE("package", "AccessLevel.PACKAGE"),
+    PRIVATE("private", "AccessLevel.PRIVATE"),
+    MODULE("module", "AccessLevel.MODULE"),
+    NONE("none", "AccessLevel.NONE")
+}
+
+/**
+ * 单个 Lombok 注解的可配置属性。
+ *
+ * 全部取默认值时表示沿用 Lombok 自身默认，不往生成的注解里写任何属性；各字段
+ * 只对对应的注解生效（见 [EntityCodeGenerator] 的属性拼接），无关字段留默认即可。
+ * exclude / ofFields 按生成类 id 分别配置（[excludeByClass]/[ofFieldsByClass]），
+ * 避免把只存在于某个类的字段写到其它类的注解上导致 Lombok “no such property”。
+ */
+internal data class LombokAttributeSettings(
+    val callSuper: Boolean = false,
+    /** 按生成类 id 分组的 exclude 字段名列表。 */
+    val excludeByClass: Map<Int, List<String>> = emptyMap(),
+    /** 按生成类 id 分组的 ofFields 字段名列表。 */
+    val ofFieldsByClass: Map<Int, List<String>> = emptyMap(),
+    val includeFieldNames: Boolean = false,
+    val doNotUseGetters: Boolean = false,
+    val onlyExplicitlyIncluded: Boolean = false,
+    val access: LombokAccessLevel? = null,
+    val toBuilder: Boolean = false,
+    val builderMethodName: String = "",
+    val buildMethodName: String = "",
+    val staticConstructor: String = ""
+) {
+
+    /** 指定生成类的 exclude 字段名；未配置时为空。 */
+    fun excludeFor(classId: Int): List<String> = excludeByClass[classId].orEmpty()
+
+    /** 指定生成类的 ofFields 字段名；未配置时为空。 */
+    fun ofFieldsFor(classId: Int): List<String> = ofFieldsByClass[classId].orEmpty()
+
+    /** 是否全部为默认值（等价于未做任何属性设置）。 */
+    val isBlank: Boolean get() = this == DEFAULT
+
+    companion object {
+        val DEFAULT = LombokAttributeSettings()
+    }
 }
 
 /** Java 字段命名规范。 */
@@ -51,6 +109,30 @@ internal enum class SerializationFramework(val displayName: String) {
     JAXB("JAXB")
 }
 
+/** 单个生成类的覆盖配置；null 或空字符串表示沿用默认（主类配置或自动分配的类名）。 */
+internal data class EntityClassOverride(
+    val className: String? = null,
+    val packageName: String? = null,
+    val moduleName: String? = null,
+    /** 该类继承的父类全限定名；null 表示不继承。 */
+    val superClassName: String? = null,
+    /** 该类实现的接口全限定名列表，保持添加顺序。 */
+    val interfaceNames: List<String> = emptyList()
+)
+
+/** 一个生成类的描述信息；id 为稳定下标（主类为 0，其余按数据树遍历顺序）。 */
+internal data class GeneratedClassDescriptor(
+    val id: Int,
+    val name: String,
+    val packageName: String,
+    val moduleName: String,
+    val isRoot: Boolean,
+    /** 该类按当前命名策略生成的字段名（供 Lombok exclude/ofFields 逐类勾选候选）。 */
+    val fieldNames: List<String> = emptyList(),
+    /** 泛型包装模式下的外层包装类；其余模式恒为 false。 */
+    val isWrapper: Boolean = false
+)
+
 /** 实体类生成配置；由弹窗收集后交给 [EntityCodeGenerator]。 */
 internal data class EntityGenerationConfig(
     val packageName: String,
@@ -58,6 +140,8 @@ internal data class EntityGenerationConfig(
     val nestedMode: NestedClassMode = NestedClassMode.INNER_CLASS,
     val useLombok: Boolean = true,
     val lombokAnnotations: Set<LombokAnnotation> = setOf(LombokAnnotation.DATA),
+    /** 各 Lombok 注解的属性设置；缺省或 [LombokAttributeSettings.isBlank] 表示沿用默认。 */
+    val lombokAttributes: Map<LombokAnnotation, LombokAttributeSettings> = emptyMap(),
     val serializationFrameworks: Set<SerializationFramework> = emptySet(),
     val fieldNamingStrategy: FieldNamingStrategy = FieldNamingStrategy.SAME_AS_DATA,
     val sourceDescription: String = "",
@@ -66,19 +150,47 @@ internal data class EntityGenerationConfig(
     /** 根实体类实现的接口全限定名列表。 */
     val interfaceNames: List<String> = emptyList(),
     /** 生成目标模块名；空字符串表示当前接口所在模块。 */
-    val moduleName: String = ""
+    val moduleName: String = "",
+    /** 按类 id（0 为主类）给出的类名/包名/模块覆盖；未提供的类沿用默认。 */
+    val classOverrides: Map<Int, EntityClassOverride> = emptyMap(),
+    /** 泛型包装模式下外层包装类的默认类名；可在类选择下拉框里按类覆盖改名。 */
+    val wrapperClassName: String = "BaseResult"
 ) {
 
     /** 实体类的全限定名。 */
     val qualifiedName: String
         get() = if (packageName.isBlank()) className else "$packageName.$className"
+
+    /** 包装类的实际类名；空白时回退默认名。 */
+    val effectiveWrapperClassName: String
+        get() = wrapperClassName.trim().ifEmpty { EntityCodeGenerator.DEFAULT_WRAPPER_CLASS_NAME }
 }
+
+/**
+ * 泛型包装模式下接口返回值应有的形态。
+ *
+ * [wrapperQualifiedName] 与 [argumentText] 用于替换方法返回值（类型实参已是全限定名，
+ * 数据字段为数组时形如 `java.util.List<com.x.ItemResponse>`），[displayText] 是提示与
+ * 通知里使用的简单名形式。
+ */
+internal data class GenericReturnType(
+    val wrapperQualifiedName: String,
+    val wrapperName: String,
+    val argumentText: String,
+    val displayText: String,
+    /** 被替换成类型形参的原始字段名（如 `data`），仅用于界面提示。 */
+    val argumentSourceField: String
+)
 
 /** 一个待写入磁盘的 Java 源文件。 */
 internal data class GeneratedJavaFile(
     val packageName: String,
     val className: String,
-    val content: String
+    val content: String,
+    /** 该文件所属的目标模块名；空字符串表示使用生成配置中的默认模块。 */
+    val moduleName: String = "",
+    /** 该文件包含的生成类 id（单文件模式包含全部类，独立文件模式只有当前类）。 */
+    val classIds: List<Int> = emptyList()
 ) {
 
     val fileName: String get() = "$className.java"
@@ -92,8 +204,19 @@ internal data class GeneratedJavaFile(
 internal data class EntityGenerationOutcome(
     val files: List<GeneratedJavaFile>,
     val rootIsArray: Boolean,
-    val rootClassName: String
-)
+    val rootClassName: String,
+    /** 全部生成类的描述信息，按稳定 id 排序（主类在首位）。 */
+    val classes: List<GeneratedClassDescriptor> = emptyList(),
+    /** 泛型包装模式的返回值形态；其余模式为 null。 */
+    val genericReturnType: GenericReturnType? = null
+) {
+
+    /** 替换返回值后的展示文本（简单类名形式），供提示与通知复用。 */
+    fun returnTypeDisplay(): String {
+        val base = genericReturnType?.displayText ?: rootClassName
+        return if (rootIsArray) "List<$base>" else base
+    }
+}
 
 /** 数据无法生成实体类时抛出，由服务层转成用户提示。 */
 internal class EntityGenerationException(message: String) : RuntimeException(message)
@@ -341,9 +464,10 @@ internal object EntityJavaNames {
 /**
  * 把解析后的 JSON 数据树生成 Java 实体类源码。
  *
- * 生成分三步：先从数据推断结构（合并数组元素的字段并集与类型）→ 给每个对象分配合法且
- * 不冲突的类名（同结构同名可复用）→ 输出单文件静态内部类或每类一个文件。生成过程完全
- * 基于 [JsonElement]，不依赖 PSI，便于单元测试与弹窗实时预览。
+ * 生成分三步：先从数据推断结构（合并数组元素的字段并集与类型）→ 合并属性相同或存在
+ * 包含关系的对象类并分配合法且不冲突的类名 → 输出单文件静态内部类、每类一个文件，
+ * 或把信封结构抽成 `BaseResult<T>` 包装类加独立数据类。
+ * 生成过程完全基于 [JsonElement]，不依赖 PSI，便于单元测试与弹窗实时预览。
  */
 internal object EntityCodeGenerator {
 
@@ -355,6 +479,16 @@ internal object EntityCodeGenerator {
     /** 字段名与数据 key 不一致但没有选择序列化框架时的错误提示。 */
     const val SERIALIZATION_FRAMEWORK_REQUIRED =
         "Serialization framework must be selected when field names differ from data keys."
+
+    /** 泛型包装模式下包装类的默认类名。 */
+    const val DEFAULT_WRAPPER_CLASS_NAME = "BaseResult"
+
+    /** 泛型包装模式下包装类声明的类型形参名。 */
+    const val TYPE_VARIABLE = "T"
+
+    /** 响应里没有对象字段可供泛型包装时的错误提示。 */
+    const val GENERIC_WRAPPER_FIELD_REQUIRED =
+        "Generic wrapper mode needs an object field (such as \"data\") to replace with the type parameter."
 
     /** 根数据能否生成实体类：对象，或元素全部为对象（允许 null）的非空数组。 */
     fun supportsRoot(element: JsonElement): Boolean = when {
@@ -374,6 +508,8 @@ internal object EntityCodeGenerator {
      *
      * 根为 JSON 数组时，[EntityGenerationOutcome.rootClassName] 对应数组元素实体，
      * [EntityGenerationOutcome.rootIsArray] 为 true，调用方据此决定返回值是实体还是 `List<实体>`。
+     * 泛型包装模式下主类槽位属于数据体类，信封结构另生成一个 `BaseResult<T>` 包装类，
+     * 返回值形态由 [EntityGenerationOutcome.genericReturnType] 描述。
      */
     fun generate(root: JsonElement, config: EntityGenerationConfig): EntityGenerationOutcome {
         val (rootNode, rootIsArray) = buildRoot(root)
@@ -383,9 +519,30 @@ internal object EntityCodeGenerator {
             throw EntityGenerationException(SERIALIZATION_FRAMEWORK_REQUIRED)
         }
         val namer = ClassNamer()
-        namer.registerRoot(rootNode, config.className)
-        val files = JavaRenderer(config, namer).render()
-        return EntityGenerationOutcome(files, rootIsArray, config.className)
+        val split = if (config.nestedMode == NestedClassMode.GENERIC_WRAPPER) {
+            GenericSplit.of(rootNode)
+        } else {
+            null
+        }
+        if (split == null) {
+            namer.registerRoot(rootNode, config.className)
+        } else {
+            namer.registerGenericRoots(
+                split.payloadNode,
+                config.className,
+                split.wrapperNode,
+                config.effectiveWrapperClassName
+            )
+        }
+        val renderer = JavaRenderer(config, namer)
+        val files = renderer.render()
+        return EntityGenerationOutcome(
+            files,
+            rootIsArray,
+            config.className,
+            renderer.classDescriptors,
+            split?.let { renderer.genericReturnType(it) }
+        )
     }
 
     /** 按字段命名规范生成的字段名是否与原始数据 key 不一致（含嵌套对象）。 */
@@ -417,6 +574,50 @@ internal object EntityCodeGenerator {
         is ObjectNode -> type
         is ArrayNode -> nestedObjectOf(type.element)
         is ScalarNode -> null
+        is TypeVarNode -> null
+    }
+
+    /**
+     * 泛型包装模式下的信封拆分结果。
+     *
+     * [payloadNode] 是升为主类的对象字段（数据体），[wrapperNode] 是原根对象把该字段
+     * 换成类型形参后的包装结构，[payloadIsList] 标记该字段原本是对象数组，
+     * [payloadFieldKey] 是该字段在数据里的原始 key。
+     */
+    private class GenericSplit(
+        val payloadNode: ObjectNode,
+        val wrapperNode: ObjectNode,
+        val payloadIsList: Boolean,
+        val payloadFieldKey: String
+    ) {
+
+        companion object {
+
+            /** 取第一个含对象的字段作为类型实参；没有对象字段时无法泛型化。 */
+            fun of(rootNode: ObjectNode): GenericSplit {
+                val index = rootNode.fields.indexOfFirst { nestedObjectOf(it.type) != null }
+                if (index < 0) {
+                    throw EntityGenerationException(GENERIC_WRAPPER_FIELD_REQUIRED)
+                }
+                val target = rootNode.fields[index]
+                val payloadNode = nestedObjectOf(target.type)!!
+                val payloadIsList = target.type is ArrayNode
+                val typeVar: TypeNode = if (payloadIsList) {
+                    ArrayNode(TypeVarNode(TYPE_VARIABLE))
+                } else {
+                    TypeVarNode(TYPE_VARIABLE)
+                }
+                val wrapperFields = rootNode.fields.mapIndexed { position, field ->
+                    if (position == index) field.copy(type = typeVar) else field
+                }
+                return GenericSplit(
+                    payloadNode,
+                    ObjectNode(wrapperFields),
+                    payloadIsList,
+                    target.rawKey
+                )
+            }
+        }
     }
 
     private fun uniqueFieldName(base: String, used: Set<String>): String {
@@ -446,6 +647,9 @@ internal object EntityCodeGenerator {
     private data class ObjectNode(val fields: List<FieldNode>) : TypeNode
 
     private data class ArrayNode(val element: TypeNode) : TypeNode
+
+    /** 泛型包装模式下包装类字段引用的类型形参（渲染为 `T`）。 */
+    private data class TypeVarNode(val name: String) : TypeNode
 
     private data class FieldNode(
         val rawKey: String,
@@ -571,6 +775,7 @@ internal object EntityCodeGenerator {
     private fun fingerprint(node: TypeNode): String = when (node) {
         is ScalarNode -> node.kind.name
         is ArrayNode -> "[" + fingerprint(node.element) + "]"
+        is TypeVarNode -> "TYPE_VAR:${node.name}"
         is ObjectNode -> node.fields.joinToString(",", "{", "}") { field ->
             "${field.rawKey.length}:${field.rawKey}=${fingerprint(field.type)}"
         }
@@ -584,9 +789,26 @@ internal object EntityCodeGenerator {
         }
 
         is ObjectNode -> if (node.fields.isEmpty()) "对象没有字段，无法推断结构" else null
+        is TypeVarNode -> null
     }
 
-    // ===== 类名分配 =====
+    // ===== 类名分配与结构合并 =====
+
+    private enum class MergeRelation {
+        NONE,
+        EQUAL,
+        LEFT_CONTAINS_RIGHT,
+        RIGHT_CONTAINS_LEFT
+    }
+
+    /** 按对象身份比较的节点对，用于递归结构比较时避免循环引用。 */
+    private class NodePair(private val left: ObjectNode, private val right: ObjectNode) {
+        override fun equals(other: Any?): Boolean =
+            other is NodePair && other.left === left && other.right === right
+
+        override fun hashCode(): Int =
+            31 * System.identityHashCode(left) + System.identityHashCode(right)
+    }
 
     private class ClassNamer {
 
@@ -595,13 +817,200 @@ internal object EntityCodeGenerator {
 
         private val nameByNode = IdentityHashMap<ObjectNode, String>()
 
+        /** 被合并类的别名：旧类名 → 保留类名（可级联）。 */
+        private val mergedAliases = HashMap<String, String>()
+
+        /** 合并后保留的类名 → 代表结构节点（包含关系保留超集节点）。 */
+        private val retainedNodes = HashMap<String, ObjectNode>()
+
+        /** 泛型包装模式下包装类分配到的类名；其余模式为 null。 */
+        var wrapperName: String? = null
+            private set
+
         fun registerRoot(root: ObjectNode, rootName: String) {
             named[rootName] = root
             nameByNode[root] = rootName
             nameChildren(root, rootName)
+            mergeCompatibleClasses(rootName)
         }
 
-        fun nameOf(node: ObjectNode): String = nameByNode[node] ?: "Object"
+        /**
+         * 泛型包装模式下同时登记数据类与包装类。
+         *
+         * 数据类占用主类槽位（id 0、沿用弹窗里输入的类名），包装类紧随其后，保证类
+         * 选择下拉框里第二个就是它；两者的子对象各自递归命名。
+         */
+        fun registerGenericRoots(
+            payload: ObjectNode,
+            payloadName: String,
+            wrapper: ObjectNode,
+            wrapperClassName: String
+        ) {
+            named[payloadName] = payload
+            nameByNode[payload] = payloadName
+            val resolved = if (named.containsKey(wrapperClassName) ||
+                EntityJavaNames.isReservedTypeName(wrapperClassName)
+            ) {
+                ensureNamed(wrapper, wrapperClassName, payloadName)
+            } else {
+                named[wrapperClassName] = wrapper
+                nameByNode[wrapper] = wrapperClassName
+                wrapperClassName
+            }
+            wrapperName = resolved
+            nameChildren(wrapper, resolved)
+            nameChildren(payload, payloadName)
+            mergeCompatibleClasses(payloadName, resolved)
+        }
+
+        fun nameOf(node: ObjectNode): String {
+            val raw = nameByNode[node] ?: "Object"
+            return resolveClassName(raw)
+        }
+
+        private fun resolveClassName(name: String): String {
+            var current = name
+            while (true) {
+                val next = mergedAliases[current] ?: return current
+                current = next
+            }
+        }
+
+        /**
+         * 合并属性相同或存在包含关系的生成类。
+         *
+         * 属性相同（按原始 key 与递归类型判断，忽略字段顺序）保留先出现的类；一方属性包含
+         * 另一方时保留属性更完整的超集类，被合并类的 type 引用通过别名统一指向保留类。
+         * [protectedNames] 里的类不参与合并（主类与泛型包装类），避免接口返回类型与其他对象结构混用。
+         */
+        private fun mergeCompatibleClasses(vararg protectedNames: String) {
+            val protectedClasses = protectedNames.toSet()
+            val order = named.keys.toList()
+            named.forEach { (name, node) -> retainedNodes[name] = node }
+            while (true) {
+                val active = order.filter { it in protectedClasses || resolveClassName(it) == it }
+                var merged = false
+                outer@ for (i in active.indices) {
+                    val leftName = active[i]
+                    if (leftName in protectedClasses) {
+                        continue
+                    }
+                    val leftNode = retainedNodes[leftName] ?: continue
+                    for (j in i + 1 until active.size) {
+                        val rightName = active[j]
+                        if (rightName in protectedClasses) {
+                            continue
+                        }
+                        val rightNode = retainedNodes[rightName] ?: continue
+                        when (compareClasses(leftNode, rightNode)) {
+                            MergeRelation.EQUAL,
+                            MergeRelation.LEFT_CONTAINS_RIGHT -> {
+                                mergedAliases[rightName] = leftName
+                                merged = true
+                                break@outer
+                            }
+
+                            MergeRelation.RIGHT_CONTAINS_LEFT -> {
+                                mergedAliases[leftName] = rightName
+                                merged = true
+                                break@outer
+                            }
+
+                            MergeRelation.NONE -> Unit
+                        }
+                    }
+                }
+                if (!merged) {
+                    break
+                }
+            }
+            val remaining = LinkedHashMap<String, ObjectNode>()
+            order.forEach { name ->
+                if (resolveClassName(name) == name) {
+                    retainedNodes[name]?.let { remaining[name] = it }
+                }
+            }
+            named.clear()
+            named.putAll(remaining)
+        }
+
+        private fun compareClasses(left: ObjectNode, right: ObjectNode): MergeRelation =
+            compareObjects(left, right, HashSet())
+
+        private fun effectiveNode(node: ObjectNode): ObjectNode {
+            val className = nameByNode[node] ?: return node
+            return retainedNodes[resolveClassName(className)] ?: node
+        }
+
+        private fun compareObjects(
+            left: ObjectNode,
+            right: ObjectNode,
+            visiting: MutableSet<NodePair>
+        ): MergeRelation {
+            val pair = NodePair(left, right)
+            if (!visiting.add(pair)) {
+                return MergeRelation.EQUAL
+            }
+            try {
+                val leftFields = left.fields.associateBy { it.rawKey }
+                val rightFields = right.fields.associateBy { it.rawKey }
+                var leftContains = false
+                var rightContains = false
+                for (field in leftFields.values) {
+                    val other = rightFields[field.rawKey]
+                    if (other == null) {
+                        leftContains = true
+                        continue
+                    }
+                    when (compareTypes(field.type, other.type, visiting)) {
+                        MergeRelation.NONE -> return MergeRelation.NONE
+                        MergeRelation.EQUAL -> Unit
+                        MergeRelation.LEFT_CONTAINS_RIGHT -> leftContains = true
+                        MergeRelation.RIGHT_CONTAINS_LEFT -> rightContains = true
+                    }
+                }
+                for (key in rightFields.keys) {
+                    if (key !in leftFields) {
+                        rightContains = true
+                    }
+                }
+                return when {
+                    leftContains && rightContains -> MergeRelation.NONE
+                    leftContains -> MergeRelation.LEFT_CONTAINS_RIGHT
+                    rightContains -> MergeRelation.RIGHT_CONTAINS_LEFT
+                    else -> MergeRelation.EQUAL
+                }
+            } finally {
+                visiting.remove(pair)
+            }
+        }
+
+        private fun compareTypes(
+            left: TypeNode,
+            right: TypeNode,
+            visiting: MutableSet<NodePair>
+        ): MergeRelation = when {
+            left is ScalarNode && right is ScalarNode ->
+                if (left.kind == right.kind) MergeRelation.EQUAL else MergeRelation.NONE
+
+            left is TypeVarNode && right is TypeVarNode ->
+                if (left.name == right.name) MergeRelation.EQUAL else MergeRelation.NONE
+
+            left is ArrayNode && right is ArrayNode ->
+                compareTypes(left.element, right.element, visiting)
+
+            left is ObjectNode && right is ObjectNode -> {
+                val leftNode = effectiveNode(left)
+                val rightNode = effectiveNode(right)
+                if (leftNode === rightNode) {
+                    MergeRelation.EQUAL
+                } else {
+                    compareObjects(leftNode, rightNode, visiting)
+                }
+            }
+
+            else -> MergeRelation.NONE
+        }
 
         private fun nameChildren(node: ObjectNode, parentName: String) {
             node.fields.forEach { field ->
@@ -616,6 +1025,7 @@ internal object EntityCodeGenerator {
             is ObjectNode -> type
             is ArrayNode -> nestedObjectOf(type.element)
             is ScalarNode -> null
+            is TypeVarNode -> null
         }
 
         private fun ensureNamed(node: ObjectNode, base: String, parentName: String): String {
@@ -680,51 +1090,201 @@ internal object EntityCodeGenerator {
         val typeText: String
     )
 
+    private data class ResolvedClass(
+        val id: Int,
+        val node: ObjectNode,
+        val canonicalName: String,
+        val name: String,
+        val packageName: String,
+        val moduleName: String,
+        val isRoot: Boolean,
+        val superClassName: String?,
+        val interfaceNames: List<String>,
+        /** 泛型包装模式下的外层包装类（带类型形参）。 */
+        val isWrapper: Boolean = false
+    ) {
+
+        /** 当前文件的类型引用形式：同包用简单名，否则补 import。 */
+        val qualifiedName: String
+            get() = if (packageName.isBlank()) name else "$packageName.$name"
+    }
+
     private class JavaRenderer(
         private val config: EntityGenerationConfig,
         private val namer: ClassNamer
     ) {
 
+        private val resolvedClasses: List<ResolvedClass>
+        private val resolvedByCanonical: Map<String, ResolvedClass>
+
+        init {
+            val separate = config.nestedMode != NestedClassMode.INNER_CLASS
+            val wrapperCanonical = namer.wrapperName
+            resolvedClasses = namer.named.entries.mapIndexed { id, entry ->
+                val isRoot = id == 0
+                val canonicalName = entry.key
+                val override = config.classOverrides[id]
+                val overrideName = override?.className?.trim()?.takeIf { it.isNotEmpty() }
+                val name = when {
+                    isRoot -> config.className
+                    overrideName != null -> overrideName
+                    else -> canonicalName
+                }
+                // 内部类模式所有类与主类共享包名与模块；独立类模式支持逐类覆盖
+                val packageName = if (isRoot || !separate) {
+                    config.packageName
+                } else {
+                    override?.packageName?.trim()?.takeIf { it.isNotEmpty() } ?: config.packageName
+                }
+                val moduleName = if (isRoot || !separate) {
+                    config.moduleName
+                } else {
+                    override?.moduleName?.trim()?.takeIf { it.isNotEmpty() } ?: config.moduleName
+                }
+                // 主类沿用配置级继承；非主类按类覆盖各自的继承配置
+                val superClassName = if (isRoot) {
+                    config.superClassName?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    override?.superClassName?.trim()?.takeIf { it.isNotEmpty() }
+                }
+                val interfaceNames = if (isRoot) {
+                    config.interfaceNames
+                } else {
+                    override?.interfaceNames.orEmpty()
+                }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                ResolvedClass(
+                    id,
+                    entry.value,
+                    canonicalName,
+                    name,
+                    packageName,
+                    moduleName,
+                    isRoot,
+                    superClassName,
+                    interfaceNames,
+                    !isRoot && canonicalName == wrapperCanonical
+                )
+            }
+            resolvedByCanonical = resolvedClasses.associateBy { it.canonicalName }
+        }
+
+        val classDescriptors: List<GeneratedClassDescriptor>
+            get() = resolvedClasses.map {
+                GeneratedClassDescriptor(
+                    it.id,
+                    it.name,
+                    it.packageName,
+                    it.moduleName,
+                    it.isRoot,
+                    fieldNamesOf(it.node),
+                    it.isWrapper
+                )
+            }
+
+        /**
+         * 泛型包装模式下接口返回值应有的形态：`BaseResult<数据类>`。
+         *
+         * 数据字段原本是对象数组时，类型实参写成 `java.util.List<数据类>`。
+         */
+        fun genericReturnType(split: GenericSplit): GenericReturnType? {
+            val wrapper = resolvedClasses.firstOrNull { it.isWrapper } ?: return null
+            val payload = resolvedClasses.firstOrNull { it.isRoot } ?: return null
+            val payloadQualifiedName = payload.qualifiedName
+            val argumentText = if (split.payloadIsList) {
+                "java.util.List<$payloadQualifiedName>"
+            } else {
+                payloadQualifiedName
+            }
+            val argumentDisplay = if (split.payloadIsList) {
+                "List<${payload.name}>"
+            } else {
+                payload.name
+            }
+            return GenericReturnType(
+                wrapperQualifiedName = wrapper.qualifiedName,
+                wrapperName = wrapper.name,
+                argumentText = argumentText,
+                displayText = "${wrapper.name}<$argumentDisplay>",
+                argumentSourceField = split.payloadFieldKey
+            )
+        }
+
+        /** 按当前命名策略计算某个类节点的字段名（与 renderClass 里的去重规则一致）。 */
+        private fun fieldNamesOf(node: ObjectNode): List<String> {
+            val used = HashSet<String>()
+            return node.fields.map { field ->
+                val name = uniqueFieldName(
+                    EntityJavaNames.fieldName(field.rawKey, config.fieldNamingStrategy),
+                    used
+                )
+                used.add(name)
+                name
+            }
+        }
+
         fun render(): List<GeneratedJavaFile> = when (config.nestedMode) {
             NestedClassMode.INNER_CLASS -> listOf(renderSingleFile())
-            NestedClassMode.SEPARATE_CLASS -> renderSeparateFiles()
+            NestedClassMode.SEPARATE_CLASS, NestedClassMode.GENERIC_WRAPPER -> renderSeparateFiles()
         }
 
         private fun renderSingleFile(): GeneratedJavaFile {
             val imports = sortedSetOf<String>()
-            val rootNode = namer.named.getValue(config.className)
-            val nestedClasses = namer.named.entries
-                .filter { it.key != config.className }
-                .map { it.key to it.value }
+            val root = resolvedClasses.first()
+            val nestedClasses = resolvedClasses.drop(1)
             val rootText = renderClass(
-                node = rootNode,
-                name = config.className,
+                node = root.node,
+                name = root.name,
                 depth = 0,
                 nested = false,
                 isRoot = true,
                 imports = imports,
+                currentPackage = root.packageName,
+                superClassName = root.superClassName,
+                interfaceNames = root.interfaceNames,
+                classId = root.id,
                 inlineNested = nestedClasses
             )
-            return GeneratedJavaFile(config.packageName, config.className, composeFile(rootText, imports))
+            return GeneratedJavaFile(
+                packageName = root.packageName,
+                className = root.name,
+                content = composeFile(root.packageName, rootText, imports),
+                moduleName = root.moduleName,
+                classIds = resolvedClasses.map { it.id }
+            )
         }
 
         private fun renderSeparateFiles(): List<GeneratedJavaFile> =
-            namer.named.map { (name, node) ->
+            resolvedClasses.map { resolved ->
                 val imports = sortedSetOf<String>()
                 val classText = renderClass(
-                    node = node,
-                    name = name,
+                    node = resolved.node,
+                    name = resolved.name,
                     depth = 0,
                     nested = false,
-                    isRoot = name == config.className,
-                    imports = imports
+                    isRoot = resolved.isRoot,
+                    imports = imports,
+                    currentPackage = resolved.packageName,
+                    superClassName = resolved.superClassName,
+                    interfaceNames = resolved.interfaceNames,
+                    classId = resolved.id,
+                    isWrapper = resolved.isWrapper
                 )
-                GeneratedJavaFile(config.packageName, name, composeFile(classText, imports))
+                GeneratedJavaFile(
+                    packageName = resolved.packageName,
+                    className = resolved.name,
+                    content = composeFile(resolved.packageName, classText, imports),
+                    moduleName = resolved.moduleName,
+                    classIds = listOf(resolved.id)
+                )
             }
 
-        private fun composeFile(classText: String, imports: Set<String>): String = buildString {
-            if (config.packageName.isNotBlank()) {
-                append("package ").append(config.packageName).append(";\n\n")
+        private fun composeFile(
+            packageName: String,
+            classText: String,
+            imports: Set<String>
+        ): String = buildString {
+            if (packageName.isNotBlank()) {
+                append("package ").append(packageName).append(";\n\n")
             }
             if (imports.isNotEmpty()) {
                 imports.sorted().forEach { append("import ").append(it).append(";\n") }
@@ -740,7 +1300,12 @@ internal object EntityCodeGenerator {
             nested: Boolean,
             isRoot: Boolean,
             imports: MutableSet<String>,
-            inlineNested: List<Pair<String, ObjectNode>> = emptyList()
+            currentPackage: String,
+            superClassName: String? = null,
+            interfaceNames: List<String> = emptyList(),
+            classId: Int = 0,
+            inlineNested: List<ResolvedClass> = emptyList(),
+            isWrapper: Boolean = false
         ): String {
             val pad = "    ".repeat(depth)
             val memberPad = "    ".repeat(depth + 1)
@@ -751,7 +1316,7 @@ internal object EntityCodeGenerator {
                     usedNames
                 )
                 usedNames.add(fieldName)
-                ResolvedField(field, fieldName, renderType(field.type, imports))
+                ResolvedField(field, fieldName, renderType(field.type, imports, currentPackage))
             }
 
             val members = ArrayList<String>()
@@ -781,24 +1346,32 @@ internal object EntityCodeGenerator {
                 members.add(methods.joinToString("\n\n"))
             }
             // 单文件模式：其余类都作为根类的静态内部类平铺，彼此可直接按简单类名引用
-            inlineNested.forEach { (nestedName, nestedNode) ->
+            inlineNested.forEach { nestedClass ->
                 members.add(
                     renderClass(
-                        node = nestedNode,
-                        name = nestedName,
+                        node = nestedClass.node,
+                        name = nestedClass.name,
                         depth = depth + 1,
                         nested = true,
                         isRoot = false,
-                        imports = imports
+                        imports = imports,
+                        currentPackage = currentPackage,
+                        superClassName = nestedClass.superClassName,
+                        interfaceNames = nestedClass.interfaceNames,
+                        classId = nestedClass.id
                     )
                 )
             }
 
             val builder = StringBuilder()
-            builder.append(renderClassJavadoc(pad, isRoot))
+            // 对外类型（接口真正返回的那个类）才写来源注释与 XML 根注解；
+            // 泛型包装模式下它是包装类而不是主类
+            val isOuter = isWrapper ||
+                (isRoot && config.nestedMode != NestedClassMode.GENERIC_WRAPPER)
+            builder.append(renderClassJavadoc(pad, isOuter))
             val classAnnotations = ArrayList<String>()
-            classAnnotations.addAll(lombokAnnotationLines(imports))
-            if (isRoot) {
+            classAnnotations.addAll(lombokAnnotationLines(imports, classId))
+            if (isOuter) {
                 classAnnotations.addAll(rootXmlAnnotationLines(name, imports))
             }
             classAnnotations.forEach { builder.append(pad).append(it).append('\n') }
@@ -807,10 +1380,11 @@ internal object EntityCodeGenerator {
                     append("public static class ").append(name)
                 } else {
                     append("public class ").append(name)
-                    if (isRoot) {
-                        append(renderInheritance(imports))
+                    if (isWrapper) {
+                        append('<').append(TYPE_VARIABLE).append('>')
                     }
                 }
+                append(renderInheritance(superClassName, interfaceNames, imports, currentPackage))
                 append(" {")
             }
             builder.append(pad).append(declaration).append('\n')
@@ -821,34 +1395,43 @@ internal object EntityCodeGenerator {
             return builder.toString()
         }
 
-        /** 根类的 extends / implements 子句；跨包类型自动补充 import 并改用简单名。 */
-        private fun renderInheritance(imports: MutableSet<String>): String = buildString {
-            val superType = config.superClassName
+        /** 当前类的 extends / implements 子句；跨包类型自动补充 import 并改用简单名。 */
+        private fun renderInheritance(
+            superClassName: String?,
+            interfaceNames: List<String>,
+            imports: MutableSet<String>,
+            currentPackage: String
+        ): String = buildString {
+            val superType = superClassName
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?.let { typeReference(it, imports) }
+                ?.let { typeReference(it, imports, currentPackage) }
             if (superType != null) {
                 append(" extends ").append(superType)
             }
-            val interfaces = config.interfaceNames
+            val interfaces = interfaceNames
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
                 .distinct()
-                .map { typeReference(it, imports) }
+                .map { typeReference(it, imports, currentPackage) }
             if (interfaces.isNotEmpty()) {
                 append(" implements ").append(interfaces.joinToString(", "))
             }
         }
 
         /** 全限定名转为当前文件的类型引用：同包与 java.lang 不写 import，其余补 import 并取简单名。 */
-        private fun typeReference(qualifiedName: String, imports: MutableSet<String>): String {
+        private fun typeReference(
+            qualifiedName: String,
+            imports: MutableSet<String>,
+            currentPackage: String
+        ): String {
             val lastDot = qualifiedName.lastIndexOf('.')
             if (lastDot <= 0) {
                 return qualifiedName
             }
             val owner = qualifiedName.substring(0, lastDot)
             val simpleName = qualifiedName.substring(lastDot + 1)
-            val samePackage = config.packageName.isNotBlank() && owner == config.packageName
+            val samePackage = currentPackage.isNotBlank() && owner == currentPackage
             if (!samePackage && owner != "java.lang") {
                 imports.add(qualifiedName)
             }
@@ -928,7 +1511,11 @@ internal object EntityCodeGenerator {
             append(indent).append('}')
         }
 
-        private fun renderType(type: TypeNode, imports: MutableSet<String>): String = when (type) {
+        private fun renderType(
+            type: TypeNode,
+            imports: MutableSet<String>,
+            currentPackage: String
+        ): String = when (type) {
             is ScalarNode -> when (type.kind) {
                 ScalarKind.BOOLEAN -> "Boolean"
                 ScalarKind.STRING -> "String"
@@ -949,13 +1536,26 @@ internal object EntityCodeGenerator {
 
             is ArrayNode -> {
                 imports.add("java.util.List")
-                "List<${renderType(type.element, imports)}>"
+                "List<${renderType(type.element, imports, currentPackage)}>"
             }
 
-            is ObjectNode -> namer.nameOf(type)
+            is TypeVarNode -> type.name
+
+            is ObjectNode -> {
+                val canonical = namer.nameOf(type)
+                val target = resolvedByCanonical[canonical]
+                if (target == null) {
+                    canonical
+                } else {
+                    if (target.packageName.isNotBlank() && target.packageName != currentPackage) {
+                        imports.add("${target.packageName}.${target.name}")
+                    }
+                    target.name
+                }
+            }
         }
 
-        private fun lombokAnnotationLines(imports: MutableSet<String>): List<String> {
+        private fun lombokAnnotationLines(imports: MutableSet<String>, classId: Int): List<String> {
             if (!config.useLombok) {
                 return emptyList()
             }
@@ -963,8 +1563,103 @@ internal object EntityCodeGenerator {
                 .filter { it in config.lombokAnnotations }
                 .map { annotation ->
                     imports.add(annotation.importPath)
-                    "@${annotation.annotationName}"
+                    val attributes =
+                        lombokAttributeText(annotation, config.lombokAttributes[annotation], classId, imports)
+                    if (attributes.isEmpty()) {
+                        "@${annotation.annotationName}"
+                    } else {
+                        "@${annotation.annotationName}($attributes)"
+                    }
                 }
+        }
+
+        /**
+         * 拼接单个 Lombok 注解的属性列表（不含外层括号）。
+         *
+         * 只写对该注解有效且非默认的项；exclude/ofFields 按 [classId] 取当前类的字段；
+         * 用到 `access` 时顺带补充 `lombok.AccessLevel` 的 import。
+         */
+        private fun lombokAttributeText(
+            annotation: LombokAnnotation,
+            settings: LombokAttributeSettings?,
+            classId: Int,
+            imports: MutableSet<String>
+        ): String {
+            if (settings == null || settings.isBlank) {
+                return ""
+            }
+            val parts = ArrayList<String>()
+            when (annotation) {
+                LombokAnnotation.GETTER, LombokAnnotation.SETTER -> {
+                    settings.access?.let {
+                        imports.add("lombok.AccessLevel")
+                        parts.add("access = ${it.expression}")
+                    }
+                }
+
+                LombokAnnotation.TO_STRING -> {
+                    if (settings.includeFieldNames) {
+                        parts.add("includeFieldNames = true")
+                    }
+                    if (settings.callSuper) {
+                        parts.add("callSuper = true")
+                    }
+                    if (settings.doNotUseGetters) {
+                        parts.add("doNotUseGetters = true")
+                    }
+                    lombokArrayAttribute("exclude", settings.excludeFor(classId))?.let { parts.add(it) }
+                    lombokArrayAttribute("ofFields", settings.ofFieldsFor(classId))?.let { parts.add(it) }
+                }
+
+                LombokAnnotation.EQUALS_AND_HASH_CODE -> {
+                    if (settings.callSuper) {
+                        parts.add("callSuper = true")
+                    }
+                    if (settings.doNotUseGetters) {
+                        parts.add("doNotUseGetters = true")
+                    }
+                    if (settings.onlyExplicitlyIncluded) {
+                        parts.add("onlyExplicitlyIncluded = true")
+                    }
+                    lombokArrayAttribute("exclude", settings.excludeFor(classId))?.let { parts.add(it) }
+                    lombokArrayAttribute("ofFields", settings.ofFieldsFor(classId))?.let { parts.add(it) }
+                }
+
+                LombokAnnotation.BUILDER -> {
+                    if (settings.toBuilder) {
+                        parts.add("toBuilder = true")
+                    }
+                    settings.builderMethodName.trim().takeIf { it.isNotEmpty() }?.let {
+                        parts.add("builderMethodName = \"${escapeJavaString(it)}\"")
+                    }
+                    settings.buildMethodName.trim().takeIf { it.isNotEmpty() }?.let {
+                        parts.add("buildMethodName = \"${escapeJavaString(it)}\"")
+                    }
+                }
+
+                LombokAnnotation.NO_ARGS_CONSTRUCTOR, LombokAnnotation.ALL_ARGS_CONSTRUCTOR -> {
+                    settings.access?.let {
+                        imports.add("lombok.AccessLevel")
+                        parts.add("access = ${it.expression}")
+                    }
+                    settings.staticConstructor.trim().takeIf { it.isNotEmpty() }?.let {
+                        parts.add("staticConstructor = \"${escapeJavaString(it)}\"")
+                    }
+                }
+
+                LombokAnnotation.DATA -> Unit
+            }
+            return parts.joinToString(", ")
+        }
+
+        /** 把字段名列表渲染成 `name = {"a", "b"}`；为空时返回 null。 */
+        private fun lombokArrayAttribute(name: String, values: List<String>): String? {
+            val cleaned = values.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) {
+                return null
+            }
+            val items = cleaned.joinToString(", ") { "\"${escapeJavaString(it)}\"" }
+            return "$name = {$items}"
         }
 
         private fun rootXmlAnnotationLines(className: String, imports: MutableSet<String>): List<String> {

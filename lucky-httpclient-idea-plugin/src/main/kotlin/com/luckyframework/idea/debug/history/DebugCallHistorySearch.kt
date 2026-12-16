@@ -11,8 +11,8 @@ import java.time.format.DateTimeFormatter
  *
  * 每个搜索条件都须命中列表行的可见/身份信息（四列、完整时间、原始耗时、完整方法名、
  * 模块、标签、请求行与完整地址），不再用只在详情面板展示的参数/结果全文凑命中，
- * 避免搜索词藏在参数或结果里的记录被误显示。高亮只作用于表格列文本，保证用户
- * 看到的命中片段与过滤条件一致。纯函数，便于单测。
+ * 避免搜索词藏在参数或结果里的记录被误显示。高亮以命中区间形式交给单元格
+ * 渲染器自绘，保证用户看到的命中片段与过滤条件一致。纯函数，便于单测。
  */
 object DebugCallHistorySearch {
 
@@ -182,57 +182,19 @@ object DebugCallHistorySearch {
     }.map { it.lowercase() }
 
     /**
-     * 高亮单元格文本中的查询词。
+     * 搜索词在单元格文本中的命中区间（多级搜索）。
      *
-     * 没有命中时原样返回纯文本（避免不必要的 HTML 解析）；命中时返回 HTML，
-     * 匹配片段使用调用方传入的背景/前景色，其余文本继承单元格前景色。
+     * 收集全部非空白搜索词的命中片段，重叠区间合并后按出现顺序返回；
+     * 没有命中时返回空列表。渲染器据此自绘高亮底色（见 [HistoryCellLabel]），
+     * 不再把单元格文本拼成 HTML，从根上避免列宽不足时富文本折行。
      */
-    fun highlight(text: String, query: String, background: String, foreground: String): String {
-        if (text.isEmpty() || query.isBlank()) {
-            return text
-        }
-        val lowerQuery = query.lowercase()
-        val lowerText = text.lowercase()
-        if (!lowerText.contains(lowerQuery)) {
-            return text
-        }
-        val html = StringBuilder("<html>")
-        var index = 0
-        while (index < text.length) {
-            val match = lowerText.indexOf(lowerQuery, index)
-            if (match < 0) {
-                html.append(escapeHtml(text.substring(index)))
-                break
-            }
-            html.append(escapeHtml(text.substring(index, match)))
-            html.append("<span style=\"background-color:")
-                .append(background)
-                .append(";color:")
-                .append(foreground)
-                .append(";\">")
-                .append(escapeHtml(text.substring(match, match + query.length)))
-                .append("</span>")
-            index = match + query.length
-        }
-        return html.append("</html>").toString()
-    }
-
-    /**
-     * 多级搜索高亮单元格文本：收集全部搜索词的命中片段，重叠片段合并后一次
-     * 渲染；没有命中时原样返回纯文本（避免不必要的 HTML 解析）。
-     */
-    fun highlight(
-        text: String,
-        queries: Collection<String>,
-        background: String,
-        foreground: String
-    ): String {
+    fun matchRanges(text: String, queries: Collection<String>): List<IntRange> {
         if (text.isEmpty()) {
-            return text
+            return emptyList()
         }
         val needles = queries.map { it.lowercase() }.filter { it.isNotBlank() }
         if (needles.isEmpty()) {
-            return text
+            return emptyList()
         }
         val lowerText = text.lowercase()
         val ranges = ArrayList<IntRange>()
@@ -248,7 +210,7 @@ object DebugCallHistorySearch {
             }
         }
         if (ranges.isEmpty()) {
-            return text
+            return emptyList()
         }
         ranges.sortBy { it.first }
         val merged = ArrayList<IntRange>()
@@ -260,37 +222,7 @@ object DebugCallHistorySearch {
                 merged += range
             }
         }
-        val html = StringBuilder("<html>")
-        var index = 0
-        for (range in merged) {
-            if (range.first > index) {
-                html.append(escapeHtml(text.substring(index, range.first)))
-            }
-            html.append("<span style=\"background-color:")
-                .append(background)
-                .append(";color:")
-                .append(foreground)
-                .append(";\">")
-                .append(escapeHtml(text.substring(range.first, range.last + 1)))
-                .append("</span>")
-            index = range.last + 1
-        }
-        if (index < text.length) {
-            html.append(escapeHtml(text.substring(index)))
-        }
-        return html.append("</html>").toString()
-    }
-
-    private fun escapeHtml(text: String): String = buildString(text.length) {
-        text.forEach { char ->
-            when (char) {
-                '&' -> append("&amp;")
-                '<' -> append("&lt;")
-                '>' -> append("&gt;")
-                '"' -> append("&quot;")
-                else -> append(char)
-            }
-        }
+        return merged
     }
 }
 

@@ -25,7 +25,8 @@ import java.util.concurrent.TimeoutException
  * 4 字节魔数 + 4 字节 header 长度 + UTF-8 JSON 头
  * + 8 字节 body 长度 + 原始 body。
  * 读线程只做分发，调用方各自限时等待。
- * 超时只放弃等待，目标方法仍可能在子进程中继续执行。
+ * 超时只放弃等待，目标方法仍可能在子进程中继续执行；
+ * [request] 的 timeoutMillis <= 0 表示无限等待（Debug 模式断点挂起时不放弃）。
  */
 class DebugRpcClient(
     host: String,
@@ -67,7 +68,11 @@ class DebugRpcClient(
         pending[request.id] = future
         return try {
             write(request)
-            future.get(timeoutMillis, TimeUnit.MILLISECONDS)
+            if (timeoutMillis <= 0L) {
+                future.get()
+            } else {
+                future.get(timeoutMillis, TimeUnit.MILLISECONDS)
+            }
         } catch (e: TimeoutException) {
             throw DebugTimeoutException(request.id, timeoutMillis)
         } catch (e: InterruptedException) {
@@ -80,13 +85,20 @@ class DebugRpcClient(
         }
     }
 
-    /** 请求 launcher 中断目标调用；只设置中断标志，不保证方法立即停止。 */
+    /**
+     * 取消一次正在等待的调用。
+     *
+     * 先请求 launcher 中断目标方法的执行线程（只设置中断标志，不保证方法立即停止），
+     * 再让本地等待以 [DebugCancelledException] 立即返回；迟到的响应帧因为
+     * [pending] 已移除会被直接丢弃，不会误配到其它请求。
+     */
     fun cancel(targetId: String) {
         if (closed) {
             return
         }
         val payload = JsonObject().apply { addProperty("targetId", targetId) }
         runCatching { write(DebugRequest(newId(), DebugProtocol.OP_CANCEL, payload)) }
+        pending.remove(targetId)?.completeExceptionally(DebugCancelledException(targetId))
     }
 
     override fun close() {
@@ -184,3 +196,8 @@ class DebugTimeoutException(
     val requestId: String,
     val timeoutMillis: Long
 ) : RuntimeException("请求超时（${timeoutMillis}ms）：$requestId")
+
+/** 用户主动取消调用；等待线程据此立即返回。 */
+class DebugCancelledException(
+    val requestId: String
+) : RuntimeException("调用已取消：$requestId")

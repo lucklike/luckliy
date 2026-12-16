@@ -43,15 +43,19 @@ internal class DebugCodeFile private constructor(
      * 失败只记录，不影响面板关闭。
      */
     fun release() {
-        runCatching {
-            ApplicationManager.getApplication().runWriteAction {
-                FileDocumentManager.getInstance().getDocument(virtualFile)?.let {
-                    PsiDocumentManager.getInstance(project).commitDocument(it)
+        // 面板销毁等路径可能来自非用户活动事件，提交文档与失效虚拟文件
+        // 需要处在写安全上下文；写安全时同步，否则排到写安全事件
+        runInWriteSafeContext {
+            runCatching {
+                ApplicationManager.getApplication().runWriteAction {
+                    FileDocumentManager.getInstance().getDocument(virtualFile)?.let {
+                        PsiDocumentManager.getInstance(project).commitDocument(it)
+                    }
+                    (virtualFile as? LightVirtualFile)?.setValid(false)
                 }
-                (virtualFile as? LightVirtualFile)?.setValid(false)
+            }.onFailure {
+                LOG.warn("Cannot invalidate the code argument file ${virtualFile.path}", it)
             }
-        }.onFailure {
-            LOG.warn("Cannot invalidate the code argument file ${virtualFile.path}", it)
         }
     }
 

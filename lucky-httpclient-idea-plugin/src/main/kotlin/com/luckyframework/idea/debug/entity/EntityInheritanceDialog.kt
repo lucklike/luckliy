@@ -21,20 +21,24 @@ import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Dimension
 import java.awt.Font
+import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.DefaultListSelectionModel
 import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JList
 import javax.swing.JPanel
+import javax.swing.ListCellRenderer
 
 /**
  * 实体类的继承配置弹窗。
  *
  * 点击类名输入框内的省略号打开：可以选择一个父类（extends）和多个接口（implements）。
- * 选择结果保存全限定名，由 [EntityCodeGenerator] 在根类声明处输出 extends / implements
+ * 选择结果保存全限定名，由 [EntityCodeGenerator] 在对应生成类声明处输出 extends / implements
  * 并按需生成 import。类与接口都通过平台的类选择器从项目及其依赖中挑选。
+ * 已选父类与接口前分别展示类图标与接口图标。
  */
 internal class EntityInheritanceDialog(
     private val project: Project,
@@ -50,8 +54,27 @@ internal class EntityInheritanceDialog(
 
     private val superField = ExtendableTextField().apply {
         isEditable = false
+        isOpaque = false
+        border = JBUI.Borders.empty()
         emptyText.text = "None"
         toolTipText = "No superclass selected"
+    }
+
+    private val superClassIcon = JBLabel().apply {
+        isVisible = false
+        toolTipText = "Superclass"
+        accessibleContext?.setAccessibleName("Superclass")
+    }
+
+    /** 父类展示框：左侧为类图标，右侧展示选中的父类全限定名。 */
+    private val superFieldContainer = JPanel(BorderLayout(JBUI.scale(4), 0)).apply {
+        background = UIUtil.getTextFieldBackground()
+        border = BorderFactory.createCompoundBorder(
+            JBUI.Borders.customLine(JBColor.border(), 1),
+            JBUI.Borders.empty(JBUI.scale(2), JBUI.scale(4))
+        )
+        add(superClassIcon, BorderLayout.WEST)
+        add(superField, BorderLayout.CENTER)
     }
 
     private val chooseSuperButton = iconButton(
@@ -73,6 +96,7 @@ internal class EntityInheritanceDialog(
         selectionMode = DefaultListSelectionModel.MULTIPLE_INTERVAL_SELECTION
         visibleRowCount = 4
         emptyText.text = "No interfaces"
+        cellRenderer = InterfaceListCellRenderer()
         addListSelectionListener {
             updateButtons()
         }
@@ -141,7 +165,7 @@ internal class EntityInheritanceDialog(
         root.add(
             JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
                 alignmentX = Component.LEFT_ALIGNMENT
-                add(superField, BorderLayout.CENTER)
+                add(superFieldContainer, BorderLayout.CENTER)
                 add(
                     JPanel().apply {
                         layout = BoxLayout(this, BoxLayout.X_AXIS)
@@ -181,7 +205,12 @@ internal class EntityInheritanceDialog(
 
     private fun updateState() {
         superField.text = superClass.orEmpty()
+        superClassIcon.icon = if (superClass != null) AllIcons.Nodes.Class else null
+        superClassIcon.isVisible = superClass != null
+        superClassIcon.toolTipText = superClass ?: "Superclass"
         superField.toolTipText = superClass ?: "No superclass selected"
+        superFieldContainer.revalidate()
+        superFieldContainer.repaint()
         val previousSelection = interfaceList.selectedValuesList.toSet()
         interfaceListModel.replaceAll(interfaces.toList())
         if (previousSelection.isNotEmpty()) {
@@ -280,6 +309,57 @@ internal class EntityInheritanceDialog(
 
     internal fun removeSelectedInterfacesForTest() {
         removeSelectedInterfaces()
+    }
+
+    internal fun superClassIconForTest(): Icon? =
+        if (superClassIcon.isVisible) superClassIcon.icon else null
+
+    internal fun interfaceRenderedRowForTest(index: Int): Component? {
+        if (index !in 0 until interfaceListModel.size) {
+            return null
+        }
+        val renderer = interfaceList.cellRenderer as? ListCellRenderer<*> ?: return null
+        @Suppress("UNCHECKED_CAST")
+        val typedRenderer = renderer as ListCellRenderer<String>
+        return typedRenderer.getListCellRendererComponent(
+            interfaceList,
+            interfaceListModel.getElementAt(index),
+            index,
+            interfaceList.isSelectedIndex(index),
+            false
+        )
+    }
+}
+
+/** 接口列表行渲染：每行展示接口图标与接口全限定名，并跟随列表选中状态着色。 */
+private class InterfaceListCellRenderer : ListCellRenderer<String> {
+
+    private val iconLabel = JBLabel(AllIcons.Nodes.Interface)
+    private val nameLabel = JBLabel()
+    private val row = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+        isOpaque = true
+        border = JBUI.Borders.empty(JBUI.scale(2), JBUI.scale(4))
+        add(iconLabel, BorderLayout.WEST)
+        add(nameLabel, BorderLayout.CENTER)
+    }
+
+    override fun getListCellRendererComponent(
+        list: JList<out String>?,
+        value: String?,
+        index: Int,
+        selected: Boolean,
+        cellHasFocus: Boolean
+    ): Component {
+        val rowBackground = if (selected && list != null) list.selectionBackground else list?.background
+        val rowForeground = if (selected && list != null) list.selectionForeground else list?.foreground
+        row.background = rowBackground ?: JBColor.PanelBackground
+        iconLabel.icon = AllIcons.Nodes.Interface
+        iconLabel.toolTipText = value
+        nameLabel.text = value.orEmpty()
+        nameLabel.foreground = rowForeground ?: UIUtil.getLabelForeground()
+        nameLabel.toolTipText = value
+        row.toolTipText = value
+        return row
     }
 }
 

@@ -36,6 +36,7 @@ import com.luckyframework.idea.debug.ui.DebugResultEditorFolding
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
 import com.luckyframework.idea.debug.ui.ParameterTab
+import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
@@ -560,11 +561,15 @@ internal class DebugCallHistoryDetailPanel(
                 rebuild(language, psiEnabled)
             }
             val current = field ?: return
-            current.text = text
-            current.getEditor(false)?.let { editor ->
-                DebugResultEditorFolding.install(editor, project, language)
+            // 主题切换（LafManagerListener）、服务通知等非用户活动路径也会走到这里，
+            // 写正文与提交 PSI 必须处于写安全上下文；写安全时同步，否则排队
+            runInWriteSafeContext {
+                val editor = current.getEditor(false)
+                if (editor?.isDisposed == true) return@runInWriteSafeContext
+                current.text = text
+                editor?.let { DebugResultEditorFolding.install(it, project, language) }
+                toolbar.updateActionsAsync()
             }
-            toolbar.updateActionsAsync()
         }
 
         private fun rebuild(language: DebugTextFormat, psiEnabled: Boolean) {

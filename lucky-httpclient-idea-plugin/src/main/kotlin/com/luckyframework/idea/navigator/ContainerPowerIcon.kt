@@ -1,5 +1,6 @@
 package com.luckyframework.idea.navigator
 
+import com.intellij.icons.AllIcons
 import com.intellij.ui.scale.JBUIScale
 import com.intellij.util.ui.JBUI
 import com.luckyframework.idea.debug.container.DebugContainerService
@@ -14,11 +15,12 @@ import javax.swing.Icon
  * 模块菜单项上的容器电源图标。
  *
  * 颜色与容器栏电源按钮一致：灰=未启动/已停止，黄=启动/重启/停止中，
- * 绿=运行中，红=启动失败或熔断。图标按菜单打开时的容器状态新建，
- * 读取的是容器服务的内存快照，不触发任何解析。
+ * 绿=运行中，红=启动失败或熔断；已连接调试会话的容器换成平台 Debug 小虫子图标。
+ * 图标按菜单打开时的容器状态新建，读取的是容器服务的内存快照，不触发任何解析。
  */
 internal class ContainerPowerIcon(
-    private val state: DebugContainerService.State?
+    private val state: DebugContainerService.State?,
+    private val debug: Boolean = false
 ) : Icon {
 
     private val size = JBUI.scale(ICON_SIZE)
@@ -29,6 +31,12 @@ internal class ContainerPowerIcon(
     override fun getIconHeight(): Int = size
 
     override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        if (debug) {
+            // 已连接调试会话的容器：直接复用平台 Debug 小虫子图标，与「Start Debug Session」菜单一致
+            val icon = AllIcons.Actions.StartDebugger
+            icon.paintIcon(c, g, x + (size - icon.iconWidth) / 2, y + (size - icon.iconHeight) / 2)
+            return
+        }
         val g2 = g.create() as Graphics2D
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)

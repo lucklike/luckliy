@@ -24,6 +24,7 @@ import com.intellij.psi.xml.XmlFile
 import com.intellij.ui.EditorTextField
 import com.luckyframework.idea.debug.ui.DebugDataFormat
 import com.luckyframework.idea.debug.ui.DebugResultFormatConverter
+import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.Dimension
 
 /** 弹窗预览编辑器的语言类型。 */
@@ -283,7 +284,8 @@ internal class EntityPreviewField(
     project: Project,
     fileType: FileType,
     readOnly: Boolean,
-    private val folding: EntityPreviewFolding?
+    private val folding: EntityPreviewFolding?,
+    private val onEditorReady: ((Editor) -> Unit)? = null
 ) : EditorTextField(document, project, fileType, readOnly, false) {
 
     init {
@@ -313,7 +315,13 @@ internal class EntityPreviewField(
 
     override fun onEditorAdded(editor: Editor) {
         super.onEditorAdded(editor)
-        folding?.install(editor)
+        // onEditorAdded 可能由 Hierarchy/Component 事件触发（非用户活动事件）：
+        // 折叠安装会提交文档；写安全时同步执行，否则排到写安全事件
+        runInWriteSafeContext {
+            if (editor.isDisposed) return@runInWriteSafeContext
+            folding?.install(editor)
+            onEditorReady?.invoke(editor)
+        }
     }
 
     /** 文本或格式化变化后重建折叠区；编辑器尚未创建时由 [onEditorAdded] 负责。 */
