@@ -136,6 +136,28 @@
              只含文件自身；这里给它项目全量 scope，恢复补全与错误检查 -->
         <resolveScopeProvider
                 implementation="com.luckyframework.idea.debug.ui.DebugCodeResolveScopeProvider"/>
+        <!-- 调试源码虚拟文件系统：默认 LightVirtualFile 的 mock 协议无法按 URL 反查，
+             断点拿不到源文件；这里让调试源码虚拟文件的 URL 可被平台解析 -->
+        <virtualFileSystem key="lucky-debug-code"
+                           implementationClass="com.luckyframework.idea.debug.ui.DebugCodeVirtualFileSystem"/>
+        <!-- 调试器命中调试源码时在主编辑区打开前直接返回 null，避免 2026.3
+             创建/关闭空编辑器标签造成代码编辑区闪动；其它位置委托给平台默认实现 -->
+        <applicationService
+                serviceInterface="com.intellij.xdebugger.XDebuggerUtil"
+                serviceImplementation="com.luckyframework.idea.debug.ui.LuckyDebuggerUtil"
+                overrides="true"/>
+        <!-- 调试源码只显示在 Lucky 调试面板的内嵌编辑器里（Script / Args Java），
+             断点命中时不要让平台调试器再在主编辑区打开一份虚拟文件标签 -->
+        <fileEditorProviderSuppressor
+                implementation="com.luckyframework.idea.debug.ui.DebugCodeFileEditorProviderSuppressor"/>
+        <!-- 栈帧双击 / Jump to Source 等导航对调试源码不打开主编辑区，
+             改为定位到 Lucky 调试面板里对应的 Script / Args Java 编辑器 -->
+        <selectInTarget
+                implementation="com.luckyframework.idea.debug.ui.DebugCodeSelectInTarget"/>
+        <!-- Result Script 与 Args Java 代码在容器进程内内存编译，不在项目源码/类路径中；
+             该位置管理器把运行时类名映射回调试面板的虚拟源码文件，让断点与栈帧能定位到源码 -->
+        <debugger.positionManagerFactory
+                implementation="com.luckyframework.idea.debug.breakpoint.DebugCodePositionManagerFactory"/>
         <applicationConfigurable parentId="tools"
                                  id="lucky.httpclient.spel.settings"
                                  displayName="Lucky HttpClient"

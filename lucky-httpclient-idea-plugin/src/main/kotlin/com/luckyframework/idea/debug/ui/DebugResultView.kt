@@ -494,7 +494,7 @@ internal class DebugResultView(
      */
     private var tableMode = false
 
-    private val jsonField = object : EditorTextField(
+    private val jsonField = object : DebugEditorTextField(
         jsonDocument,
         project,
         JsonFileType.INSTANCE
@@ -514,7 +514,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val xmlField = object : EditorTextField(
+    private val xmlField = object : DebugEditorTextField(
         xmlDocument,
         project,
         xmlFileType
@@ -536,7 +536,7 @@ internal class DebugResultView(
      * HTML 的虚拟 PSI 要等 [ensureHtmlPsiReady] 在后台建好后才能用，
      * 就绪时编辑器热切换到 PSI 文档，折叠与格式化随之可用。
      */
-    private val htmlField = object : EditorTextField(
+    private val htmlField = object : DebugEditorTextField(
         EditorFactory.getInstance().createDocument(""),
         project,
         htmlFileType
@@ -550,7 +550,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val yamlField = object : EditorTextField(
+    private val yamlField = object : DebugEditorTextField(
         yamlDocument,
         project,
         yamlFileType
@@ -566,7 +566,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val propertiesField = object : EditorTextField(
+    private val propertiesField = object : DebugEditorTextField(
         propertiesDocument,
         project,
         propertiesFileType
@@ -582,7 +582,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val javaField = object : EditorTextField(
+    private val javaField = object : DebugEditorTextField(
         javaDocument,
         project,
         JavaFileType.INSTANCE
@@ -596,7 +596,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val sqlField = object : EditorTextField(
+    private val sqlField = object : DebugEditorTextField(
         sqlDocument,
         project,
         sqlFileType
@@ -610,7 +610,7 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val plainField = EditorTextField("", project, PlainTextFileType.INSTANCE)
+    private val plainField = DebugEditorTextField("", project, PlainTextFileType.INSTANCE)
         .apply { configureEditor() }
 
     /** 编辑器统一配置：行号 + 折叠栏 + 编辑器字体。 */

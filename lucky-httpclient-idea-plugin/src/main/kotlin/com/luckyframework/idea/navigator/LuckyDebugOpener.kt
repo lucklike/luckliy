@@ -5,6 +5,7 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.psi.PsiMethod
+import com.luckyframework.idea.debug.ui.DebugNavigatorPanel
 
 /**
  * 编辑器 gutter 调试图标与 Lucky 工具窗口之间的入口。
@@ -58,6 +59,23 @@ class LuckyDebugOpener(private val project: Project) {
             return
         }
         toolWindow.activate(null, true)
+    }
+
+    /**
+     * 把指定调试面板所在标签切到前台并激活 Lucky 工具窗口。
+     *
+     * 断点命中或平台导航回到调试源码时调用，强制用户看到面板内嵌的 Script / Args 编辑器。
+     */
+    fun reveal(debugPanel: DebugNavigatorPanel) {
+        if (project.isDisposed) {
+            return
+        }
+        panel?.revealDebugPanel(debugPanel)
+        val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID)
+        // 已经停留在 Lucky 工具窗口时无需重复 activate，避免每次暂停都触发一次焦点/布局闪动
+        if (toolWindow != null && !toolWindow.isActive) {
+            toolWindow.activate(null, true)
+        }
     }
 
     companion object {

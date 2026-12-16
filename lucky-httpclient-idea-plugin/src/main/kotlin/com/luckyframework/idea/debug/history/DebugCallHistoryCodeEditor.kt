@@ -16,6 +16,7 @@ import com.intellij.psi.PsiFileFactory
 import com.intellij.ui.EditorTextField
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
+import com.luckyframework.idea.debug.ui.DebugEditorTextField
 import com.luckyframework.idea.debug.ui.DebugResultEditorFolding
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import javax.swing.ScrollPaneConstants
@@ -76,7 +77,7 @@ internal object DebugCallHistoryCodeEditor {
         } else {
             EditorFactory.getInstance().createDocument("")
         }
-        val field = EditorTextField(document, project, fileType).apply {
+        val field = DebugEditorTextField(document, project, fileType).apply {
             setViewer(true)
             setOneLineMode(false)
             addSettingsProvider { editor ->

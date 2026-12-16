@@ -4,6 +4,8 @@ import com.google.gson.JsonParser
 import com.google.gson.JsonPrimitive
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.diff.DiffContentFactory
+import com.intellij.ide.FileSelectInContext
+import com.intellij.ide.SelectInManager
 import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.json.JsonFileType
 import com.intellij.openapi.actionSystem.ActionManager
@@ -31,6 +33,9 @@ import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.XDebuggerUtil
+import com.luckyframework.idea.debug.breakpoint.DebugCodeSourceRegistry
 import com.luckyframework.idea.debug.invoke.DebugBinaryResult
 import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugCallOutcome
@@ -2220,18 +2225,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
     }
 
     fun `test script virtual file shares the project resolve scope`() {
-        val codeFile = ApplicationManager.getApplication().runReadAction(
-            Computable {
-                DebugCodeFile.create(
-                    project,
-                    DebugResultScript.CLASS_NAME + ".java",
-                    "import org.springframework.stereotype.Component;\n" +
-                        "@Component\n" +
-                        "public class ${DebugResultScript.CLASS_NAME} {\n" +
-                        "    public Object handle(String result) throws Throwable { return result; }\n" +
-                        "}"
-                )
-            }
+        val codeFile = DebugCodeFile.create(
+            project,
+            DebugResultScript.CLASS_NAME + ".java",
+            "import org.springframework.stereotype.Component;\n" +
+                "@Component\n" +
+                "public class ${DebugResultScript.CLASS_NAME} {\n" +
+                "    public Object handle(String result) throws Throwable { return result; }\n" +
+                "}"
         )
         assertNotNull("script source file should be created", codeFile)
         try {
@@ -2247,6 +2248,210 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             }
         } finally {
             codeFile?.release()
+        }
+    }
+
+    fun `test script and label java sources are registered for breakpoint mapping`() {
+        val panel = panel(
+            parameter("listener", "demo.EventListener", DebugParameterKind.CODE),
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        val registry = DebugCodeSourceRegistry.getInstance(project)
+        val argClass = DebugCodeArguments.classNameOf(0)
+        val argPsi = panel.labelEditorPsiFileForTest(0)
+            ?: error("code argument should have a Java PSI file")
+        val scriptPsi: PsiFile
+        try {
+            assertSame(argPsi, registry.findPsiFile(argClass))
+
+            panel.openScriptTabForTest()
+            scriptPsi = panel.scriptPsiFileForTest()
+                ?: error("script editor should have a Java PSI file")
+            assertSame(scriptPsi, registry.findPsiFile(DebugResultScript.CLASS_NAME))
+
+            // 多面板存在同名骨架类时，执行前激活的面板优先映射到自己的虚拟源码
+            val other = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+            try {
+                other.openScriptTabForTest()
+                other.activateDebugCodeSourcesForTest()
+                assertSame(
+                    other.scriptPsiFileForTest(),
+                    registry.findPsiFile(DebugResultScript.CLASS_NAME)
+                )
+                assertSame(
+                    other.labelEditorPsiFileForTest(0),
+                    registry.findPsiFile(argClass)
+                )
+                panel.activateDebugCodeSourcesForTest()
+                assertSame(scriptPsi, registry.findPsiFile(DebugResultScript.CLASS_NAME))
+                assertSame(argPsi, registry.findPsiFile(argClass))
+            } finally {
+                Disposer.dispose(other)
+            }
+
+            // 编辑源码加入 package 后二进制类名同步更新
+            val packaged = "package demo.script;\n" + DebugResultScript.skeleton(panel.target)
+            panel.setScriptTextForTest(packaged)
+            assertSame(scriptPsi, registry.findPsiFile("demo.script." + DebugResultScript.CLASS_NAME))
+            assertNull(registry.findPsiFile(DebugResultScript.CLASS_NAME))
+        } finally {
+            Disposer.dispose(panel)
+        }
+        // 面板销毁后注销全部登记
+        assertNull(registry.findPsiFile(DebugResultScript.CLASS_NAME))
+        assertNull(registry.findPsiFile("demo.script." + DebugResultScript.CLASS_NAME))
+        assertNull(registry.findPsiFile(argClass))
+    }
+
+    fun `test default script with breakpoint is compiled for debugging`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        var breakpoint: com.intellij.xdebugger.breakpoints.XLineBreakpoint<*>? = null
+        try {
+            panel.openScriptTabForTest()
+            val skeleton = panel.scriptTextForTest()
+            val file = panel.scriptVirtualFileForTest()
+                ?: error("script editor should have a virtual file")
+            // 默认骨架与模板一致：普通调用不发送脚本
+            assertEquals("", panel.scriptSourceForExecuteForTest())
+
+            val line = skeleton.lines().indexOfFirst { it.contains("return result;") }
+            assertTrue("expected handle body line", line > 0)
+            breakpoint = (XDebuggerUtil.getInstance() as com.intellij.xdebugger.impl.XDebuggerUtilImpl)
+                .toggleAndReturnLineBreakpoint(project, file, line, false)
+                .blockingGet(5000)
+            assertNotNull("script breakpoint should be created", breakpoint)
+            // 有断点时默认骨架也必须编译执行，断点才能命中
+            assertEquals(skeleton, panel.scriptSourceForExecuteForTest())
+
+            // 执行前激活把脚本类名登记为本次调用编译的类
+            panel.activateDebugCodeSourcesForTest()
+            assertSame(
+                panel.scriptPsiFileForTest(),
+                DebugCodeSourceRegistry.getInstance(project).findPsiFile(DebugResultScript.CLASS_NAME)
+            )
+        } finally {
+            breakpoint?.let { XDebuggerManager.getInstance(project).breakpointManager.removeBreakpoint(it) }
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test breakpoint focus jumps to script line and selects script tab`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            val skeleton = panel.scriptTextForTest()
+            val line = skeleton.lines().indexOfFirst { it.contains("return result;") }
+            assertTrue("expected handle body line", line > 0)
+            val scriptFile = panel.scriptVirtualFileForTest()
+                ?: error("script editor should have a virtual file")
+            val editor = panel.scriptEditorForTest()
+                ?: error("script editor should expose a real editor")
+            ApplicationManager.getApplication().invokeAndWait {
+                // 用户停留在 Result 标签页时断点到达，应强制切回 Script 并定位到断点行
+                panel.openResultTabForTest()
+                editor.caretModel.moveToOffset(0)
+                assertFalse(panel.scriptTabSelectedForTest())
+
+                val position = XDebuggerUtil.getInstance().createPosition(scriptFile, line)
+                assertTrue(
+                    "breakpoint focus should reveal the debug code source",
+                    DebugCodeBreakpointFocus.focus(project, position)
+                )
+                assertTrue("breakpoint focus must select the Script tab", panel.scriptTabSelectedForTest())
+                assertEquals(
+                    "caret should move to the breakpoint line",
+                    line,
+                    editor.caretModel.logicalPosition.line
+                )
+                // 非调试源码位置不接管焦点
+                assertFalse(DebugCodeBreakpointFocus.focus(project, null))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test breakpoint focus jumps to args java line`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            val argFile = panel.labelEditorVirtualFileForTest(0)
+                ?: error("code argument should have a virtual file")
+            val argText = panel.labelEditorTextForTest(0).orEmpty()
+            val line = argText.lines().indexOfFirst { it.contains("return null;") }
+            assertTrue("expected create body line", line > 0)
+            val editor = panel.labelEditorForTest(0)
+                ?: error("args java editor should exist")
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.selectArgumentModeForTest(0)
+                assertFalse(panel.isLabelModeForTest())
+                editor.caretModel.moveToOffset(0)
+
+                val position = XDebuggerUtil.getInstance().createPosition(argFile, line)
+                assertTrue(
+                    "breakpoint focus should reveal the args Java source",
+                    DebugCodeBreakpointFocus.focus(project, position)
+                )
+                assertTrue("args breakpoint focus must switch back to Label mode", panel.isLabelModeForTest())
+                assertEquals(0, panel.selectedLabelIndexForTest())
+                assertEquals(DebugLabelMode.JAVA, panel.labelArgumentModeForTest(0))
+                assertEquals(
+                    "args editor caret should move to the breakpoint line",
+                    line,
+                    editor.caretModel.logicalPosition.line
+                )
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test debug code navigation reveals embedded script and args editors`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            val target = SelectInManager.getInstance(project).targetList
+                .filterIsInstance<DebugCodeSelectInTarget>()
+                .firstOrNull()
+                ?: error("debug code select-in target must be registered in plugin.xml")
+            val argFile = panel.labelEditorVirtualFileForTest(0)
+                ?: error("code argument should have a virtual file")
+            panel.openScriptTabForTest()
+            val scriptFile = panel.scriptVirtualFileForTest()
+                ?: error("script editor should have a virtual file")
+
+            ApplicationManager.getApplication().invokeAndWait {
+                val argContext = FileSelectInContext(project, argFile)
+                val scriptContext = FileSelectInContext(project, scriptFile)
+                assertTrue("args Java file should route to the debug panel", target.canSelect(argContext))
+                assertTrue("script file should route to the debug panel", target.canSelect(scriptContext))
+                // FileNavigator 回退项目视图时按目标顺序取第一个接受文件的 SelectInTarget；
+                // 必须由调试面板目标接管，否则会落到其它目标或弹出无法打开文件错误
+                val targets = SelectInManager.getInstance(project).targetList
+                assertSame(
+                    target,
+                    targets.firstOrNull { it.canSelect(scriptContext) }
+                )
+                assertSame(
+                    target,
+                    targets.firstOrNull { it.canSelect(argContext) }
+                )
+
+                // Script：从 Result 标签导航回 Script 标签，不打开主编辑区文件
+                panel.openResultTabForTest()
+                assertFalse(panel.scriptTabSelectedForTest())
+                target.selectIn(scriptContext, false)
+                assertTrue("script navigation should select the Script tab", panel.scriptTabSelectedForTest())
+
+                // Args Java：从 Form 模式导航回对应参数的 Label/Java 编辑器
+                panel.selectArgumentModeForTest(0)
+                assertFalse(panel.isLabelModeForTest())
+                assertTrue(panel.labelEditorVirtualFileForTest(0) === argFile)
+                target.selectIn(argContext, false)
+                assertTrue("args navigation should switch back to Label mode", panel.isLabelModeForTest())
+                assertEquals(0, panel.selectedLabelIndexForTest())
+                assertEquals(DebugLabelMode.JAVA, panel.labelArgumentModeForTest(0))
+            }
+        } finally {
+            Disposer.dispose(panel)
         }
     }
 

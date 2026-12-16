@@ -195,7 +195,7 @@ internal class ResultExpressionBar(
 
     private val pillFont: Font = metaFont.deriveFont(Font.BOLD)
 
-    private val inputField = object : EditorTextField(
+    private val inputField = object : DebugEditorTextField(
         document,
         project,
         PlainTextFileType.INSTANCE

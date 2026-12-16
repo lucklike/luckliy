@@ -65,6 +65,7 @@ import com.intellij.util.IconUtil
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import com.luckyframework.idea.debug.breakpoint.DebugCodeSourceRegistry
 import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.history.DebugCallArgumentMode
 import com.luckyframework.idea.debug.history.DebugCallHistoryService
@@ -88,8 +89,11 @@ import com.luckyframework.idea.debug.invoke.DebugParameterValidator
 import com.luckyframework.idea.debug.invoke.DebugResultScript
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
+import com.luckyframework.idea.navigator.LuckyDebugOpener
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
+import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.breakpoints.XLineBreakpoint
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -177,6 +181,10 @@ class DebugNavigatorPanel(
 
     /** 标签页标题：只展示方法名，类名与完整签名放在 tooltip。 */
     val tabTitle: String = target.methodName
+
+    /** 调试源码虚拟路径的稳定作用域：同一调试页的 Args/Script 共用，不同目标互不冲突。 */
+    private val debugCodeScopeKey: String =
+        "${target.moduleName}#${target.className}#${target.signature}"
 
     private val module: Module? =
         ModuleManager.getInstance(project).findModuleByName(target.moduleName)
@@ -574,7 +582,7 @@ class DebugNavigatorPanel(
      * 折叠区域由 [installJsonFoldRegions] 主动构建：EditorTextField 没有 daemon，
      * 平台不会替它跑折叠更新。
      */
-    private val jsonEditor = object : EditorTextField(
+    private val jsonEditor = object : DebugEditorTextField(
         jsonPsiDocument,
         project,
         JsonFileType.INSTANCE
@@ -1091,7 +1099,7 @@ class DebugNavigatorPanel(
     /** Label 模式每个参数背后的虚拟 JSON 文件；字段悬停文档挂在它上面。 */
     private val labelPsiFiles = LinkedHashMap<Int, PsiFile>()
 
-    /** Label 模式 CODE 参数背后的物理 Java 临时文件；面板销毁时保存并删除。 */
+    /** Label 模式 CODE 参数背后的虚拟 Java 源码文件；面板销毁时随编辑器置为失效。 */
     private val labelCodeFiles = LinkedHashMap<Int, DebugCodeFile>()
 
     /**
@@ -1615,6 +1623,9 @@ class DebugNavigatorPanel(
                     // Label 输入实时写入项目存储，重启 IDE 后按方法恢复
                     persistArguments()
                     if (target == DebugLabelMode.JAVA) {
+                        labelCodeFiles[parameter.index]?.let {
+                            registerDebugCodeFile(it, editor.document.text)
+                        }
                         scheduleCodeHistory(javaHistoryKey(parameter.index), editor.document.text)
                     }
                     if (target == DebugLabelMode.JSON || target == DebugLabelMode.JAVA) {
@@ -1691,23 +1702,20 @@ class DebugNavigatorPanel(
         /** Java 模式：DebugCodeFile 真实文件编辑器，daemon 提供补全与检查。 */
         private fun createJavaEditor(initialText: String): LabelEditor {
             val fileType = JavaFileType.INSTANCE
-            // 2026.3 起文档获取要求读访问：虚拟文件创建与文档取出放在同一个读操作里
-            val (codeFile, document) = ApplicationManager.getApplication().runReadAction(
-                Computable<Pair<DebugCodeFile?, Document?>> {
-                    val file = DebugCodeFile.create(
-                        project,
-                        DebugCodeArguments.classNameOf(parameter.index) + ".java",
-                        initialText
-                    )
-                    file to file?.psiFile?.viewProvider?.document
-                }
+            val codeFile = DebugCodeFile.create(
+                project,
+                DebugCodeArguments.classNameOf(parameter.index) + ".java",
+                initialText,
+                debugCodeScopeKey
             )
+            val document = codeFile?.document
             if (codeFile == null || document == null) {
                 // 虚拟文件创建失败时退回纯文本：仍能编辑与提交，只是没有补全
                 codeFile?.release()
                 return TextFieldLabelEditor(newLabelEditor(null, initialText, fileType), fileType)
             }
             labelCodeFiles[parameter.index] = codeFile
+            registerDebugCodeFile(codeFile, initialText)
             val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
             if (host == null) {
                 // 编辑器创建失败时保留虚拟文档，至少还能编辑与提交
@@ -1954,6 +1962,7 @@ class DebugNavigatorPanel(
         state.document.addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
                 scriptStore.putScript(scriptKey, state.document.text)
+                state.codeFile?.let { registerDebugCodeFile(it, state.document.text) }
                 scheduleCodeHistory(scriptHistoryKey(), state.document.text)
                 // 骨架提示要等本次文档事件结束再重建 inlay/高亮
                 ApplicationManager.getApplication().invokeLater {
@@ -1972,19 +1981,16 @@ class DebugNavigatorPanel(
      * 创建失败时退回纯文本编辑器，脚本仍可编辑与提交，只是没有补全/语法检查。
      */
     private fun buildScriptEditor(initial: String): ScriptEditorState {
-        val (codeFile, document) = ApplicationManager.getApplication().runReadAction(
-            Computable<Pair<DebugCodeFile?, Document?>> {
-                val file = DebugCodeFile.create(
-                    project,
-                    DebugResultScript.CLASS_NAME + ".java",
-                    initial
-                )
-                file to file?.psiFile?.viewProvider?.document
-            }
+        val codeFile = DebugCodeFile.create(
+            project,
+            DebugResultScript.CLASS_NAME + ".java",
+            initial,
+            debugCodeScopeKey
         )
+        val document = codeFile?.document
         if (codeFile == null || document == null) {
             codeFile?.release()
-            val field = EditorTextField(initial, project, JavaFileType.INSTANCE).apply {
+            val field = DebugEditorTextField(initial, project, JavaFileType.INSTANCE).apply {
                 setOneLineMode(false)
                 minimumSize = Dimension(0, 0)
             }
@@ -1996,12 +2002,13 @@ class DebugNavigatorPanel(
                 editor = { field.getEditor(false) }
             )
         }
+        registerDebugCodeFile(codeFile, initial)
         val writeDocument: (String) -> Unit = { text ->
             WriteCommandAction.runWriteCommandAction(project) { document.setText(text) }
         }
         val host = DebugCodeEditorHost.create(project, codeFile, jsonWrapLines)
         if (host == null) {
-            val field = EditorTextField(document, project, JavaFileType.INSTANCE).apply {
+            val field = DebugEditorTextField(document, project, JavaFileType.INSTANCE).apply {
                 setOneLineMode(false)
                 minimumSize = Dimension(0, 0)
             }
@@ -2041,7 +2048,53 @@ class DebugNavigatorPanel(
      */
     private fun scriptSourceForExecute(): String {
         val text = scriptText()
-        return if (text.trim() == DebugResultScript.skeleton(target).trim()) "" else text
+        if (text.trim() != DebugResultScript.skeleton(target).trim()) {
+            return text
+        }
+        // 默认骨架通常不发送，避免泛型返回类型等无法表达的骨架影响普通调用；
+        // 但用户在 Script 编辑器里设置了断点时仍需编译执行脚本类，断点才能命中
+        val file = scriptEditorState?.codeFile?.virtualFile ?: return ""
+        return if (hasLineBreakpointOn(file)) text else ""
+    }
+
+    /** 虚拟文件上是否存在启用的行断点；按 URL 匹配，兼容重开后复用同一虚拟路径。 */
+    private fun hasLineBreakpointOn(file: VirtualFile): Boolean {
+        val url = file.url
+        return XDebuggerManager.getInstance(project).breakpointManager.allBreakpoints.any { breakpoint ->
+            breakpoint.isEnabled &&
+                breakpoint is XLineBreakpoint<*> &&
+                breakpoint.fileUrl == url
+        }
+    }
+
+    /** 登记 DebugCodeFile 虚拟源码，供断点与栈帧按运行时类名映射回源码文件。 */
+    private fun registerDebugCodeFile(codeFile: DebugCodeFile, source: String) {
+        DebugCodeSourceRegistry.getInstance(project).register(
+            owner = this,
+            virtualFile = codeFile.virtualFile,
+            psiFile = codeFile.psiFile,
+            className = DebugCodeArguments.binaryNameOf(source)
+        )
+    }
+
+    /**
+     * 标记即将执行的调用归属当前面板。
+     *
+     * 脚本与 Label Java 参数在容器进程内按类名内存编译，不同调试标签可能同时
+     * 存在同名的骨架类（LuckyDebugResultScript / LuckyDebugArgN）；位置映射
+     * 据此优先命中本次执行面板的虚拟源码文件。
+     */
+    private fun activateDebugCodeSources(scriptSource: String, labelInputs: List<DebugLabelInput>?) {
+        val classNames = ArrayList<String>()
+        if (scriptSource.isNotBlank()) {
+            DebugCodeArguments.binaryNameOf(scriptSource)?.let(classNames::add)
+        }
+        labelInputs?.forEach { input ->
+            if (input.mode == DebugLabelMode.JAVA) {
+                DebugCodeArguments.binaryNameOf(input.text)?.let(classNames::add)
+            }
+        }
+        DebugCodeSourceRegistry.getInstance(project).activate(this, classNames)
     }
 
     /**
@@ -3005,6 +3058,15 @@ class DebugNavigatorPanel(
         ensureScriptEditor()
     }
 
+    /** 测试：切回 Result 标签页。 */
+    internal fun openResultTabForTest() {
+        tabs.selectedIndex = tabs.indexOfComponent(resultPage)
+    }
+
+    /** 测试：当前下方标签页是否为 Script。 */
+    internal fun scriptTabSelectedForTest(): Boolean =
+        tabs.selectedIndex == tabs.indexOfComponent(scriptPage)
+
     /** 测试：Script 编辑器内当前渲染的第一条骨架错误；没有错误时为 null。 */
     internal fun scriptErrorForTest(): String? = scriptSkeletonHints?.messages()?.firstOrNull()
 
@@ -3026,9 +3088,139 @@ class DebugNavigatorPanel(
     /** 测试：Script 编辑器的文档；右键 Local History 绑定也挂在它上面。 */
     internal fun scriptDocumentForTest(): Document? = scriptEditorState?.document
 
+    /** 测试：Script 编辑器背后的虚拟源码文件；用于核对断点位置映射。 */
+    internal fun scriptVirtualFileForTest(): VirtualFile? = scriptEditorState?.codeFile?.virtualFile
+
+    /** 测试：Script 编辑器底层 Editor；编辑器未创建时为 null。 */
+    internal fun scriptEditorForTest(): Editor? = scriptEditorState?.editor()
+
+    /** 测试：Script 编辑器背后的 PSI 文件；用于核对断点位置映射。 */
+    internal fun scriptPsiFileForTest(): PsiFile? = scriptEditorState?.codeFile?.psiFile
+
     /** 测试：设置 Script 编辑器文本（需先打开 Script 页）。 */
     internal fun setScriptTextForTest(text: String) {
         scriptEditorState?.writeText(text)
+    }
+
+    /** 测试：按当前面板输入模拟执行前的断点源码映射激活。 */
+    internal fun activateDebugCodeSourcesForTest() {
+        val scriptSource = scriptSourceForExecute()
+        val labelInputs = if (argumentMode == ArgumentMode.LABEL) collectLabelInputs() else null
+        activateDebugCodeSources(scriptSource, labelInputs)
+    }
+
+    /** 测试：执行时实际提交的脚本源码快照（默认骨架未改且无断点为空）。 */
+    internal fun scriptSourceForExecuteForTest(): String = scriptSourceForExecute()
+
+    /**
+     * 把调试源码位置切到 Lucky 面板里对应的内嵌编辑器。
+     *
+     * 用于断点命中强制定位和平台“跳转到源码”导航的兜底：
+     *  - Script 源码切到 Script 标签页，Args Java 源码切到对应参数页的 Java 编辑器；
+     *  - [line] 非空时把光标移到该行并滚动到可见区域；
+     *  - [requestFocus] 为真时激活 Lucky 工具窗口并聚焦编辑器，不创建主编辑区标签。
+     */
+    internal fun revealDebugCodeSource(file: VirtualFile, requestFocus: Boolean, line: Int? = null) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        val reveal = reveal@{
+            if (disposed || project.isDisposed) {
+                return@reveal
+            }
+            LuckyDebugOpener.getInstance(project).reveal(this)
+            val scriptState = scriptEditorState
+            if (scriptState?.codeFile?.virtualFile === file) {
+                tabs.selectedIndex = tabs.indexOfComponent(scriptPage)
+                ensureScriptEditor()
+                val state = scriptEditorState ?: return@reveal
+                focusDebugCodeEditor(state.editor(), state.component, state.document, line, requestFocus)
+                if (requestFocus) {
+                    scheduleDebugCodeEditorFocus(
+                        { scriptEditorState?.editor() },
+                        state.component,
+                        state.document,
+                        line
+                    )
+                }
+                return@reveal
+            }
+            val index = labelCodeFiles.entries.firstOrNull { it.value.virtualFile === file }?.key
+                ?: return@reveal
+            if (argumentMode != ArgumentMode.LABEL) {
+                val carried = captureArgumentValues()
+                argumentMode = ArgumentMode.LABEL
+                switchArgumentMode(carried)
+            }
+            labelPages[index]?.let { page ->
+                if (page.mode != DebugLabelMode.JAVA) {
+                    page.selectMode(DebugLabelMode.JAVA)
+                }
+            }
+            selectParameterTab(index)
+            val labelEditor = labelEditors[index]
+            focusDebugCodeEditor(
+                labelEditor?.currentEditor(true),
+                labelEditor?.component,
+                labelEditor?.document,
+                line,
+                requestFocus
+            )
+            if (requestFocus) {
+                scheduleDebugCodeEditorFocus(
+                    { labelEditors[index]?.currentEditor(false) },
+                    labelEditor?.component,
+                    labelEditor?.document,
+                    line
+                )
+            }
+        }
+        if (ApplicationManager.getApplication().isDispatchThread) {
+            reveal()
+        } else {
+            ApplicationManager.getApplication().invokeLater(reveal, ModalityState.nonModal())
+        }
+    }
+
+    /** 把光标移到 [line] 并滚动到可见区域，需要时聚焦编辑器。 */
+    private fun focusDebugCodeEditor(
+        editor: Editor?,
+        fallbackComponent: JComponent?,
+        document: Document?,
+        line: Int?,
+        requestFocus: Boolean
+    ) {
+        if (editor == null || editor.isDisposed) {
+            if (requestFocus) {
+                fallbackComponent?.requestFocusInWindow()
+            }
+            return
+        }
+        if (line != null && document != null && line in 0 until document.lineCount) {
+            editor.caretModel.moveToOffset(document.getLineStartOffset(line))
+            editor.scrollingModel.scrollToCaret(ScrollType.CENTER)
+        }
+        if (requestFocus) {
+            editor.contentComponent.requestFocusInWindow()
+        }
+    }
+
+    /**
+     * 工具窗口激活和组件显示可能稍后完成，下一拍再聚焦/滚动一次，
+     * 避免被平台随后获得焦点的调试工具窗口抢走焦点。
+     */
+    private fun scheduleDebugCodeEditorFocus(
+        editorProvider: () -> Editor?,
+        fallbackComponent: JComponent?,
+        document: Document?,
+        line: Int?
+    ) {
+        ApplicationManager.getApplication().invokeLater({
+            if (disposed || project.isDisposed) {
+                return@invokeLater
+            }
+            focusDebugCodeEditor(editorProvider(), fallbackComponent, document, line, requestFocus = true)
+        }, ModalityState.nonModal())
     }
 
     /** 测试：Script 重置按钮是否竖排在编辑器右上角。 */
@@ -3988,6 +4180,9 @@ class DebugNavigatorPanel(
             startContainerAndRun(current)
             return
         }
+
+        // 断点调试：本次调用编译的脚本/参数代码按当前面板归属做源码位置映射
+        activateDebugCodeSources(scriptSource, labelInputs)
 
         // 每次执行只展示本次请求的日志：先丢弃上一轮窗口与输出，再开本次窗口
         // 容器启动后自动执行的首次调用归属于启动耗时；取走后不影响后续调用
@@ -4971,7 +5166,7 @@ class DebugNavigatorPanel(
         onEditorAdded: ((Editor) -> Unit)? = null
     ): EditorTextField {
         val field = if (document == null) {
-            object : EditorTextField(text, project, fileType) {
+            object : DebugEditorTextField(text, project, fileType) {
                 override fun onEditorAdded(editor: Editor) {
                     super.onEditorAdded(editor)
                     // onEditorAdded 可能由 Hierarchy/Component 事件触发（非用户活动），
@@ -4984,7 +5179,7 @@ class DebugNavigatorPanel(
                 }
             }
         } else {
-            object : EditorTextField(document, project, fileType) {
+            object : DebugEditorTextField(document, project, fileType) {
                 override fun onEditorAdded(editor: Editor) {
                     super.onEditorAdded(editor)
                     onEditorAdded?.let { callback ->
@@ -5172,6 +5367,9 @@ class DebugNavigatorPanel(
         resultView.dispose()
         logView.dispose()
         // 编辑器已随 alarmDisposable 销毁，虚拟参数文件最后置为失效
+        if (!project.isDisposed) {
+            DebugCodeSourceRegistry.getInstance(project).unregisterOwner(this)
+        }
         scriptEditorState?.codeFile?.release()
         scriptEditorState = null
         scriptSkeletonHints = null

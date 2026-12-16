@@ -98,7 +98,7 @@ internal object DebugCodeDaemonSupport {
 
     /** 是否为 [DebugCodeFile] 创建的 Java 调试源码文件（参数代码或结果脚本）。 */
     fun isCodeArgumentFile(file: VirtualFile): Boolean =
-        file is LightVirtualFile &&
+        (file is LightVirtualFile || file is DebugCodeVirtualFile) &&
             file.extension == "java" &&
             (file.name.startsWith(DebugCodeArguments.CLASS_PREFIX) ||
                 file.name == "${DebugResultScript.CLASS_NAME}.java")

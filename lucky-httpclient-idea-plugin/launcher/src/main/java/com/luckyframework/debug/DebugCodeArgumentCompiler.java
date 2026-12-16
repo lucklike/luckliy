@@ -133,6 +133,28 @@ final class DebugCodeArgumentCompiler {
         return simpleName;
     }
 
+    /**
+     * 调试源码编译参数。
+     *
+     * - `-proc:none`：Lombok 等注解处理器不参与调试代码编译；
+     * - `-g`：生成完整调试信息（行号、源文件名、局部变量表），断点定位与
+     *   调试器 Variables 视图显示局部变量名都依赖它；不指定时 javac 默认只
+     *   生成行号和源文件名；
+     * - `-classpath` 直接取 launcher 进程的类路径，与容器共用同一套项目类和依赖。
+     */
+    static List<String> compilerOptions(String classpath) {
+        List<String> options = new ArrayList<String>();
+        options.add("-proc:none");
+        options.add("-g");
+        options.add("-encoding");
+        options.add("UTF-8");
+        if (classpath != null && !classpath.trim().isEmpty()) {
+            options.add("-classpath");
+            options.add(classpath);
+        }
+        return options;
+    }
+
     private static Class<?> compile(String className, String source, String errorCode) throws DebugException {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
@@ -144,16 +166,7 @@ final class DebugCodeArgumentCompiler {
                 diagnostics, Locale.ROOT, StandardCharsets.UTF_8);
         MemoryFileManager fileManager = new MemoryFileManager(standard);
         try {
-            List<String> options = new ArrayList<String>();
-            // 关闭注解处理器：Lombok 等处理器不参与调试代码编译
-            options.add("-proc:none");
-            options.add("-encoding");
-            options.add("UTF-8");
-            String classpath = System.getProperty("java.class.path");
-            if (classpath != null && !classpath.trim().isEmpty()) {
-                options.add("-classpath");
-                options.add(classpath);
-            }
+            List<String> options = compilerOptions(System.getProperty("java.class.path"));
             JavaFileObject sourceObject = new SourceFileObject(className, source);
             Boolean ok = compiler.getTask(
                     null,

@@ -2618,6 +2618,23 @@ class LuckyNavigatorPanel(
     }
 
     /**
+     * 把指定调试面板所在标签切到前台，并显示 Debug 顶层页。
+     *
+     * 断点命中 / 平台导航回到调试源码时调用，保证用户直接看到内嵌 Script 或 Args 编辑器。
+     */
+    internal fun revealDebugPanel(panel: DebugNavigatorPanel) {
+        if (disposed) {
+            return
+        }
+        val tab = debugTabs.firstOrNull { it.panel === panel } ?: return
+        val info = tab.info ?: return
+        debugPageTabs.select(info, true)
+        selectTopPage(TopPage.DEBUG)
+        refreshTabActions()
+        scheduleTabLayoutUpdate()
+    }
+
+    /**
      * 在标签栏中打开接口调试页。
      *
      * 每个目标一个独立标签页：同目标重复打开时选中现有页；不同目标各自保留

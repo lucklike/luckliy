@@ -20,6 +20,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.xdebugger.XDebugProcess
+import com.intellij.xdebugger.XDebugSessionListener
 import com.intellij.xdebugger.XDebuggerManager
 import com.intellij.xdebugger.XDebuggerManagerListener
 import com.google.gson.JsonObject
@@ -27,6 +28,7 @@ import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.debug.protocol.DebugRequest
 import com.luckyframework.idea.debug.protocol.DebugResponse
 import com.luckyframework.idea.debug.rpc.DebugRpcClient
+import com.luckyframework.idea.debug.ui.DebugCodeBreakpointFocus
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.io.File
 import java.util.concurrent.CompletableFuture
@@ -134,6 +136,8 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     private val holders = ConcurrentHashMap<Module, Holder>()
     private val listeners = CopyOnWriteArrayList<(Module) -> Unit>()
+    /** Lucky 调试会话监听器；进程停止时移除，避免重连后重复触发。 */
+    private val debugSessionListeners = ConcurrentHashMap<XDebugProcess, XDebugSessionListener>()
     private val launcher = ContainerLauncher()
 
     init {
@@ -318,6 +322,10 @@ class DebugContainerService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        debugSessionListeners.forEach { (process, listener) ->
+            runCatching { process.session.removeSessionListener(listener) }
+        }
+        debugSessionListeners.clear()
         holders.values.forEach { holder ->
             runCatching { holder.handle?.close() }
             holder.handle = null
@@ -598,10 +606,14 @@ class DebugContainerService(private val project: Project) : Disposable {
             return
         }
         holder.debugActive = true
+        attachDebugBreakpointFocus(process)
         notifyChanged(holder.module)
     }
 
     private fun onDebugProcessStopped(process: XDebugProcess) {
+        debugSessionListeners.remove(process)?.let { listener ->
+            runCatching { process.session.removeSessionListener(listener) }
+        }
         val (holder, port) = debugHolderOf(process) ?: return
         // 校验端口：容器重启后旧调试会话关闭时不能清掉新容器的调试状态
         if (!holder.debugActive || holder.debugPort != port) {
@@ -609,6 +621,35 @@ class DebugContainerService(private val project: Project) : Disposable {
         }
         holder.debugActive = false
         notifyChanged(holder.module)
+    }
+
+    /**
+     * 调试会话暂停时强制把 Lucky 面板切到调试源码断点处。
+     *
+     * 事件回调在暂停线程触发，且平台已在 sessionPaused 之前排队显示调试工具窗口；
+     * 这里统一再排到 EDT 队尾执行，确保最终焦点落在 Lucky 的 Script / Args 编辑器。
+     */
+    private fun attachDebugBreakpointFocus(process: XDebugProcess) {
+        val session = process.session
+        val listener = object : XDebugSessionListener {
+            override fun sessionPaused() {
+                val project = session.project
+                if (project.isDisposed) {
+                    return
+                }
+                val position = runCatching {
+                    session.topFramePosition ?: session.currentPosition
+                }.getOrNull() ?: return
+                ApplicationManager.getApplication().invokeLater({
+                    if (!project.isDisposed) {
+                        DebugCodeBreakpointFocus.focus(project, position)
+                    }
+                }, ModalityState.nonModal())
+            }
+        }
+        if (debugSessionListeners.putIfAbsent(process, listener) == null) {
+            session.addSessionListener(listener)
+        }
     }
 
     private fun javaIn(home: String?): String? {
