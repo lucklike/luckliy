@@ -106,16 +106,23 @@ class DebugCallHistoryPanel(
     private var hoveredRow = -1
 
     /**
-     * 表格字体：与 JSON 结果表格一致的编辑器等宽字体。
+     * 表格字体：沿用编辑器等宽字形，字号限定为 UI 标签字体小一号。
      *
      * JTable 不会像编辑器文本层那样自动补 CJK 字形，这里用平台组合字体
      * 保住等宽 ASCII 字形同时让中文有可用字形；取不到时退回 UI 标签字体。
+     * 编辑器字号由用户单独配置，常明显大于 UI 字体，直接跟随会让历史列表
+     * 在较窄的工具窗口里被大量截断，因此字号以 UI 标签字体为准并收小一号。
      * 分组标题、单元格渲染器都读 `table.font`，这里统一设置即可全部生效。
      */
-    private val cellFont: Font = runCatching {
-        val editor = EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN)
-        UIUtil.getFontWithFallback(editor) ?: editor
-    }.getOrDefault(UIUtil.getLabelFont())
+    private val cellFont: Font = run {
+        val labelFont = UIUtil.getLabelFont()
+        val compactSize = (labelFont.size2D - 1f).coerceAtLeast(9f)
+        val mono = runCatching {
+            val editor = EditorColorsManager.getInstance().globalScheme.getFont(EditorFontType.PLAIN)
+            UIUtil.getFontWithFallback(editor) ?: editor
+        }.getOrNull() ?: labelFont
+        if (mono.size2D > compactSize) mono.deriveFont(compactSize) else mono
+    }
 
     private val tableModel = object : AbstractTableModel() {
         override fun getRowCount(): Int = visibleRows.size
@@ -429,7 +436,12 @@ class DebugCallHistoryPanel(
         showMethodHistory(DebugCallMethodFilter.of(target))
     }
 
-    /** 按方法过滤记录：调试标签右键与记录行右键共用同一入口。 */
+    /** 导航树右键入口：按方法标识过滤记录，参数类型为声明视角的擦除签名。 */
+    fun showMethodHistory(className: String, methodName: String, parameterTypes: List<String>) {
+        showMethodHistory(DebugCallMethodFilter(className, methodName, parameterTypes))
+    }
+
+    /** 按方法过滤记录：调试标签、导航树右键与记录行右键共用同一入口。 */
     private fun showMethodHistory(filter: DebugCallMethodFilter) {
         if (disposed) {
             return
@@ -989,6 +1001,8 @@ class DebugCallHistoryPanel(
         val group = visibleRows.getOrNull(row) as? DebugCallHistoryRow.Group ?: return false
         icon = null
         text = ""
+        // 分组标题单元格只画底色，清除记录行遗留的胶囊配置
+        (this as? HistoryCellLabel)?.setPill(null)
         font = font.deriveFont(Font.BOLD)
         foreground = UIUtil.getLabelForeground()
         background = if (group.level == DebugCallHistoryRow.GroupLevel.DAY) {
@@ -1136,7 +1150,7 @@ class DebugCallHistoryPanel(
         }
     }
 
-    /** 时间列：正常前景色；记录行再缩进一级，视觉上明确挂在日期分组下。 */
+    /** 时间列：灰色胶囊包裹，比其它列小一号；记录行再缩进一级，视觉上挂在日期分组下。 */
     private inner class DimRenderer : HistoryCellLabel(), TableCellRenderer {
 
         init {
@@ -1153,11 +1167,13 @@ class DebugCallHistoryPanel(
             column: Int
         ): Component {
             if (renderGroupRow(row)) return this
-            font = table.font
+            // 时间字号再收小一号，灰色胶囊保持紧凑，减少对列表空间的占用
+            font = table.font.deriveFont((table.font.size2D - 1f).coerceAtLeast(9f))
             val text = value as? String ?: ""
             setCellText(text, DebugCallHistorySearch.matchRanges(text, activeQueries))
             foreground = if (isSelected) table.selectionForeground else UIUtil.getLabelForeground()
             background = rowBackground(table, isSelected, row)
+            setPill(GROUP_PILL_BACKGROUND, JBUI.scale(4), JBUI.scale(1))
             // 模块 8px → 日期 24px → 记录 40px，三级缩进形成清晰的树形层次
             border = JBUI.Borders.empty(0, JBUI.scale(40), 0, JBUI.scale(8))
             return this

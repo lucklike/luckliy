@@ -33,6 +33,24 @@ internal open class HistoryCellLabel : JLabel {
     /** 次要色区间的前景色；由渲染器按选中态传入。 */
     private var secondaryForeground: Color = UIUtil.getLabelDisabledForeground()
 
+    /** 胶囊背景色；非空时在文本外绘制圆角胶囊（时间列使用）。 */
+    private var pillBackground: Color? = null
+
+    /** 胶囊在文本四周的内边距，已按 UI 缩放。 */
+    private var pillHorizontalPadding = 0
+    private var pillVerticalPadding = 0
+
+    /** 设置文本外层的胶囊背景；传 null 取消胶囊绘制。 */
+    fun setPill(
+        background: Color?,
+        horizontalPadding: Int = 0,
+        verticalPadding: Int = 0
+    ) {
+        pillBackground = background
+        pillHorizontalPadding = horizontalPadding
+        pillVerticalPadding = verticalPadding
+    }
+
     /** 更新单元格文本与绘制区间；区间随文本一起在绘制时校验。 */
     fun setCellText(
         text: String,
@@ -64,6 +82,12 @@ internal open class HistoryCellLabel : JLabel {
                 RenderingHints.KEY_TEXT_ANTIALIASING,
                 RenderingHints.VALUE_TEXT_ANTIALIAS_ON
             )
+            if (pillBackground != null) {
+                g2.setRenderingHint(
+                    RenderingHints.KEY_ANTIALIASING,
+                    RenderingHints.VALUE_ANTIALIAS_ON
+                )
+            }
             g2.font = font
             paintSingleLine(g2, content)
         } finally {
@@ -90,6 +114,14 @@ internal open class HistoryCellLabel : JLabel {
             SwingConstants.RIGHT -> width - insets.right - textWidth
             SwingConstants.CENTER -> insets.left + (available - textWidth) / 2
             else -> insets.left
+        }
+        pillBackground?.let { color ->
+            val pillWidth = textWidth + pillHorizontalPadding * 2
+            val pillHeight = fm.height + pillVerticalPadding * 2
+            val pillX = x - pillHorizontalPadding
+            val pillY = insets.top + (height - insets.top - insets.bottom - pillHeight) / 2
+            g2.color = color
+            g2.fillRoundRect(pillX, pillY, pillWidth, pillHeight, pillHeight, pillHeight)
         }
         val baseline = insets.top + (height - insets.top - insets.bottom - fm.height) / 2 + fm.ascent
         var cursor = x

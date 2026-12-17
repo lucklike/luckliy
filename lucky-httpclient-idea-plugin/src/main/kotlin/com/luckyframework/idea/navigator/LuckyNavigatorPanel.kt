@@ -68,6 +68,7 @@ import com.luckyframework.idea.debug.container.DebugContainerDiscovery
 import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.container.DiscoveredContainer
 import com.luckyframework.idea.debug.history.DebugCallHistoryPanel
+import com.luckyframework.idea.debug.history.DebugCallMethodFilter
 import com.luckyframework.idea.debug.history.DebugCallRecord
 import com.luckyframework.idea.debug.invoke.DebugMethodLocator
 import com.luckyframework.idea.debug.invoke.DebugTarget
@@ -1066,6 +1067,11 @@ class LuckyNavigatorPanel(
         if (projectNodeFor(path)?.kind == LuckyProjectKind.MODULE) {
             val group = DefaultActionGroup()
             group.add(platformAction(DEBUG_METHOD_TOOLTIP, DEBUG_ICON) { openDebug(item) })
+            group.add(
+                platformAction("Show Call History", LuckyIcons.History) {
+                    showNavigatorMethodHistory(item)
+                }
+            )
             appendFavoriteAction(group, targets, event)
             showTreePopup(group, event)
             return true
@@ -1518,6 +1524,11 @@ class LuckyNavigatorPanel(
             }
             val group = DefaultActionGroup()
             addModuleActions(group, method, moduleNames, prefill = null, ownerClass = owner)
+            group.add(
+                platformAction("Show Call History", LuckyIcons.History) {
+                    showNavigatorMethodHistory(item)
+                }
+            )
             appendFavoriteAction(group, favoriteTargets, event)
             showTreePopup(group, event)
         }.submit(AppExecutorUtil.getAppExecutorService())
@@ -3191,6 +3202,32 @@ class LuckyNavigatorPanel(
         }
         historyPanel.showMethodHistory(target)
         selectTopPage(TopPage.HISTORY)
+    }
+
+    /**
+     * 导航树右键「Show Call History」：切到 History 页并只看当前方法的调用记录。
+     *
+     * 过滤所需的参数类型与 [DebugTarget.parameterTypes] 一致，按声明视角擦除；
+     * 类型解析依赖 PSI，放到后台 read action 完成后再切页。
+     */
+    private fun showNavigatorMethodHistory(item: LuckyItemNode.Api) {
+        val method = item.element as? PsiMethod ?: return
+        val owner = item.ownerClass?.takeIf { it.isValid } ?: method.containingClass
+        ReadAction.nonBlocking<DebugCallMethodFilter?> {
+            if (!method.isValid) return@nonBlocking null
+            val psiClass = owner?.takeIf { it.isValid } ?: return@nonBlocking null
+            val className = psiClass.qualifiedName ?: return@nonBlocking null
+            val parameterTypes = method.parameterList.parameters.map {
+                LuckyGenericTypes.erasedTypeName(it.type)
+            }
+            DebugCallMethodFilter(className, method.name, parameterTypes)
+        }.finishOnUiThread(ModalityState.nonModal()) { filter ->
+            if (disposed || project.isDisposed || filter == null) {
+                return@finishOnUiThread
+            }
+            historyPanel.showMethodHistory(filter.className, filter.methodName, filter.parameterTypes)
+            selectTopPage(TopPage.HISTORY)
+        }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
     /** 关闭一个调试子标签：调试页与容器日志页走各自的关闭流程。 */
