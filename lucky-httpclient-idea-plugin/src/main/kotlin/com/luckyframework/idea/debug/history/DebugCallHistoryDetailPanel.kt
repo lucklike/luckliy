@@ -651,6 +651,7 @@ internal class DebugCallHistoryDetailPanel(
          *
          * YAML 依赖 YAML 插件、SQL 依赖 Ultimate 数据库插件；插件缺失时文件
          * 类型退化为纯文本，格式化入口置灰而不是点击无反应。
+         * Markdown 没有可用的平台格式化器（重排会改动正文），始终不格式化。
          */
         private fun supportsFormatting(language: DebugTextFormat): Boolean = when (language) {
             DebugTextFormat.JSON,
@@ -660,6 +661,7 @@ internal class DebugCallHistoryDetailPanel(
             DebugTextFormat.YAML,
             DebugTextFormat.PROPERTIES,
             DebugTextFormat.SQL -> !isPlainTextFileType(DebugCallHistoryCodeEditor.fileTypeOf(language))
+            DebugTextFormat.MARKDOWN,
             DebugTextFormat.TEXT -> false
         }
 

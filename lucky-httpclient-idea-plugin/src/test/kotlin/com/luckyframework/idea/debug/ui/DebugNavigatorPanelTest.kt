@@ -14,6 +14,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
+import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditor
 import com.intellij.openapi.fileEditor.impl.text.TextEditorProvider
 import com.intellij.openapi.fileTypes.PlainTextFileType
@@ -1441,6 +1442,92 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    /**
+     * Markdown 结果：识别为 Markdown、默认进预览、提供预览开关但不提供格式化。
+     *
+     * 预览需要 JCEF，单测环境不一定可用，因此不断言预览卡片已经展示，
+     * 只验证“预览可用 + 关掉预览后回到 Markdown 源码编辑器”。
+     */
+    fun `test markdown result is detected and offers preview`() {
+        val markdown = """
+            **我的能力：**
+
+            - 📤 支持文件上传
+            - 📥 支持结果下载
+        """.trimIndent()
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = markdown,
+                        elapsedMs = 3
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertEquals("Markdown", view.kindTextForTest())
+                assertTrue("markdown body should be detected", view.markdownModeForTest())
+                assertTrue("markdown body should offer the preview action", view.htmlPreviewAvailableForTest())
+                assertTrue("markdown defaults to the preview", view.markdownPreviewEnabledForTest())
+                // Markdown 没有平台格式化器：重排会改动正文
+                assertFalse("markdown should not be formattable", view.formatAvailableForTest())
+                assertEquals(markdown, view.textForTest())
+
+                view.togglePreviewForTest(false)
+                assertTrue("closing the preview shows the markdown source", view.markdownSourceModeForTest())
+                assertFalse(view.markdownPreviewEnabledForTest())
+                assertEquals(markdown, view.textForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /**
+     * 预览渲染状态联动渲染遮罩：未渲染默认隐藏，渲染中显示，成功/失败隐藏。
+     *
+     * 不依赖 JCEF：直接驱动状态机，验证遮罩显隐与状态一致。
+     */
+    fun `test preview render state drives the rendering overlay`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "text",
+                        body = "<html><body><p>hi</p></body></html>",
+                        elapsedMs = 4
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                // HTML 结果默认展示源码，尚未渲染，遮罩隐藏
+                assertEquals(PreviewRenderState.NOT_RENDERED, view.previewRenderStateForTest())
+                assertFalse(view.previewOverlayVisibleForTest())
+
+                view.forcePreviewRenderStateForTest(PreviewRenderState.RENDERING)
+                assertEquals(PreviewRenderState.RENDERING, view.previewRenderStateForTest())
+                assertTrue("rendering must show the overlay", view.previewOverlayVisibleForTest())
+
+                view.forcePreviewRenderStateForTest(PreviewRenderState.SUCCESS)
+                assertEquals(PreviewRenderState.SUCCESS, view.previewRenderStateForTest())
+                assertFalse(view.previewOverlayVisibleForTest())
+
+                view.forcePreviewRenderStateForTest(PreviewRenderState.FAILURE)
+                assertEquals(PreviewRenderState.FAILURE, view.previewRenderStateForTest())
+                assertFalse(view.previewOverlayVisibleForTest())
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     fun `test json result formats with the platform formatter`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
@@ -1842,7 +1929,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 val view = panel.resultViewForTest()
                 assertEquals(
                     listOf(
-                        "Auto (Html)", "Json", "Xml", "Html", "Yaml",
+                        "Auto (Html)", "Json", "Xml", "Html", "Markdown", "Yaml",
                         "Properties", "Java", "Sql", "Txt"
                     ),
                     view.kindOptionsForTest()
@@ -2365,6 +2452,62 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 )
                 // 非调试源码位置不接管焦点
                 assertFalse(DebugCodeBreakpointFocus.focus(project, null))
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /**
+     * Show Execution Point（Alt+F10）等平台执行点导航最终走
+     * `XDebuggerUtil.openTextEditor`：调试源码不能在主编辑区打开，但必须
+     * 落到面板内嵌编辑器并定位到执行行，否则该动作静默无响应。
+     */
+    fun `test execution point navigation reveals embedded script editor`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            val skeleton = panel.scriptTextForTest()
+            val line = skeleton.lines().indexOfFirst { it.contains("return result;") }
+            assertTrue("expected handle body line", line > 0)
+            val scriptFile = panel.scriptVirtualFileForTest()
+                ?: error("script editor should have a virtual file")
+            val editor = panel.scriptEditorForTest()
+                ?: error("script editor should expose a real editor")
+            ApplicationManager.getApplication().invokeAndWait {
+                val debuggerUtil = XDebuggerUtil.getInstance()
+                assertTrue(
+                    "platform XDebuggerUtil service must be overridden",
+                    debuggerUtil is LuckyDebuggerUtil
+                )
+                panel.openResultTabForTest()
+                editor.caretModel.moveToOffset(0)
+                assertFalse(panel.scriptTabSelectedForTest())
+                // 主编辑区不创建标签（返回 null），但面板已切到 Script 并定位到行
+                assertNull(
+                    "debug code source must not be opened through XDebuggerUtil",
+                    debuggerUtil.openTextEditor(OpenFileDescriptor(project, scriptFile, line, 0))
+                )
+                assertTrue(
+                    "execution point navigation should select the Script tab",
+                    panel.scriptTabSelectedForTest()
+                )
+                assertEquals(
+                    "caret should move to the execution point line",
+                    line,
+                    editor.caretModel.logicalPosition.line
+                )
+
+                // 只带 offset 的描述符（line 为 -1）同样要能换算到执行行
+                panel.openResultTabForTest()
+                editor.caretModel.moveToOffset(0)
+                val offset = editor.document.getLineStartOffset(line)
+                debuggerUtil.openTextEditor(OpenFileDescriptor(project, scriptFile, offset))
+                assertEquals(
+                    "offset-only descriptor should be resolved to its line",
+                    line,
+                    editor.caretModel.logicalPosition.line
+                )
             }
         } finally {
             Disposer.dispose(panel)
@@ -5094,6 +5237,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val html = "<!DOCTYPE html><html><body>hi</body></html>"
                 .toByteArray(StandardCharsets.UTF_8)
             val yaml = "a: 1\nb: 2".toByteArray(StandardCharsets.UTF_8)
+            // Markdown 样本靠围栏代码块 + 标题识别，不依赖列表项
+            val markdown = "# 标题\n```java\nint a = 1;\n```".toByteArray(StandardCharsets.UTF_8)
             val properties = "a=1\nb=2".toByteArray(StandardCharsets.UTF_8)
             val xml = "<?xml version=\"1.0\"?><root/>".toByteArray(StandardCharsets.UTF_8)
             val gz = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00)
@@ -5106,6 +5251,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 "tiff" to tiff,
                 "html" to html,
                 "yaml" to yaml,
+                "md" to markdown,
                 "properties" to properties,
                 "xml" to xml,
                 "gz" to gz,

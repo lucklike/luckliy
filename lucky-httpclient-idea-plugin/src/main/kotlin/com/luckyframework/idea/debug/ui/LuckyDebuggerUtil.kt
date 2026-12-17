@@ -15,11 +15,17 @@ import com.intellij.xdebugger.impl.XDebuggerUtilImpl
  *
  * 这里通过覆盖平台 `XDebuggerUtil` 服务，在进入 `FileEditorManager` 之前直接对调试源码
  * 返回 null，完全避免创建临时标签；其它文件位置继续交给平台默认实现。
+ *
+ * 返回 null 不等于导航完成：平台的执行点导航（`ExecutionPositionNavigator`）只靠
+ * 这个返回值记录已打开的编辑器，拿不到编辑器就什么都不做，导致 Show Execution
+ * Point（Alt+F10）、栈帧双击等动作在调试源码上静默失效。因此这里先把位置转交给
+ * [DebugCodeBreakpointFocus]，由它把 Lucky 面板切到对应的内嵌编辑器并定位到行。
  */
 class LuckyDebuggerUtil : XDebuggerUtilImpl() {
 
     override fun openTextEditor(descriptor: OpenFileDescriptor): Editor? {
         if (DebugCodeDaemonSupport.isCodeArgumentFile(descriptor.file)) {
+            DebugCodeBreakpointFocus.focusDescriptor(descriptor)
             return null
         }
         return super.openTextEditor(descriptor)

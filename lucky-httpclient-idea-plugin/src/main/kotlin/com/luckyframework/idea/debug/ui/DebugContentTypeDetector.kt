@@ -334,6 +334,7 @@ internal object DebugContentTypeDetector {
             DebugTextFormat.JSON -> DebugContentType("json", "Json", "application/json")
             DebugTextFormat.XML -> DebugContentType("xml", "Xml", "application/xml")
             DebugTextFormat.HTML -> DebugContentType("html", "Html", "text/html")
+            DebugTextFormat.MARKDOWN -> DebugContentType("md", "Markdown", "text/markdown")
             DebugTextFormat.YAML -> DebugContentType("yaml", "Yaml", "application/yaml")
             DebugTextFormat.PROPERTIES ->
                 DebugContentType("properties", "Properties", "text/x-java-properties")

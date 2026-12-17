@@ -60,6 +60,64 @@ class DebugTextFormatDetectorTest {
     }
 
     @Test
+    fun `markdown is detected from headings, lists and inline marks`() {
+        // AI 回答类正文：粗体标题 + 表情列表项
+        val answer = """
+            **我的能力：**
+
+            - 📤 支持文件上传
+            - 📥 支持结果下载
+        """.trimIndent()
+        assertEquals(DebugTextFormat.MARKDOWN, DebugTextFormatDetector.detect("text", answer))
+        // 围栏代码块与标题共现
+        assertEquals(
+            DebugTextFormat.MARKDOWN,
+            DebugTextFormatDetector.detect("text", "# 标题\n```java\nint a = 1;\n```")
+        )
+        // 表格分隔行是 Markdown 表格的强特征
+        assertEquals(
+            DebugTextFormat.MARKDOWN,
+            DebugTextFormatDetector.detect("text", "| a | b |\n| --- | --- |\n| 1 | 2 |")
+        )
+        // 引用 + 链接
+        assertEquals(
+            DebugTextFormat.MARKDOWN,
+            DebugTextFormatDetector.detect("text", "> 说明\n详见 [文档](https://example.com)")
+        )
+        // 声明格式与文件后缀直接采用，不再嗅探内容
+        listOf("markdown", "md", "Markdown").forEach {
+            assertEquals("kind=$it", DebugTextFormat.MARKDOWN, DebugTextFormatDetector.detect(it, "hello"))
+        }
+        listOf("md", "markdown", "mkd", "mdown").forEach {
+            assertEquals(
+                "extension=$it",
+                DebugTextFormat.MARKDOWN,
+                DebugTextFormatDetector.detect("file", "hello", it)
+            )
+        }
+    }
+
+    @Test
+    fun `markdown does not steal yaml or plain text`() {
+        // `- key: value` 是 YAML 序列项，不算 Markdown 列表证据
+        val yaml = """
+            # 应用配置
+            servers:
+              - name: alpha
+                port: 8080
+              - name: beta
+                port: 8081
+        """.trimIndent()
+        assertEquals(DebugTextFormat.YAML, DebugTextFormatDetector.detect("text", yaml))
+        // 只有列表项、没有其它 Markdown 特征时仍归 YAML 序列
+        assertEquals(DebugTextFormat.YAML, DebugTextFormatDetector.detect("binary", "- a\n- b"))
+        // shell/properties 的 `#` 注释行单独不构成 Markdown
+        assertEquals(DebugTextFormat.PROPERTIES, DebugTextFormatDetector.detect("text", "# comment\na=1\nb=2"))
+        // Markdown 扩展名声明优先于内容：声明为 .md 的正文不会被改判成 YAML
+        assertEquals(DebugTextFormat.MARKDOWN, DebugTextFormatDetector.detect("file", "a: 1\nb: 2", "md"))
+    }
+
+    @Test
     fun `java source is detected`() {
         assertEquals(
             DebugTextFormat.JAVA,

@@ -1398,6 +1398,29 @@ class EntityGenerateDialogTest : BasePlatformTestCase() {
         }
     }
 
+    fun testGenericWrapperModeWithoutObjectFieldBlocksGeneration() {
+        ApplicationManager.getApplication().invokeAndWait {
+            val dialog = newDialog("""{"code":0,"message":"ok"}""")
+            try {
+                assertNotNull(dialog.plan)
+                dialog.setNestedModeForTest(NestedClassMode.GENERIC_WRAPPER)
+                // 没有对象字段可泛型化：预览提示原因并阻止生成
+                assertNull(dialog.plan)
+                assertTrue(
+                    dialog.codePreviewTextForTest()
+                        .startsWith("// Generic wrapper mode needs an object field")
+                )
+
+                // 切回其他模式后恢复生成
+                dialog.setNestedModeForTest(NestedClassMode.SEPARATE_CLASS)
+                assertNotNull(dialog.plan)
+                assertNull(dialog.plan!!.outcome.genericReturnType)
+            } finally {
+                dialog.close(0)
+            }
+        }
+    }
+
     private fun createChipOutlineTestDropdown(): MultiSelectDropdown<SerializationFramework> =
         MultiSelectDropdown(
             availableItems = listOf(SerializationFramework.FASTJSON2),

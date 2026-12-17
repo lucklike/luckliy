@@ -25,7 +25,7 @@ import javax.swing.ScrollPaneConstants
  * 历史记录的只读代码编辑器：详情页与对比页共用。
  *
  * 文件类型由 [DebugTextFormat] 决定，语法高亮跟随格式。结构化格式
- * （JSON/XML/YAML/Properties/Java/SQL）使用内存虚拟 PSI 文件：折叠与格式化
+ * （JSON/XML/YAML/Markdown/Properties/Java/SQL）使用内存虚拟 PSI 文件：折叠与格式化
  * 都要求文档能对应到 PsiFile，普通文档只会高亮、不会出现折叠箭头。
  * HTML 的虚拟 PSI 创建会沿虚拟文件目录扫描 Web 框架上下文（VFS 慢操作），
  * 改在后台准备，就绪后把编辑器热切换到 PSI 文档。
@@ -40,6 +40,7 @@ internal object DebugCallHistoryCodeEditor {
         DebugTextFormat.JSON -> JsonFileType.INSTANCE
         DebugTextFormat.XML -> structuredFileType("xml")
         DebugTextFormat.HTML -> structuredFileType("html")
+        DebugTextFormat.MARKDOWN -> structuredFileType("md")
         DebugTextFormat.YAML -> structuredFileType("yaml")
         DebugTextFormat.PROPERTIES -> structuredFileType("properties")
         DebugTextFormat.JAVA -> JavaFileType.INSTANCE
@@ -136,6 +137,7 @@ internal object DebugCallHistoryCodeEditor {
         DebugTextFormat.JSON -> "history.json"
         DebugTextFormat.XML -> "history.xml"
         DebugTextFormat.HTML -> "history.html"
+        DebugTextFormat.MARKDOWN -> "history.md"
         DebugTextFormat.YAML -> "history.yaml"
         DebugTextFormat.PROPERTIES -> "history.properties"
         DebugTextFormat.JAVA -> "History.java"

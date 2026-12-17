@@ -7,6 +7,7 @@ internal enum class DebugTextFormat(val label: String) {
     JSON("Json"),
     XML("Xml"),
     HTML("Html"),
+    MARKDOWN("Markdown"),
     YAML("Yaml"),
     PROPERTIES("Properties"),
     JAVA("Java"),
@@ -45,6 +46,20 @@ internal object DebugTextFormatDetector {
         """\b(SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE)\b"""
     )
 
+    /** 列表项：与 YAML 序列项同形，只在剩余内容不是 `key: value` 时算作 Markdown 证据。 */
+    private val MD_BULLET = Regex("""^ {0,3}(?:[-*+]|\d+[.)])\s+\S.*$""")
+    private val MD_TASK_ITEM = Regex("""^ {0,3}(?:[-*+]|\d+[.)])\s+\[[\sXx]]\s""")
+    private val MD_HEADING = Regex("""^ {0,3}#{1,6}\s+\S""")
+    private val MD_FENCE = Regex("""^ {0,3}(?:```|~~~)""")
+    private val MD_QUOTE = Regex("""^ {0,3}>\s?\S""")
+    private val MD_EMPHASIS = Regex("""\*\*[^*\n]+\*\*|__[^_\n]+__""")
+
+    /** 链接与图片：`[文本](目标)`/`![替代文本](目标)`；下标后立即调用的代码（`a['k'](x)`）不算。 */
+    private val MD_LINK = Regex("""(?<![)\]'\w])!?\[[^\[\]\n]+]\([^()\n]*\)""")
+
+    /** Markdown 嗅探扫描的行数上限：与 [MAX_SNIFF_CHARS] 一起限制 EDT 开销。 */
+    private const val MAX_MARKDOWN_SNIFF_LINES = 240
+
     /** 非 SELECT/WITH 关键字后的 SQL 结构上下文，避免 `update=true`、`create 1` 等配置内容被当成 SQL。 */
     private val SQL_INSERT_CONTEXT = Regex("""(?i)^(?:ignore\s+)?into\b""")
     private val SQL_UPDATE_CONTEXT = Regex("""(?i)\bset\b""")
@@ -56,11 +71,20 @@ internal object DebugTextFormatDetector {
     private val SQL_EXPLAIN_CONTEXT = Regex("""(?i)\b(?:select|insert|update|delete|analyze|plan|format)\b""")
     private val SQL_GRANT_CONTEXT = Regex("""(?i)\b(?:on|to|from|all|usage)\b""")
 
+    /** [looksLikeMarkdown] 的强标记位：同一种类只计一次，用于统计「不同种类」数量。 */
+    private const val MARKDOWN_HEADING = 1
+    private const val MARKDOWN_FENCE = 2
+    private const val MARKDOWN_QUOTE = 4
+    private const val MARKDOWN_EMPHASIS = 8
+    private const val MARKDOWN_LINK = 16
+    private const val MARKDOWN_TASK = 32
+
     /**
      * 识别正文格式。
      *
      * [kind] 为 `json` 且内容以 `{`/`[` 开头时保留宽松 JSON 识别（截断/带注释的 JSON
      * 仍按 JSON 展示）；其他 kind 只有在内容能严格解析为 JSON（超长文本按开头兜底）时才识别。
+     * kind 为 `markdown`/`md` 时按声明格式直接采用，不再嗅探内容。
      */
     fun detect(kind: String, body: String, fileExtension: String? = null): DebugTextFormat {
         if (body.isBlank()) {
@@ -73,6 +97,9 @@ internal object DebugTextFormatDetector {
         val normalizedKind = kind.lowercase()
         if (normalizedKind == "json" && startsJson) {
             return DebugTextFormat.JSON
+        }
+        if (normalizedKind == "markdown" || normalizedKind == "md") {
+            return DebugTextFormat.MARKDOWN
         }
         if (startsJson) {
             // 超大/不完整的 JSON 无法完整解析，按开头识别即可保留格式化与表格入口
@@ -88,6 +115,11 @@ internal object DebugTextFormatDetector {
         }
         if (looksLikeXml(sample)) {
             return DebugTextFormat.XML
+        }
+        // Markdown 放在 YAML 之前：Markdown 的 `- 列表` 与 `**粗体**` 会命中 YAML 结构行，
+        // 反过来 YAML 的 `key: value` 序列不会命中 Markdown 的强标记（见 looksLikeMarkdown）
+        if (looksLikeMarkdown(sample)) {
+            return DebugTextFormat.MARKDOWN
         }
         if (looksLikeYaml(sample)) {
             return DebugTextFormat.YAML
@@ -261,6 +293,7 @@ internal object DebugTextFormatDetector {
             "xml" -> DebugTextFormat.XML
             "html", "htm" -> DebugTextFormat.HTML
             "yml", "yaml" -> DebugTextFormat.YAML
+            "md", "markdown", "mdown", "mkd" -> DebugTextFormat.MARKDOWN
             // properties 的常见别名在展示层同样按 Properties 源码展示
             "properties", "props", "ini", "cfg", "conf" -> DebugTextFormat.PROPERTIES
             "java" -> DebugTextFormat.JAVA
@@ -297,6 +330,78 @@ internal object DebugTextFormatDetector {
         }
         return trimmed.contains("</") || trimmed.endsWith("/>")
     }
+
+    /**
+     * Markdown 识别：要求出现多种块级/行内标记，避免抢走 YAML、shell 注释与普通正文。
+     *
+     * 表格分隔行（`| --- | :-: |`）单独充分；其余情况要求至少两种不同的强标记
+     * （标题/围栏代码块/引用/链接图片/强调/任务列表），或「一种强标记 + Markdown 列表项」。
+     * 列表项与 YAML 序列同形，只在行内容不是 `key: value` 时计入；`# 注释` 叠加
+     * `- key: value` 这种 YAML 配置形态因此仍识别为 YAML。
+     */
+    private fun looksLikeMarkdown(text: String): Boolean {
+        var strong = 0
+        var bullets = 0
+        var yamlEntries = 0
+        var scanned = 0
+        for (raw in text.lineSequence()) {
+            if (++scanned > MAX_MARKDOWN_SNIFF_LINES) {
+                break
+            }
+            val line = raw.trimEnd()
+            if (line.isBlank()) {
+                continue
+            }
+            if (isMarkdownTableDivider(line)) {
+                return true
+            }
+            if (MD_HEADING.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_HEADING
+            }
+            if (MD_FENCE.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_FENCE
+            }
+            if (MD_QUOTE.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_QUOTE
+            }
+            if (MD_EMPHASIS.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_EMPHASIS
+            }
+            if (MD_LINK.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_LINK
+            }
+            if (MD_TASK_ITEM.containsMatchIn(line)) {
+                strong = strong or MARKDOWN_TASK
+            }
+            val trimmed = line.trim()
+            val bullet = MD_BULLET.find(trimmed)
+            when {
+                bullet != null -> {
+                    val item = trimmed.substring(bullet.range.last + 1).trim()
+                    // `- key: value` 是 YAML 序列项的常见写法，不能当作 Markdown 列表证据
+                    if (YAML_KEY.matches(item)) {
+                        yamlEntries++
+                    } else {
+                        bullets++
+                    }
+                }
+                YAML_KEY.matches(trimmed) || isYamlFlowSequence(trimmed) -> yamlEntries++
+            }
+        }
+        // 围栏代码块、任务列表、粗体强调与链接是 Markdown 特有语法，
+        // 出现时不让 YAML 证据否决识别
+        val exclusive = strong and (MARKDOWN_FENCE or MARKDOWN_TASK or MARKDOWN_EMPHASIS or MARKDOWN_LINK)
+        if (yamlEntries >= 2 && exclusive == 0) {
+            return false
+        }
+        val kinds = Integer.bitCount(strong)
+        return kinds >= 2 || (kinds >= 1 && bullets >= 1)
+    }
+
+    /** Markdown 表格分隔行：只由 `|`、`-`、`:` 与空白组成，同时含竖线与至少一条横线。 */
+    private fun isMarkdownTableDivider(line: String): Boolean =
+        line.contains('|') && line.contains("--") &&
+            line.all { it == '|' || it == '-' || it == ':' || it.isWhitespace() }
 
     /**
      * YAML 识别：至少两行 YAML 结构行（映射、列表项或流式序列）。

@@ -43,6 +43,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.io.FileUtil
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.pom.Navigatable
 import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.PsiClass
@@ -60,6 +61,12 @@ import com.intellij.ui.components.labels.LinkLabel
 import com.intellij.ui.components.labels.LinkListener
 import com.intellij.ui.jcef.JBCefApp
 import com.intellij.ui.jcef.JBCefBrowser
+import org.cef.browser.CefBrowser
+import org.cef.browser.CefFrame
+import org.cef.handler.CefLoadHandler
+import org.cef.handler.CefLoadHandlerAdapter
+import org.cef.network.CefRequest
+import com.intellij.testFramework.LightVirtualFile
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.lang.folding.FoldingBuilder
 import com.intellij.util.ui.AsyncProcessIcon
@@ -83,6 +90,8 @@ import com.luckyframework.idea.debug.invoke.DebugJsonDocumentation
 import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugResultBundle
 import com.luckyframework.idea.debug.invoke.DebugTarget
+import org.intellij.plugins.markdown.ui.preview.MarkdownHtmlPanel
+import org.intellij.plugins.markdown.ui.preview.MarkdownHtmlPanelProvider
 import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.BorderLayout
@@ -273,6 +282,12 @@ internal class DebugResultView(
         "com.intellij.database.sql.SqlFoldingBuilder"
     )
 
+    /** Markdown 折叠来自可选的 Markdown 插件；插件缺失时为 null，正文仍有高亮。 */
+    private val markdownFoldingBuilder = reflectiveFoldingBuilder(
+        "org.intellij.plugins.markdown.folding.MarkdownFoldingBuilder",
+        "org.intellij.plugins.markdown.lang.MarkdownFoldingBuilder"
+    )
+
     /**
      * XML/HTML 编辑器文件类型。
      *
@@ -292,6 +307,9 @@ internal class DebugResultView(
     private val yamlFileType: FileType = resultFileType("yaml")
     private val propertiesFileType: FileType = resultFileType("properties")
     private val sqlFileType: FileType = resultFileType("sql")
+
+    /** Markdown 文件类型：未安装 Markdown 插件时退化为纯文本，正文仍可读。 */
+    private val markdownFileType: FileType = resultFileType("md")
 
     /** 插件缺失时扩展名可能映射到 UnknownFileType；退回纯文本保证编辑器可用。 */
     private fun resultFileType(extension: String): FileType {
@@ -334,6 +352,7 @@ internal class DebugResultView(
         createResultPsiFile(PROPERTIES_FILE_NAME, propertiesFileType)
     private val javaPsiFile: PsiFile = createResultPsiFile(JAVA_FILE_NAME, JavaFileType.INSTANCE)
     private val sqlPsiFile: PsiFile = createResultPsiFile(SQL_FILE_NAME, sqlFileType)
+    private val markdownPsiFile: PsiFile = createResultPsiFile(MARKDOWN_FILE_NAME, markdownFileType)
 
     /** 结果编辑器用的虚拟 PSI 文件；事件系统开启后才能提交文档与构建折叠区。 */
     private fun createResultPsiFile(name: String, fileType: FileType): PsiFile =
@@ -433,6 +452,9 @@ internal class DebugResultView(
     )
     private val sqlDocument: Document? = ApplicationManager.getApplication().runReadAction(
         Computable { sqlPsiFile.viewProvider.document }
+    )
+    private val markdownDocument: Document? = ApplicationManager.getApplication().runReadAction(
+        Computable { markdownPsiFile.viewProvider.document }
     )
 
     /** 折叠重建是否已排队；连续请求只保留最后一个待处理项。 */
@@ -606,6 +628,24 @@ internal class DebugResultView(
             runInWriteSafeContext {
                 if (editor.isDisposed) return@runInWriteSafeContext
                 installFoldRegions(editor, ResultLanguage.SQL)
+            }
+        }
+    }.apply { configureEditor() }
+
+    /**
+     * Markdown 源码编辑器：语法高亮来自 Markdown 插件的文件类型，折叠走反射加载的
+     * 平台 builder；插件缺失时文件类型退化为纯文本，正文照样可读可复制。
+     */
+    private val markdownField = object : DebugEditorTextField(
+        markdownDocument,
+        project,
+        markdownFileType
+    ) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            runInWriteSafeContext {
+                if (editor.isDisposed) return@runInWriteSafeContext
+                installFoldRegions(editor, ResultLanguage.MARKDOWN)
             }
         }
     }.apply { configureEditor() }
@@ -854,8 +894,14 @@ internal class DebugResultView(
         add(loadingBox)
     }
 
-    /** HTML 结果的原始正文：预览卡片渲染它，源码卡片仍显示规范化后的文本。 */
+    /** 可预览结果的原始正文：HTML 卡片直接渲染它，Markdown 卡片先渲染成页面。 */
     private var htmlSource: String? = null
+
+    /** [htmlSource] 属于哪种语言：决定预览时要不要先经过 Markdown 渲染。 */
+    private var previewLanguage: ResultLanguage? = null
+
+    /** Markdown 结果默认展示渲染页；用户在工具栏关掉后本条结果回到源码视图。 */
+    private var markdownPreview = true
 
     /** 相对资源（CSS/JS/图片）的基准地址；取请求的 baseUrl。 */
     private var htmlBaseUrl: String? = null
@@ -863,13 +909,90 @@ internal class DebugResultView(
     /** 预览关闭后回到的源码卡片；HTML 只可能来自文本正文。 */
     private var sourceCard = CARD_PLAIN
 
-    /** HTML 预览容器；JCEF 浏览器首次预览时才创建。 */
-    private val htmlPanel = JPanel(BorderLayout()).apply {
+    /**
+     * 预览卡片里的宿主容器。
+     *
+     * HTML 结果用自建的 JCEF 浏览器，Markdown 结果用内置的 `MarkdownHtmlPanel`，
+     * 两者按当前数据类型切换，互不干扰：内置面板会注入自己的页面骨架、样式表与
+     * 脚本，直接拿去渲染 HTML 结果会改写用户的页面。
+     */
+    private val previewHost = JPanel(CardLayout())
+
+    /** 预览渲染动画：用平台标准加载图标，与 Logs/保存等处的加载动效一致。 */
+    private val previewProcessIcon = AsyncProcessIcon("Rendering preview").apply {
+        alignmentX = Component.CENTER_ALIGNMENT
+    }
+
+    /**
+     * 渲染中遮罩：盖住宿主尚未绘制完的空白页，中央是加载动画与提示。
+     *
+     * 不透明底色与 Result 面板一致，渲染结束（成功或失败）即隐藏，
+     * 既不遮挡浏览器交互，也让位给已绘制好的页面。
+     */
+    private val previewOverlay = JPanel(GridBagLayout()).apply {
         isOpaque = true
         background = JBColor.PanelBackground
+        isVisible = false
+        add(
+            JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                add(previewProcessIcon)
+                add(Box.createVerticalStrut(JBUI.scale(10)))
+                add(
+                    JLabel("Rendering…").apply {
+                        font = metaFont
+                        foreground = SECONDARY_FOREGROUND
+                        alignmentX = Component.CENTER_ALIGNMENT
+                    }
+                )
+            }
+        )
+    }
+
+    /** HTML 预览容器；浏览器首次预览时才创建。 */
+    private val htmlPanel = object : JPanel() {
+        // 空布局手动铺满：宿主与遮罩都占满整块，遮罩叠在最上层
+        override fun doLayout() {
+            val bounds = Rectangle(0, 0, width, height)
+            previewHost.bounds = bounds
+            previewOverlay.bounds = bounds
+        }
+
+        // 空布局不会自己算首选尺寸：委托给宿主，保持与原 BorderLayout 一致，
+        // 避免首次预览时卡片塌陷为 0×0
+        override fun getPreferredSize(): Dimension = previewHost.preferredSize
+    }.apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+        layout = null
+        add(previewHost)
+        add(previewOverlay)
+        setComponentZOrder(previewOverlay, 0)
     }
 
     private var htmlBrowser: Any? = null
+
+    /** 预览渲染状态：驱动遮罩动画与工具栏预览图标的状态角标。 */
+    private var previewRenderState = PreviewRenderState.NOT_RENDERED
+
+    /** 渲染兜底计时器：宿主未回调渲染完成时，超时后按成功收尾，避免动画卡住。 */
+    private var previewRenderTimer: Timer? = null
+
+    /** 内置 Markdown 预览面板；第一次预览 Markdown 结果时才创建。 */
+    private var markdownPanel: Any? = null
+
+    /**
+     * Markdown 正文对应的虚拟文件。
+     *
+     * 内置预览宿主以它作相对资源的文档基准：宿主装载片段时据此解析图片与
+     * 链接，代码块生成器也拿到同一个文件。面板创建时就把它固定了，所以
+     * 复用同一个实例，正文变化只更新内容。
+     *
+     * `LightVirtualFile` 不落盘、不进 VFS 全局注册表，创建与写入都不需要写操作。
+     */
+    private var markdownFile: LightVirtualFile? = null
+    private var markdownFileText: String? = null
 
     /** JSON 表格卡片：只在用户点开表格视图时展示，数据按当前正文重建。 */
     private val tablePanel = JsonTablePanel()
@@ -947,6 +1070,7 @@ internal class DebugResultView(
         add(propertiesField, CARD_PROPERTIES)
         add(javaField, CARD_JAVA)
         add(sqlField, CARD_SQL)
+        add(markdownField, CARD_MARKDOWN)
         add(plainField, CARD_PLAIN)
         add(htmlPanel, CARD_HTML)
         add(tablePanel, CARD_TABLE)
@@ -1069,8 +1193,9 @@ internal class DebugResultView(
             val available = formatAvailable()
             val language = languageOfCard(currentCard)
             // 结构化正文始终保留格式化入口；插件缺失或正文为空时置灰而不是隐藏
+            // Markdown 没有可用的平台格式化器（重排会改动正文），不提供该入口
             e.presentation.isVisible = isEditorCard() &&
-                language != ResultLanguage.TEXT
+                language != ResultLanguage.TEXT && language != ResultLanguage.MARKDOWN
             e.presentation.isEnabled = available
             e.presentation.description = when {
                 available -> formatDescription()
@@ -1080,7 +1205,12 @@ internal class DebugResultView(
         }
     }
 
-    /** HTML 预览开关：只在结果是 HTML 时出现，点击在源码与渲染页之间切换。 */
+    /**
+     * 预览开关：结果是 HTML 或 Markdown 时出现，点击在源码与渲染页之间切换。
+     *
+     * HTML 默认展示源码，Markdown 默认展示渲染页：Markdown 正文的目标形态就是
+     * 排版后的页面，源码只作为兜底阅读方式。
+     */
     private val previewAction = object : ToggleAction(
         "Preview HTML",
         "Render the HTML result as a page; without JCEF it opens in the system browser",
@@ -1090,19 +1220,32 @@ internal class DebugResultView(
 
         override fun isSelected(e: AnActionEvent): Boolean = currentCard == CARD_HTML
 
-        override fun setSelected(e: AnActionEvent, state: Boolean) {
-            if (state) {
-                showHtmlPreview()
-            } else {
-                showSource()
-            }
-        }
+        override fun setSelected(e: AnActionEvent, state: Boolean) = setPreviewShown(state)
 
         override fun update(e: AnActionEvent) {
+            val markdown = displayLanguage == ResultLanguage.MARKDOWN
             val available = htmlSource != null
             e.presentation.isEnabled = available
             e.presentation.isVisible = available
-            e.presentation.icon = AllIcons.General.Web
+            val base = if (markdown) AllIcons.Actions.Preview else AllIcons.General.Web
+            e.presentation.icon = PreviewStateIcon(base, previewRenderState)
+            e.presentation.text = if (markdown) "Preview Markdown" else "Preview HTML"
+            e.presentation.description = when {
+                !available -> "No previewable result"
+                previewRenderState == PreviewRenderState.RENDERING -> "Rendering the preview…"
+                previewRenderState == PreviewRenderState.FAILURE ->
+                    "The preview failed to render"
+
+                previewRenderState == PreviewRenderState.SUCCESS && currentCard == CARD_HTML ->
+                    if (markdown) "Preview rendered; click to show the Markdown source"
+                    else "Preview rendered; click to show the HTML source"
+
+                currentCard == CARD_HTML ->
+                    if (markdown) "Show the Markdown source" else "Show the HTML source"
+
+                markdown -> "Render the Markdown result as a page"
+                else -> "Render the HTML result as a page; without JCEF it opens in the system browser"
+            }
         }
     }
 
@@ -1297,6 +1440,7 @@ internal class DebugResultView(
         propertiesField.setDisposedWith(disposable)
         javaField.setDisposedWith(disposable)
         sqlField.setDisposedWith(disposable)
+        markdownField.setDisposedWith(disposable)
         plainField.setDisposedWith(disposable)
         Disposer.register(disposable, expressionBar)
         // HTML 虚拟 PSI 的创建会扫 VFS 找 Web 框架上下文文件，放到后台，避免阻塞 EDT
@@ -1375,8 +1519,8 @@ internal class DebugResultView(
         displayLanguage = language
         rawDisplay = resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
         refreshKindControl()
-        // HTML 保留原文供预览；正文仍先按源码展示，预览由工具栏按钮触发
-        htmlSource = body.takeIf { language == ResultLanguage.HTML }
+        // HTML/Markdown 保留原文供预览；正文仍先按源码展示，Markdown 在 showBody 里默认切到预览
+        updatePreviewSource(body, language, resetPreference = true)
         // 表格/表达式/字段注释以 JSON 数据模型为准，不随展示格式丢失
         originalJsonBody = resolution.dataJson
         originalReturnFields = fields
@@ -1515,7 +1659,7 @@ internal class DebugResultView(
         fullRenderOverride = false
         displayLanguage = language
         rawDisplay = resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
-        htmlSource = text.takeIf { language == ResultLanguage.HTML }
+        updatePreviewSource(text, language, resetPreference = true)
         originalJsonBody = resolution.dataJson
         originalReturnFields = null
         resetExpressions()
@@ -1534,6 +1678,7 @@ internal class DebugResultView(
         fullRenderOverride = false
         displayLanguage = ResultLanguage.TEXT
         htmlSource = null
+        previewLanguage = null
         originalJsonBody = null
         originalReturnFields = null
         resetExpressions()
@@ -3250,6 +3395,7 @@ internal class DebugResultView(
         displayLanguage = ResultLanguage.TEXT
         fieldComments = emptyMap()
         htmlSource = null
+        previewLanguage = null
         htmlBaseUrl = null
         originalJsonBody = null
         originalReturnFields = null
@@ -3627,6 +3773,7 @@ internal class DebugResultView(
         return when (resultLanguage(lastKind, body)) {
             ResultLanguage.JSON -> JSON_KIND
             ResultLanguage.HTML -> HTML_KIND
+            ResultLanguage.MARKDOWN -> MARKDOWN_KIND
             ResultLanguage.XML -> XML_KIND
             ResultLanguage.YAML -> YAML_KIND
             ResultLanguage.PROPERTIES -> PROPERTIES_KIND
@@ -3645,6 +3792,7 @@ internal class DebugResultView(
         "json" -> JSON_KIND
         "xml" -> XML_KIND
         "html" -> HTML_KIND
+        "md" -> MARKDOWN_KIND
         "yaml" -> YAML_KIND
         "properties" -> PROPERTIES_KIND
         "java" -> JAVA_KIND
@@ -3696,7 +3844,7 @@ internal class DebugResultView(
         val effective = resolution.language
         displayLanguage = effective
         rawDisplay = !fullRenderOverride && resolution.body.length > DebugRenderLimits.MAX_RENDERED_CHARS
-        htmlSource = body.takeIf { effective == ResultLanguage.HTML }
+        updatePreviewSource(body, effective)
         originalJsonBody = resolution.dataJson
         resetExpressions()
         // 悬停 key 的字段文档只对 JSON 正文有效；纯文本渲染没有 JSON 编辑器
@@ -3867,6 +4015,10 @@ internal class DebugResultView(
                 scheduleFoldRegions(sqlField.getEditor(false), language)
                 refreshComments()
             }
+            ResultLanguage.MARKDOWN -> {
+                markdownField.setText(body)
+                scheduleFoldRegions(markdownField.getEditor(false), language)
+            }
             ResultLanguage.TEXT -> {
                 plainField.setText(body)
                 // 文本结果没有 JSON 字段，移除残留的行尾注释
@@ -3877,6 +4029,10 @@ internal class DebugResultView(
         // 新结果从第一行开始阅读；编辑器延迟创建时由 onEditorAdded 负责定位
         val editor = cardField(currentCard)?.getEditor(false)
         runCatching { editor?.scrollingModel?.scrollVertically(0) }
+        // Markdown 默认展示渲染页；纯文本降级渲染不做预览
+        if (language == ResultLanguage.MARKDOWN && markdownPreview && !rawDisplay) {
+            showPreviewSilently()
+        }
         // 用户选过表格且当前数据有 JSON 模型：直接恢复表格，表达式求值/回退与新结果都沿用；
         // 用户主动格式化升级到完整渲染时停留在源码，方便查看折叠与高亮
         if (tableMode && !fullRenderOverride && originalJsonBody != null) {
@@ -3890,6 +4046,7 @@ internal class DebugResultView(
         ResultLanguage.JSON -> CARD_JSON
         ResultLanguage.XML -> CARD_XML
         ResultLanguage.HTML -> CARD_HTML_SOURCE
+        ResultLanguage.MARKDOWN -> CARD_MARKDOWN
         ResultLanguage.YAML -> CARD_YAML
         ResultLanguage.PROPERTIES -> CARD_PROPERTIES
         ResultLanguage.JAVA -> CARD_JAVA
@@ -3902,6 +4059,7 @@ internal class DebugResultView(
         CARD_JSON -> jsonField
         CARD_XML -> xmlField
         CARD_HTML_SOURCE -> htmlField
+        CARD_MARKDOWN -> markdownField
         CARD_YAML -> yamlField
         CARD_PROPERTIES -> propertiesField
         CARD_JAVA -> javaField
@@ -3920,6 +4078,7 @@ internal class DebugResultView(
         CARD_JSON -> ResultLanguage.JSON
         CARD_XML -> ResultLanguage.XML
         CARD_HTML_SOURCE -> ResultLanguage.HTML
+        CARD_MARKDOWN -> ResultLanguage.MARKDOWN
         CARD_YAML -> ResultLanguage.YAML
         CARD_PROPERTIES -> ResultLanguage.PROPERTIES
         CARD_JAVA -> ResultLanguage.JAVA
@@ -3933,6 +4092,7 @@ internal class DebugResultView(
         jsonField -> ResultLanguage.JSON
         xmlField -> ResultLanguage.XML
         htmlField -> ResultLanguage.HTML
+        markdownField -> ResultLanguage.MARKDOWN
         yamlField -> ResultLanguage.YAML
         propertiesField -> ResultLanguage.PROPERTIES
         javaField -> ResultLanguage.JAVA
@@ -4032,6 +4192,7 @@ internal class DebugResultView(
             DebugTextFormat.JSON -> ResultLanguage.JSON
             DebugTextFormat.XML -> ResultLanguage.XML
             DebugTextFormat.HTML -> ResultLanguage.HTML
+            DebugTextFormat.MARKDOWN -> ResultLanguage.MARKDOWN
             DebugTextFormat.YAML -> ResultLanguage.YAML
             DebugTextFormat.PROPERTIES -> ResultLanguage.PROPERTIES
             DebugTextFormat.JAVA -> ResultLanguage.JAVA
@@ -4040,27 +4201,124 @@ internal class DebugResultView(
         }
 
     /**
-     * 切到 HTML 预览。
+     * 记住可预览结果的原始正文（HTML/Markdown）与它的语言。
      *
-     * JCEF 不可用或加载失败时退回系统浏览器：预览卡片不切换，
-     * 源码视图保持不变。
+     * [resetPreference] 表示新结果到达：Markdown 的展示偏好回到默认「预览」；
+     * 手动切换数据类型时传 false，保留用户刚做的选择。
+     */
+    private fun updatePreviewSource(
+        body: String,
+        language: ResultLanguage,
+        resetPreference: Boolean = false
+    ) {
+        val previewable = language == ResultLanguage.HTML || language == ResultLanguage.MARKDOWN
+        previewLanguage = if (previewable) language else null
+        htmlSource = body.takeIf { previewable }
+        if (resetPreference) {
+            markdownPreview = true
+        }
+        // 正文已变（新结果/切换语言）：上一份渲染结果作废，回到未渲染
+        setPreviewRenderState(PreviewRenderState.NOT_RENDERED)
+    }
+
+    /** 预览卡片要加载的页面：HTML 正文直接使用，Markdown 正文渲染成内置面板的片段。 */
+    private fun previewHtmlOf(source: String): String? = when (previewLanguage) {
+        ResultLanguage.HTML -> source
+        ResultLanguage.MARKDOWN ->
+            MarkdownPreview.toPreviewBody(project, source, markdownPreviewFile(source), htmlBaseUrl)
+        else -> null
+    }
+
+    /**
+     * 取（并按需刷新）Markdown 正文的虚拟文件。
+     *
+     * 宿主面板创建时就把文档基准固定了，正文替换只能更新同一个文件的内容；
+     * 换新实例会让宿主继续按旧文件解析，相对资源就对不上。
+     */
+    private fun markdownPreviewFile(source: String): LightVirtualFile {
+        val file = markdownFile ?: LightVirtualFile(MARKDOWN_FILE_NAME, source).also {
+            markdownFile = it
+            markdownFileText = source
+        }
+        if (markdownFileText != source) {
+            // 写入失败不影响基准，最多是内容滞后，仍返回同一个文件
+            runCatching { file.setContent(file, source, true) }
+                .onSuccess { markdownFileText = source }
+        }
+        return file
+    }
+
+    /** 当前预览语言需要的宿主。 */
+    private fun ensurePreviewHost(): Any? =
+        if (previewLanguage == ResultLanguage.MARKDOWN) ensureMarkdownPanel() else ensureHtmlBrowser()
+
+    /** 把页面交给当前宿主：Markdown 交给内置面板，HTML 交给 JCEF 并带上请求基准地址。 */
+    private fun loadPreview(host: Any, html: String): Boolean = when (host) {
+        markdownPanel -> MarkdownPreviewPanelBridge.load(host, html, markdownFile)
+        else -> HtmlPreviewBridge.load(
+            host,
+            html,
+            htmlBaseUrl?.takeIf { it.isNotBlank() } ?: "about:blank"
+        )
+    }
+
+    /**
+     * 结果上屏时静默切到预览卡片（Markdown 的默认展示）。
+     *
+     * 与工具栏按钮不同，这里不退回系统浏览器：自动切换发生在结果到达时，
+     * JCEF 不可用时留在源码视图比拉起外部浏览器更合适。
+     */
+    private fun showPreviewSilently(): Boolean {
+        val source = htmlSource ?: return false
+        val html = previewHtmlOf(source) ?: return false
+        val host = ensurePreviewHost()
+        if (host == null) {
+            setPreviewRenderState(PreviewRenderState.FAILURE)
+            return false
+        }
+        if (!loadPreview(host, html)) {
+            setPreviewRenderState(PreviewRenderState.FAILURE)
+            return false
+        }
+        currentCard = CARD_HTML
+        (cards.layout as CardLayout).show(cards, CARD_HTML)
+        beginPreviewRender()
+        return true
+    }
+
+    /**
+     * 切到预览卡片。
+     *
+     * HTML 在 JCEF 不可用或加载失败时退回系统浏览器；Markdown 不退回：
+     * 渲染产出的是交给内置面板的片段，脱离内置样式表后没有可读版式，
+     * 留在源码视图更合适。两种情况下预览卡片都不切换。
      */
     private fun showHtmlPreview() {
-        val html = htmlSource ?: return
-        val browser = ensureHtmlBrowser()
-        if (browser == null) {
-            openInBrowser(html)
+        val source = htmlSource ?: return
+        val html = previewHtmlOf(source) ?: return
+        val fallbackToBrowser = previewLanguage != ResultLanguage.MARKDOWN
+        val host = ensurePreviewHost()
+        if (host == null) {
+            // Markdown 无兜底：内置面板不可用即渲染失败；HTML 退回系统浏览器，不算失败
+            if (fallbackToBrowser) {
+                openInBrowser(html)
+            } else {
+                setPreviewRenderState(PreviewRenderState.FAILURE)
+            }
             toolbar.updateActionsAsync()
             return
         }
-        val baseUrl = htmlBaseUrl?.takeIf { it.isNotBlank() } ?: "about:blank"
-        if (!HtmlPreviewBridge.load(browser, html, baseUrl)) {
-            openInBrowser(html)
+        if (!loadPreview(host, html)) {
+            setPreviewRenderState(PreviewRenderState.FAILURE)
+            if (fallbackToBrowser) {
+                openInBrowser(html)
+            }
             toolbar.updateActionsAsync()
             return
         }
         currentCard = CARD_HTML
         (cards.layout as CardLayout).show(cards, CARD_HTML)
+        beginPreviewRender()
         toolbar.updateActionsAsync()
     }
 
@@ -4068,7 +4326,23 @@ internal class DebugResultView(
     private fun showSource() {
         currentCard = sourceCard
         (cards.layout as CardLayout).show(cards, sourceCard)
-        toolbar.updateActionsAsync()
+        setPreviewRenderState(PreviewRenderState.NOT_RENDERED)
+    }
+
+    /**
+     * 预览开关的实际动作。
+     *
+     * Markdown 下还要记住展示偏好：后续的正文替换（单行、表格回退）沿用它。
+     */
+    private fun setPreviewShown(state: Boolean) {
+        if (displayLanguage == ResultLanguage.MARKDOWN) {
+            markdownPreview = state
+        }
+        if (state) {
+            showHtmlPreview()
+        } else {
+            showSource()
+        }
     }
 
     /**
@@ -4197,10 +4471,129 @@ internal class DebugResultView(
         val browser = HtmlPreviewBridge.create() ?: return null
         val component = HtmlPreviewBridge.component(browser) ?: return null
         htmlBrowser = browser
-        htmlPanel.add(component, BorderLayout.CENTER)
-        htmlPanel.revalidate()
-        htmlPanel.repaint()
+        HtmlPreviewBridge.attachLoadListener(
+            browser,
+            onLoading = {
+                runOnEdt {
+                    if (currentCard == CARD_HTML) {
+                        setPreviewRenderState(PreviewRenderState.RENDERING, PREVIEW_RENDER_BACKSTOP_MS)
+                    }
+                }
+            },
+            onLoaded = {
+                runOnEdt {
+                    if (currentCard == CARD_HTML && previewRenderState == PreviewRenderState.RENDERING) {
+                        setPreviewRenderState(PreviewRenderState.SUCCESS)
+                    }
+                }
+            },
+            onError = {
+                runOnEdt {
+                    if (currentCard == CARD_HTML) {
+                        setPreviewRenderState(PreviewRenderState.FAILURE)
+                    }
+                }
+            }
+        )
+        previewHost.add(component, HOST_JCEF)
+        showPreviewHost(HOST_JCEF)
         return browser
+    }
+
+    /**
+     * 首次预览 Markdown 时才创建内置面板。
+     *
+     * 该面板就是 IDE 自带 Markdown 预览用的宿主，样式表、脚本与剪贴板桥
+     * 都由插件提供；正文的虚拟文件先由 [previewHtmlOf] 建好，作为宿主的文档基准。
+     * 插件被禁用或 JCEF 不可用时返回 null。
+     */
+    private fun ensureMarkdownPanel(): Any? {
+        markdownPanel?.let { return it }
+        val file = markdownFile ?: return null
+        val panel = MarkdownPreviewPanelBridge.create(project, file) ?: return null
+        val component = MarkdownPreviewPanelBridge.component(panel) ?: return null
+        markdownPanel = panel
+        previewHost.add(component, HOST_MARKDOWN)
+        showPreviewHost(HOST_MARKDOWN)
+        return panel
+    }
+
+    /** 切到指定预览宿主并重新布局，两个宿主只创建一个可见。 */
+    private fun showPreviewHost(name: String) {
+        (previewHost.layout as CardLayout).show(previewHost, name)
+        previewHost.revalidate()
+        previewHost.repaint()
+    }
+
+    /**
+     * 预览内容已交给宿主：进入渲染中，遮罩盖住空白页直到渲染完成。
+     *
+     * HTML 由 JCEF 加载回调精确收尾，兜底计时器只是防卡；Markdown 内置面板
+     * 没有渲染回调，只能靠较短的兜底计时器在页面大致绘制后收起遮罩。
+     */
+    private fun beginPreviewRender() {
+        val backstop = if (previewLanguage == ResultLanguage.MARKDOWN) {
+            MARKDOWN_RENDER_SETTLE_MS
+        } else {
+            PREVIEW_RENDER_BACKSTOP_MS
+        }
+        setPreviewRenderState(PreviewRenderState.RENDERING, backstop)
+    }
+
+    /**
+     * 更新预览渲染状态：切换遮罩动画、启停兜底计时器，并刷新工具栏图标。
+     *
+     * 进入 RENDERING 时显示遮罩并旋转动画；其余状态隐藏遮罩、停表。
+     * [backstopMillis] 仅在进入 RENDERING 时生效：宿主未在时限内回调渲染完成，
+     * 就按成功收尾，避免动画卡在空白上。
+     */
+    private fun setPreviewRenderState(state: PreviewRenderState, backstopMillis: Int = 0) {
+        cancelPreviewRenderTimer()
+        previewRenderState = state
+        when (state) {
+            PreviewRenderState.RENDERING -> {
+                previewProcessIcon.resume()
+                previewOverlay.isVisible = true
+                if (backstopMillis > 0) {
+                    previewRenderTimer = Timer(backstopMillis) {
+                        previewRenderTimer = null
+                        if (!disposed && previewRenderState == PreviewRenderState.RENDERING) {
+                            setPreviewRenderState(PreviewRenderState.SUCCESS)
+                        }
+                    }.apply {
+                        isRepeats = false
+                        start()
+                    }
+                }
+            }
+            else -> {
+                previewProcessIcon.suspend()
+                previewOverlay.isVisible = false
+            }
+        }
+        toolbar.updateActionsAsync()
+    }
+
+    /** 停掉并清空渲染兜底计时器。 */
+    private fun cancelPreviewRenderTimer() {
+        previewRenderTimer?.stop()
+        previewRenderTimer = null
+    }
+
+    /** 把 JCEF 线程回调切回 EDT 执行；视图已释放时丢弃。 */
+    private fun runOnEdt(action: () -> Unit) {
+        val app = ApplicationManager.getApplication()
+        if (app.isDispatchThread) {
+            if (!disposed) {
+                action()
+            }
+        } else {
+            app.invokeLater {
+                if (!disposed && !project.isDisposed) {
+                    action()
+                }
+            }
+        }
     }
 
     /** JCEF 不可用时的兜底：写临时文件并用系统浏览器打开。 */
@@ -4370,6 +4763,7 @@ internal class DebugResultView(
         ResultLanguage.JSON -> JSON_KIND
         ResultLanguage.XML -> XML_KIND
         ResultLanguage.HTML -> HTML_KIND
+        ResultLanguage.MARKDOWN -> MARKDOWN_KIND
         ResultLanguage.YAML -> YAML_KIND
         ResultLanguage.PROPERTIES -> PROPERTIES_KIND
         ResultLanguage.JAVA -> JAVA_KIND
@@ -4447,6 +4841,7 @@ internal class DebugResultView(
         ResultLanguage.XML, ResultLanguage.HTML -> xmlFoldRanges(document)
         ResultLanguage.JAVA -> genericFoldRanges(document, javaFoldingBuilder)
         ResultLanguage.YAML -> genericFoldRanges(document, yamlFoldingBuilder)
+        ResultLanguage.MARKDOWN -> genericFoldRanges(document, markdownFoldingBuilder)
         ResultLanguage.PROPERTIES -> emptyList()
         ResultLanguage.SQL -> genericFoldRanges(document, sqlFoldingBuilder)
         ResultLanguage.TEXT -> emptyList()
@@ -4563,7 +4958,10 @@ internal class DebugResultView(
 
     /** 编辑器所属的源码字段；HTML 预览等非编辑器卡片返回 null。 */
     private fun fieldOfEditor(editor: Editor): EditorTextField? =
-        listOf(jsonField, xmlField, htmlField, yamlField, propertiesField, javaField, sqlField, plainField)
+        listOf(
+            jsonField, xmlField, htmlField, markdownField, yamlField,
+            propertiesField, javaField, sqlField, plainField
+        )
             .firstOrNull { it.getEditor(false) === editor }
 
     /** 数据格式对应的行尾注释语法；纯文本/代码类语言不提供注释。 */
@@ -4652,6 +5050,8 @@ internal class DebugResultView(
         ResultLanguage.YAML -> !isPlainTextFileType(yamlFileType)
         ResultLanguage.PROPERTIES -> !isPlainTextFileType(propertiesFileType)
         ResultLanguage.SQL -> !isPlainTextFileType(sqlFileType)
+        // Markdown 重排会改动正文语义，不提供格式化
+        ResultLanguage.MARKDOWN -> false
         ResultLanguage.TEXT -> false
     }
 
@@ -4669,6 +5069,7 @@ internal class DebugResultView(
         ResultLanguage.PROPERTIES -> "Reformat the Properties result using the IDE code style"
         ResultLanguage.JAVA -> "Reformat the Java result using the IDE code style"
         ResultLanguage.SQL -> "Reformat the SQL result using the IDE code style"
+        ResultLanguage.MARKDOWN -> "Markdown keeps the body as written"
         ResultLanguage.TEXT -> "Reformat the result"
     }
 
@@ -4687,7 +5088,7 @@ internal class DebugResultView(
             ResultLanguage.PROPERTIES -> formatWithPlatform(propertiesPsiFile)
             ResultLanguage.JAVA -> formatWithPlatform(javaPsiFile)
             ResultLanguage.SQL -> formatWithPlatform(sqlPsiFile)
-            ResultLanguage.TEXT -> Unit
+            ResultLanguage.MARKDOWN, ResultLanguage.TEXT -> Unit
         }
     }
 
@@ -4735,7 +5136,7 @@ internal class DebugResultView(
         rawDisplay = false
         when (language) {
             ResultLanguage.JSON -> originalJsonBody = formatted
-            ResultLanguage.HTML -> htmlSource = formatted
+            ResultLanguage.HTML, ResultLanguage.MARKDOWN -> htmlSource = formatted
             else -> Unit
         }
         updateJsonDocumentation()
@@ -4760,6 +5161,7 @@ internal class DebugResultView(
         ResultLanguage.JSON -> jsonField
         ResultLanguage.XML -> xmlField
         ResultLanguage.HTML -> htmlField
+        ResultLanguage.MARKDOWN -> markdownField
         ResultLanguage.YAML -> yamlField
         ResultLanguage.PROPERTIES -> propertiesField
         ResultLanguage.JAVA -> javaField
@@ -4772,6 +5174,7 @@ internal class DebugResultView(
         ResultLanguage.JSON -> jsonPsiFile
         ResultLanguage.XML -> xmlPsiFile
         ResultLanguage.HTML -> htmlPsiFile
+        ResultLanguage.MARKDOWN -> markdownPsiFile
         ResultLanguage.YAML -> yamlPsiFile
         ResultLanguage.PROPERTIES -> propertiesPsiFile
         ResultLanguage.JAVA -> javaPsiFile
@@ -4846,7 +5249,7 @@ internal class DebugResultView(
 
     private fun setWrapLines(value: Boolean) {
         wrapLines = value
-        for (field in listOf(jsonField, xmlField, htmlField, propertiesField, plainField)) {
+        for (field in listOf(jsonField, xmlField, htmlField, markdownField, propertiesField, plainField)) {
             field.getEditor(false)?.settings?.isUseSoftWraps = value
         }
         toolbar.updateActionsAsync()
@@ -4870,9 +5273,16 @@ internal class DebugResultView(
         disposed = true
         hideBundlePopup()
         loadingSpinner.stop()
+        cancelPreviewRenderTimer()
+        previewProcessIcon.suspend()
+        previewProcessIcon.dispose()
         jsonField.getEditor(false)?.let(JsonPropertyKeyHighlighter::clear)
         htmlBrowser?.let { HtmlPreviewBridge.dispose(it) }
         htmlBrowser = null
+        markdownPanel?.let { MarkdownPreviewPanelBridge.dispose(it) }
+        markdownPanel = null
+        markdownFile = null
+        markdownFileText = null
         Disposer.dispose(disposable)
     }
 
@@ -5144,8 +5554,30 @@ internal class DebugResultView(
     /** 当前结果是否识别为 HTML：决定预览按钮是否可用。 */
     internal fun htmlPreviewAvailableForTest(): Boolean = htmlSource != null
 
-    /** 当前正文是否处于 HTML 预览卡片。 */
+    /** 当前正文是否处于预览卡片（HTML 源码或 Markdown 渲染页）。 */
     internal fun htmlPreviewShownForTest(): Boolean = currentCard == CARD_HTML
+
+    /** 当前结果是否被识别为 Markdown。 */
+    internal fun markdownModeForTest(): Boolean = displayLanguage == ResultLanguage.MARKDOWN
+
+    /** 当前是否停在 Markdown 源码编辑器（而不是预览卡片）。 */
+    internal fun markdownSourceModeForTest(): Boolean = currentCard == CARD_MARKDOWN
+
+    /** Markdown 的默认预览偏好是否开启。 */
+    internal fun markdownPreviewEnabledForTest(): Boolean = markdownPreview
+
+    /** 模拟点击工具栏的预览开关。 */
+    internal fun togglePreviewForTest(state: Boolean) = setPreviewShown(state)
+
+    /** 当前预览渲染状态；驱动遮罩动画与工具栏图标角标。 */
+    internal fun previewRenderStateForTest(): PreviewRenderState = previewRenderState
+
+    /** 渲染中遮罩是否可见。 */
+    internal fun previewOverlayVisibleForTest(): Boolean = previewOverlay.isVisible
+
+    /** 直接切换预览渲染状态：不依赖 JCEF，验证遮罩显隐与状态联动。 */
+    internal fun forcePreviewRenderStateForTest(state: PreviewRenderState) =
+        setPreviewRenderState(state, if (state == PreviewRenderState.RENDERING) 60_000 else 0)
 
     internal fun lineNumbersShownForTest(): Boolean =
         cardField(currentCard)?.getEditor(true)?.settings?.isLineNumbersShown ?: false
@@ -5685,6 +6117,7 @@ internal class DebugResultView(
         JSON("Json"),
         XML("Xml"),
         HTML("Html"),
+        MARKDOWN("Markdown"),
         YAML("Yaml"),
         PROPERTIES("Properties"),
         JAVA("Java"),
@@ -5719,8 +6152,86 @@ internal class DebugResultView(
             (browser as JBCefBrowser).loadHTML(html, baseUrl)
         }.isSuccess
 
+        /**
+         * 给 JCEF 浏览器挂主框架渲染回调：开始 / 结束 / 出错时通知视图。
+         *
+         * 回调在 JCEF 线程触发，由调用方切回 EDT。只在浏览器首次创建后挂一次；
+         * `loadHTML` 内部走真实导航（loadURL），因此能收到完整的加载事件。
+         */
+        fun attachLoadListener(
+            browser: Any,
+            onLoading: () -> Unit,
+            onLoaded: () -> Unit,
+            onError: () -> Unit
+        ) {
+            runCatching {
+                val jb = browser as? JBCefBrowser ?: return
+                val handler = object : CefLoadHandlerAdapter() {
+                    override fun onLoadStart(
+                        cefBrowser: CefBrowser,
+                        frame: CefFrame,
+                        transitionType: CefRequest.TransitionType
+                    ) {
+                        if (frame.isMain) onLoading()
+                    }
+
+                    override fun onLoadEnd(cefBrowser: CefBrowser, frame: CefFrame, statusCode: Int) {
+                        if (frame.isMain) onLoaded()
+                    }
+
+                    override fun onLoadError(
+                        cefBrowser: CefBrowser,
+                        frame: CefFrame,
+                        errorCode: CefLoadHandler.ErrorCode,
+                        errorText: String,
+                        errorURL: String
+                    ) {
+                        if (frame.isMain && errorCode != CefLoadHandler.ErrorCode.ERR_ABORTED) onError()
+                    }
+                }
+                jb.getJBCefClient().addLoadHandler(handler, jb.getCefBrowser())
+            }
+        }
+
         fun dispose(browser: Any) {
             runCatching { (browser as? JBCefBrowser)?.dispose() }
+        }
+    }
+
+    /**
+     * 内置 Markdown 预览宿主桥：只在真正预览时才加载 Markdown 插件的类。
+     *
+     * 预览宿主就是 IDE 自带 Markdown 预览用的那个面板：页面骨架、内置样式表、
+     * `copy-button.js` 与 BrowserPipe 剪贴板桥都由它提供，插件侧不需要再写一套。
+     * 类引用集中在本对象里，插件被禁用时只在调用时抛错并被 [runCatching] 吞掉，
+     * 不会拖垮结果面板的类加载。
+     */
+    private object MarkdownPreviewPanelBridge {
+        /** 取插件注册的宿主（JCEF 可用时即 JCEF 面板）。 */
+        fun create(project: Project, file: VirtualFile): Any? {
+            val provider = runCatching {
+                MarkdownHtmlPanelProvider.getAvailableProviders().firstOrNull()
+            }.getOrNull() ?: return null
+            // 带正文的重载要求两个参数非空，JCEF 不可用时抛异常；
+            // 退到无参重载至少还能拿到一个能解析绝对资源的宿主
+            return runCatching { provider.createHtmlPanel(project, file) }.getOrNull()
+                ?: runCatching { provider.createHtmlPanel() }.getOrNull()
+        }
+
+        fun component(panel: Any): JComponent? = (panel as? MarkdownHtmlPanel)?.component
+
+        /**
+         * 第二个参数是源码光标偏移（结果面板没有对应的编辑器，固定传 0），
+         * 第三个是文档基准，与创建宿主时传的是同一个虚拟文件。
+         */
+        fun load(panel: Any, html: String, file: VirtualFile?): Boolean = runCatching {
+            val markdown = panel as MarkdownHtmlPanel
+            if (file != null) markdown.setHtml(html, 0, file) else markdown.setHtml(html, 0)
+            true
+        }.isSuccess
+
+        fun dispose(panel: Any) {
+            runCatching { (panel as? MarkdownHtmlPanel)?.dispose() }
         }
     }
 
@@ -5732,12 +6243,23 @@ internal class DebugResultView(
         private const val CARD_PROPERTIES = "properties"
         private const val CARD_JAVA = "java"
         private const val CARD_SQL = "sql"
+        private const val CARD_MARKDOWN = "markdown"
         private const val CARD_PLAIN = "plain"
         private const val CARD_HTML = "html"
         private const val CARD_TABLE = "table"
         private const val CARD_BINARY = "binary"
         private const val CARD_IMAGE = "image"
         private const val CARD_LOADING = "loading"
+
+        /** 预览卡片里的两个宿主：自建 JCEF 与内置 Markdown 面板。 */
+        private const val HOST_JCEF = "jcef"
+        private const val HOST_MARKDOWN = "markdown"
+
+        /** HTML 渲染兜底时长：JCEF 未回调渲染完成时按成功收尾（毫秒）。 */
+        private const val PREVIEW_RENDER_BACKSTOP_MS = 4000
+
+        /** Markdown 内置面板无渲染回调，遮罩停留该时长后按成功收尾（毫秒）。 */
+        private const val MARKDOWN_RENDER_SETTLE_MS = 900
         private const val JSON_FILE_NAME = "lucky-result.json"
         private const val XML_FILE_NAME = "lucky-result.xml"
         private const val HTML_FILE_NAME = "lucky-result.html"
@@ -5745,6 +6267,7 @@ internal class DebugResultView(
         private const val PROPERTIES_FILE_NAME = "lucky-result.properties"
         private const val JAVA_FILE_NAME = "lucky-result.java"
         private const val SQL_FILE_NAME = "lucky-result.sql"
+        private const val MARKDOWN_FILE_NAME = "lucky-result.md"
         private const val ERROR_BADGE_TEXT = "ERROR"
         private const val SUCCESS_BADGE_TEXT = "SUCCESS"
         private const val JSON_BADGE_TEXT = "Json"
@@ -5755,6 +6278,7 @@ internal class DebugResultView(
         private const val PROPERTIES_BADGE_TEXT = "Properties"
         private const val JAVA_BADGE_TEXT = "Java"
         private const val SQL_BADGE_TEXT = "Sql"
+        private const val MARKDOWN_BADGE_TEXT = "Markdown"
 
         /** 自动识别中纯文本的 kind 名。 */
         private const val KIND_TEXT = "text"
@@ -5803,6 +6327,7 @@ internal class DebugResultView(
             "tiff" to setOf("tif"),
             "html" to setOf("htm", "xhtml"),
             "yaml" to setOf("yml"),
+            "md" to setOf("markdown", "mkd", "mdown"),
             "properties" to setOf("props", "ini", "cfg", "conf"),
             "xml" to setOf("xsd", "xsl", "xslt", "rss", "plist", "svg", "xhtml"),
             "gz" to setOf("tgz", "svgz"),
@@ -5896,6 +6421,7 @@ internal class DebugResultView(
         private val PROPERTIES_KIND_COLOR = JBColor(Color(0x5E7A4A), Color(0x9DBB8A))
         private val JAVA_KIND_COLOR = JBColor(Color(0xB0701C), Color(0xD0A15E))
         private val SQL_KIND_COLOR = JBColor(Color(0x2A7E3B), Color(0x5FA36D))
+        private val MARKDOWN_KIND_COLOR = JBColor(Color(0x2B7FD4), Color(0x7FB4F0))
         private val TEXT_KIND_COLOR = JBColor(Color(0x6C707E), Color(0xCED0D6))
         private val NEUTRAL_KIND_COLOR = TEXT_KIND_COLOR
         private val TEXT_KIND = KindVisual(TXT_BADGE_TEXT, TEXT_KIND_COLOR, kindIcon("txt"))
@@ -5907,6 +6433,8 @@ internal class DebugResultView(
             KindVisual(PROPERTIES_BADGE_TEXT, PROPERTIES_KIND_COLOR, kindIcon("properties"))
         private val JAVA_KIND = KindVisual(JAVA_BADGE_TEXT, JAVA_KIND_COLOR, kindIcon("java"))
         private val SQL_KIND = KindVisual(SQL_BADGE_TEXT, SQL_KIND_COLOR, kindIcon("sql"))
+        private val MARKDOWN_KIND =
+            KindVisual(MARKDOWN_BADGE_TEXT, MARKDOWN_KIND_COLOR, kindIcon("md"))
 
         /** 类型的平台文件类型图标：按扩展名取，缺失时回退纯文本图标。 */
         private fun kindIcon(extension: String): Icon =
@@ -6015,6 +6543,68 @@ private class DisabledIcon(private val delegate: Icon) : Icon {
         } finally {
             g2.dispose()
         }
+    }
+}
+
+/**
+ * 预览渲染状态：驱动预览卡片的渲染遮罩动画与工具栏预览图标的状态角标。
+ *
+ * 未渲染是默认值；交给宿主后进入渲染中；宿主回调渲染完成或超时后成功；
+ * JCEF 报加载错误或宿主不可用时失败。
+ */
+internal enum class PreviewRenderState {
+    NOT_RENDERED,
+    RENDERING,
+    SUCCESS,
+    FAILURE
+}
+
+/**
+ * 预览开关图标：在平台基础图标右下角叠加渲染状态角标。
+ *
+ * 未渲染时保持原图标；渲染中用琥珀色、成功用绿色、失败用红色小圆点区分，
+ * 与导航栏项目图标的状态方块约定一致。角标外圈用主题底色描边，
+ * 深浅主题与图标自身配色上都能看清。
+ */
+private class PreviewStateIcon(
+    private val base: Icon,
+    private val state: PreviewRenderState
+) : Icon {
+    override fun getIconWidth(): Int = base.iconWidth
+
+    override fun getIconHeight(): Int = base.iconHeight
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        base.paintIcon(c, g, x, y)
+        val dot = dotColor() ?: return
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            val d = JBUI.scale(DOT_SIZE)
+            val ring = JBUI.scale(1)
+            val dx = x + base.iconWidth - d - ring
+            val dy = y + base.iconHeight - d - ring
+            g2.color = JBColor.PanelBackground
+            g2.fillOval(dx - ring, dy - ring, d + ring * 2, d + ring * 2)
+            g2.color = dot
+            g2.fillOval(dx, dy, d, d)
+        } finally {
+            g2.dispose()
+        }
+    }
+
+    private fun dotColor(): Color? = when (state) {
+        PreviewRenderState.NOT_RENDERED -> null
+        PreviewRenderState.RENDERING -> RENDERING_COLOR
+        PreviewRenderState.SUCCESS -> SUCCESS_COLOR
+        PreviewRenderState.FAILURE -> FAILURE_COLOR
+    }
+
+    private companion object {
+        private const val DOT_SIZE = 7
+        private val RENDERING_COLOR = JBColor(Color(0xB25E00), Color(0xFFB74D))
+        private val SUCCESS_COLOR = JBColor(Color(0x1E8E3E), Color(0x81C995))
+        private val FAILURE_COLOR = JBColor(Color(0xC0392B), Color(0xF28B82))
     }
 }
 

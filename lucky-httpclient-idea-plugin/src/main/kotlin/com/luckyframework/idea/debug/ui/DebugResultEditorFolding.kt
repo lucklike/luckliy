@@ -16,7 +16,7 @@ import com.luckyframework.idea.debug.DebugRenderLimits
  * 只读结果编辑器（Result 页与历史详情）的折叠区域安装。
  *
  * 折叠范围完全交给平台 folding builder：JSON/XML 直接引用平台实现，
- * Java/YAML/SQL 通过反射加载（插件缺失时退回无折叠）。安装前先把文档
+ * Java/YAML/SQL/Markdown 通过反射加载（插件缺失时退回无折叠）。安装前先把文档
  * 提交到 PSI；提交在 EDT 上需要写安全环境，因此包在写操作中。
  */
 internal object DebugResultEditorFolding {
@@ -37,6 +37,11 @@ internal object DebugResultEditorFolding {
         "com.intellij.sql.editor.SqlFoldingBuilder",
         "com.intellij.sql.folding.SqlFoldingBuilder",
         "com.intellij.database.sql.SqlFoldingBuilder"
+    )
+
+    private val markdownFoldingBuilder = reflectiveFoldingBuilder(
+        "org.intellij.plugins.markdown.folding.MarkdownFoldingBuilder",
+        "org.intellij.plugins.markdown.lang.MarkdownFoldingBuilder"
     )
 
     fun install(editor: Editor, project: Project, language: DebugTextFormat) {
@@ -79,6 +84,7 @@ internal object DebugResultEditorFolding {
         DebugTextFormat.JAVA -> genericFoldRanges(project, document, javaFoldingBuilder)
         DebugTextFormat.YAML -> genericFoldRanges(project, document, yamlFoldingBuilder)
         DebugTextFormat.SQL -> genericFoldRanges(project, document, sqlFoldingBuilder)
+        DebugTextFormat.MARKDOWN -> genericFoldRanges(project, document, markdownFoldingBuilder)
         DebugTextFormat.PROPERTIES, DebugTextFormat.TEXT -> emptyList()
     }
 

@@ -54,6 +54,9 @@ dependencies {
         bundledPlugin("com.intellij.properties")
         // YAML 支持为可选能力：仅在安装了 YAML 插件时加载配置侧扩展
         bundledPlugin("org.jetbrains.plugins.yaml")
+        // Markdown 预览直接跑在内置的 MarkdownHtmlPanel 上（样式、脚本、剪贴板
+        // 桥全部由 Markdown 插件提供），因此是硬依赖而非可选能力
+        bundledPlugin("org.intellij.plugins.markdown")
         testFramework(TestFrameworkType.Platform)
         testFramework(TestFrameworkType.Plugin.Java)
     }
@@ -61,6 +64,8 @@ dependencies {
     // 帮助文档用 Markdown 编写，由 CommonMark 引擎渲染成 HTML；
     // 纯 Java 实现、无传递依赖，随插件一起打包
     implementation("org.commonmark:commonmark:0.22.0")
+    // Result 的 Markdown 预览要渲染表格（AI 回答里很常见），核心包不含 GFM 表格
+    implementation("org.commonmark:commonmark-ext-gfm-tables:0.22.0")
     // 仅测试用：验证受控求值对真实 spring-expression 的反射调用。
     // 插件产物不打包 Spring，运行期从用户项目 classpath 加载。
     testImplementation("org.springframework:spring-expression:6.2.7")
