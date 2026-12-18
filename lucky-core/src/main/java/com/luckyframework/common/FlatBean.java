@@ -18,7 +18,6 @@ import java.util.Properties;
  * @version 1.0.0
  * @date 2025/11/27 01:18
  */
-@SuppressWarnings("unchecked")
 public class FlatBean<T> implements ExpressionBean<T> {
     // 空实例
     public static final FlatBean<?> NULL = new FlatBean<>(null);
@@ -130,35 +129,37 @@ public class FlatBean<T> implements ExpressionBean<T> {
     //                            Try Get
     //------------------------------------------------------------------------
 
-    public TryValue<?> tryGet(String key) {
+    public Outcome<?> tryGet(String key) {
         return ObjectUtils.tryGet(bean, key);
     }
 
-    public <V> TryValue<V> tryGet(String key, Type type) {
-        TryValue<?> tryValue = tryGet(key);
-        if (tryValue.isExist()) {
-            return TryValue.of(true, ConversionUtils.conversion(tryValue.getValue(), type));
+    public <V> Outcome<V> tryGet(String key, Type type) {
+        Outcome<?> outcome = tryGet(key);
+        //未命中时原样传播原因，不再做转换
+        if (outcome.isNotFound()) {
+            return Outcome.fail(outcome.getThrowable());
         }
-        return (TryValue<V>) tryValue;
+        //转换失败同样收进失败态，保证tryGet名实相符不再向外抛异常
+        return Outcome.of(() -> ConversionUtils.<V>conversion(outcome.getResult(), type));
     }
 
-    public <V> TryValue<V> tryGet(String key, ResolvableType type) {
+    public <V> Outcome<V> tryGet(String key, ResolvableType type) {
         return tryGet(key, type.getType());
     }
 
-    public <V> TryValue<V> tryGet(String key, SerializationTypeToken<V> typeToken) {
+    public <V> Outcome<V> tryGet(String key, SerializationTypeToken<V> typeToken) {
         return tryGet(key, typeToken.getType());
     }
 
-    public <V> TryValue<V> tryGet(String key, Class<V> clazz) {
+    public <V> Outcome<V> tryGet(String key, Class<V> clazz) {
         return tryGet(key, (Type) clazz);
     }
 
-    public <E> TryValue<List<E>> tryGetList(String key, Class<E> elementClass) {
+    public <E> Outcome<List<E>> tryGetList(String key, Class<E> elementClass) {
         return tryGet(key, ResolvableType.forClassWithGenerics(List.class, elementClass));
     }
 
-    public TryValue<List<Object>> tryGetList(String key) {
+    public Outcome<List<Object>> tryGetList(String key) {
         return tryGetList(key, Object.class);
     }
 
@@ -166,39 +167,39 @@ public class FlatBean<T> implements ExpressionBean<T> {
     //                       Basic Types Try Get
     //------------------------------------------------------------------------
 
-    public TryValue<String> tryGetString(String key) {
+    public Outcome<String> tryGetString(String key) {
         return tryGet(key, String.class);
     }
 
-    public TryValue<Integer> tryGetInt(String key) {
+    public Outcome<Integer> tryGetInt(String key) {
         return tryGet(key, Integer.class);
     }
 
-    public TryValue<Long> tryGetLong(String key) {
+    public Outcome<Long> tryGetLong(String key) {
         return tryGet(key, Long.class);
     }
 
-    public TryValue<Double> tryGetDouble(String key) {
+    public Outcome<Double> tryGetDouble(String key) {
         return tryGet(key, Double.class);
     }
 
-    public TryValue<Boolean> tryGetBoolean(String key) {
+    public Outcome<Boolean> tryGetBoolean(String key) {
         return tryGet(key, Boolean.class);
     }
 
-    public TryValue<Float> tryGetFloat(String key) {
+    public Outcome<Float> tryGetFloat(String key) {
         return tryGet(key, Float.class);
     }
 
-    public TryValue<Short> tryGetShort(String key) {
+    public Outcome<Short> tryGetShort(String key) {
         return tryGet(key, Short.class);
     }
 
-    public TryValue<Byte> tryGetByte(String key) {
+    public Outcome<Byte> tryGetByte(String key) {
         return tryGet(key, Byte.class);
     }
 
-    public TryValue<Character> tryGetChar(String key) {
+    public Outcome<Character> tryGetChar(String key) {
         return tryGet(key, Character.class);
     }
 
@@ -206,39 +207,39 @@ public class FlatBean<T> implements ExpressionBean<T> {
     //                      Basic Types Array Try Get
     //------------------------------------------------------------------------
 
-    public TryValue<String[]> tryGetStringArray(String key) {
+    public Outcome<String[]> tryGetStringArray(String key) {
         return tryGet(key, String[].class);
     }
 
-    public TryValue<Integer[]> tryGetIntArray(String key) {
+    public Outcome<Integer[]> tryGetIntArray(String key) {
         return tryGet(key, Integer[].class);
     }
 
-    public TryValue<Long[]> tryGetLongArray(String key) {
+    public Outcome<Long[]> tryGetLongArray(String key) {
         return tryGet(key, Long[].class);
     }
 
-    public TryValue<Double[]> tryGetDoubleArray(String key) {
+    public Outcome<Double[]> tryGetDoubleArray(String key) {
         return tryGet(key, Double[].class);
     }
 
-    public TryValue<Boolean[]> tryGetBooleanArray(String key) {
+    public Outcome<Boolean[]> tryGetBooleanArray(String key) {
         return tryGet(key, Boolean[].class);
     }
 
-    public TryValue<Float[]> tryGetFloatArray(String key) {
+    public Outcome<Float[]> tryGetFloatArray(String key) {
         return tryGet(key, Float[].class);
     }
 
-    public TryValue<Short[]> tryGetShortArray(String key) {
+    public Outcome<Short[]> tryGetShortArray(String key) {
         return tryGet(key, Short[].class);
     }
 
-    public TryValue<Byte[]> tryGetByteArray(String key) {
+    public Outcome<Byte[]> tryGetByteArray(String key) {
         return tryGet(key, Byte[].class);
     }
 
-    public TryValue<Character[]> tryGetCharArray(String key) {
+    public Outcome<Character[]> tryGetCharArray(String key) {
         return tryGet(key, Character[].class);
     }
 
@@ -246,39 +247,39 @@ public class FlatBean<T> implements ExpressionBean<T> {
     //                      Basic Types Array Try Get
     //------------------------------------------------------------------------
 
-    public TryValue<List<String>> tryGetStringList(String key) {
+    public Outcome<List<String>> tryGetStringList(String key) {
         return tryGetList(key, String.class);
     }
 
-    public TryValue<List<Integer>> tryGetIntList(String key) {
+    public Outcome<List<Integer>> tryGetIntList(String key) {
         return tryGetList(key, Integer.class);
     }
 
-    public TryValue<List<Long>> tryGetLongList(String key) {
+    public Outcome<List<Long>> tryGetLongList(String key) {
         return tryGetList(key, Long.class);
     }
 
-    public TryValue<List<Double>> tryGetDoubleList(String key) {
+    public Outcome<List<Double>> tryGetDoubleList(String key) {
         return tryGetList(key, Double.class);
     }
 
-    public TryValue<List<Boolean>> tryGetBooleanList(String key) {
+    public Outcome<List<Boolean>> tryGetBooleanList(String key) {
         return tryGetList(key, Boolean.class);
     }
 
-    public TryValue<List<Float>> tryGetFloatList(String key) {
+    public Outcome<List<Float>> tryGetFloatList(String key) {
         return tryGetList(key, Float.class);
     }
 
-    public TryValue<List<Short>> tryGetShortList(String key) {
+    public Outcome<List<Short>> tryGetShortList(String key) {
         return tryGetList(key, Short.class);
     }
 
-    public TryValue<List<Byte>> tryGetByteList(String key) {
+    public Outcome<List<Byte>> tryGetByteList(String key) {
         return tryGetList(key, Byte.class);
     }
 
-    public TryValue<List<Character>> tryGetCharList(String key) {
+    public Outcome<List<Character>> tryGetCharList(String key) {
         return tryGetList(key, Character.class);
     }
 

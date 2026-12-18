@@ -79,17 +79,19 @@ public class ObjectUtils {
     }
 
     /**
-     * 尝试使用取值表达式对象中获取值，返回{@link TryValue}对象
+     * 尝试使用取值表达式对象中获取值，返回{@link Outcome}对象
+     * <p>
+     * 未命中时不再丢弃异常，而是把原因（哪一段Key取不到）通过{@link Outcome#fail(Throwable)}带回给调用方。
      *
      * @param obj    原对象
      * @param keyExp 取值表达式
      * @return 值对象
      */
-    public static TryValue<?> tryGet(@NonNull Object obj, @NonNull String keyExp) {
+    public static Outcome<?> tryGet(@NonNull Object obj, @NonNull String keyExp) {
         try {
-            return TryValue.of(true, get(obj, keyExp));
+            return Outcome.ok(get(obj, keyExp));
         } catch (GetValueException e) {
-            return TryValue.of(false, null);
+            return Outcome.fail(e);
         }
     }
 
@@ -234,17 +236,20 @@ public class ObjectUtils {
     }
 
     /**
-     * 尝试获取对象中指定属性的值或者数组中指定索引的元素，返回{@link TryValue}对象
+     * 尝试获取对象中指定属性的值或者数组中指定索引的元素，返回{@link Outcome}对象
+     * <p>
+     * 本方法在{@link #set(Object, String, Object)}的Key链遍历中被高频调用，“取不到”属于正常控制流而非错误，
+     * 因此未命中统一返回不携带堆栈的{@link Outcome#absent()}。
      *
      * @param obj 目标对象
      * @param key 指定的属性名/数组下标
      * @return Key 对应的值
      */
-    private static TryValue<?> tryGetValue(Object obj, String key) {
+    private static Outcome<?> tryGetValue(Object obj, String key) {
         try {
-            return TryValue.of(true, getValue(obj, key));
+            return Outcome.ok(getValue(obj, key));
         } catch (FieldNotExistException | IllegalArgumentException e) {
-            return TryValue.of(false, null);
+            return Outcome.absent();
         }
     }
 
@@ -358,9 +363,9 @@ public class ObjectUtils {
                 expSb.append(SEPARATOR).append(keys[i]);
             }
 
-            TryValue<?> kTryValue = tryGetValue(_value, keys[i]);
-            if (kTryValue.isExist() && !kTryValue.isNull()) {
-                _value = kTryValue.getValue();
+            Outcome<?> kOutcome = tryGetValue(_value, keys[i]);
+            if (kOutcome.isFound() && !kOutcome.isNull()) {
+                _value = kOutcome.getResult();
             } else {
                 Object initValue = initValue(keys[i + 1]);
                 try {
@@ -524,10 +529,10 @@ public class ObjectUtils {
      */
     public static Object remove(Object obj, String key) {
         nonNullCheck(obj, key);
-        TryValue<?> tryValue = tryGet(obj, key);
-        if (tryValue.isExist()) {
+        Outcome<?> outcome = tryGet(obj, key);
+        if (outcome.isFound()) {
             setValue(obj, key, null, true);
-            return tryValue.getValue();
+            return outcome.getResult();
         } else {
             return null;
         }

@@ -196,7 +196,7 @@ public class ConfigurationMap implements Map<String, Object>, SupportsStringMani
 
     @Override
     public boolean containsConfigKey(String configKey) {
-        return ObjectUtils.tryGet(configurationMap, configKey).isExist();
+        return ObjectUtils.tryGet(configurationMap, configKey).isFound();
     }
 
     @Override

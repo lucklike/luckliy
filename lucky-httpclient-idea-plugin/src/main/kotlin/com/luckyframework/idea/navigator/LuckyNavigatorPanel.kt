@@ -4109,8 +4109,11 @@ class LuckyNavigatorPanel(
     // 节点与渲染
     // ---------------------------------------------------------------------------------------------
 
-    /** 项目行图标：文件夹 + 右下角容器状态方块，启动中带呼吸效果。 */
+    /** 项目行图标：已连接调试会话时整个文件夹图标换成 Debug 小虫子，否则为文件夹 + 右下角容器状态方块。 */
     private fun moduleNodeIcon(moduleName: String): Icon {
+        if (containerDebugOf(moduleName)) {
+            return AllIcons.Actions.StartDebugger
+        }
         val state = containerStateForIcon(moduleName)
         val breathing = state == DebugContainerService.State.STARTING ||
             state == DebugContainerService.State.RESTARTING
@@ -4172,13 +4175,9 @@ class LuckyNavigatorPanel(
                         LuckyProjectKind.JAR -> AllIcons.Nodes.PpJar
                     }
                     appendHighlighted(data.node.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                    // 模块行带 Debug 标识：与电源按钮上的 Debug 小虫子呼应，直观区分已连接调试会话的容器
+                    // 调试状态改由项目图标右下角的 Debug 小虫子角标表达，不再追加紫色文字
                     val debug = data.node.kind == LuckyProjectKind.MODULE &&
                         containerDebugOf(data.node.name)
-                    if (debug) {
-                        append("  ")
-                        append(DEBUG_MODE_LABEL, DEBUG_MODE_ATTRIBUTES)
-                    }
                     if (data.node.componentCount > 0) {
                         append("  ${data.node.componentCount}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     }
@@ -4398,12 +4397,6 @@ class LuckyNavigatorPanel(
         private val REGULAR_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.REGULAR_ATTRIBUTES
 
         private val GRAYED_ATTRIBUTES: SimpleTextAttributes = SimpleTextAttributes.GRAYED_ATTRIBUTES
-
-        /** 模块行 Debug 标识：紫色加粗文字，提示该模块容器已连接调试会话。 */
-        private const val DEBUG_MODE_LABEL = "Debug"
-        private val DEBUG_MODE_TEXT_COLOR: Color = JBColor(Color(0x6E56CF), Color(0x9A8BF5))
-        private val DEBUG_MODE_ATTRIBUTES: SimpleTextAttributes =
-            SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, DEBUG_MODE_TEXT_COLOR)
     }
 }
 
