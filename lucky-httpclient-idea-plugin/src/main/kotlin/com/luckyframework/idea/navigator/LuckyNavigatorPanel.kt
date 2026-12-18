@@ -2842,8 +2842,8 @@ class LuckyNavigatorPanel(
         }
         val panel = ContainerLogPanel(project, moduleName, onClose = ::closeContainerLogs, embedded = true)
         logPanel = panel
-        val title = "Logs — $moduleName"
-        val info = tabInfo(panel.component, title, null, "Container logs of module $moduleName") {
+        // 标签页用日志图标 + 服务名，图标与右键「View Container Logs」入口保持一致
+        val info = tabInfo(panel.component, moduleName, AllIcons.Debugger.Console, "Container logs of module $moduleName") {
             closeContainerLogs()
         }
         logPanelInfo = info
