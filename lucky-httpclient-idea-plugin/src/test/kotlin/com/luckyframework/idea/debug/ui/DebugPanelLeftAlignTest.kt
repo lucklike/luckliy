@@ -9,7 +9,6 @@ import com.luckyframework.idea.debug.invoke.DebugTarget
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
-import javax.swing.JTabbedPane
 import javax.swing.SwingUtilities
 
 /**
@@ -37,14 +36,25 @@ class DebugPanelLeftAlignTest : BasePlatformTestCase() {
                 val urlLabel = findByName(root, "RequestUrlLabel") ?: error("方法路径标签未创建")
                 val addressPanel = urlLabel.parent
                 val argsTab = findByName(root, "ArgsTab") ?: error("Args 标题未创建")
-                val tabs = findFirst(root, JTabbedPane::class.java) ?: error("Result 标签页未创建")
+                val tabStrip = panel.resultTabsTabStripForTest()
 
+                // 头部方法展示区独占顶部一行，与竖排标签条共用左缩进
                 assertEquals("方法展示胶囊", inset, xIn(addressPanel, root))
-                assertEquals("Args 标题", inset, xIn(argsTab, root))
-                // 标签页自身不移动，左缩进由边框内边距提供：标签区从边框右侧开始，
-                // 平台标签栏（BasicTabbedPaneUI）的首个标签左边缘即对齐点。
-                // 测试环境的原生 LAF 会把标签居中（绝对坐标不可比），这里校验对齐机制。
-                assertEquals("Result 标签页", inset, xIn(tabs, root) + tabs.insets.left)
+                // 竖排标签条位于方法展示区下方，自身不移动，左缩进由边框内边距提供
+                assertEquals("Result 标签页", inset, xIn(tabStrip, root) + tabStrip.insets.left)
+                // 入口条保持普通图标宽度：顶部模式图标不被选项文案撑宽整列
+                assertEquals(
+                    "竖排图标栏宽度",
+                    JBUI.scale(32),
+                    tabStrip.width - tabStrip.insets.left - tabStrip.insets.right
+                )
+                // Args 标题行横跨整行，第一个参数标签贴在左侧缩进处
+                assertEquals("Args 标题在最左侧", inset, xIn(argsTab, root))
+                // 竖排标签条整体位于 Args 标签行下方，不再与标签行并排
+                assertTrue(
+                    "竖排标签条应在 Args 标签行下方",
+                    yIn(tabStrip, root) >= yIn(argsTab, root) + argsTab.height
+                )
             }
         } finally {
             Disposer.dispose(panel)
@@ -97,14 +107,9 @@ class DebugPanelLeftAlignTest : BasePlatformTestCase() {
         return null
     }
 
-    private fun <T : Component> findFirst(root: Component, type: Class<T>): T? {
-        if (type.isInstance(root)) return type.cast(root)
-        if (root is Container) {
-            for (child in root.components) findFirst(child, type)?.let { return it }
-        }
-        return null
-    }
-
     private fun xIn(component: Component, root: Component): Int =
         SwingUtilities.convertPoint(component, 0, 0, root).x
+
+    private fun yIn(component: Component, root: Component): Int =
+        SwingUtilities.convertPoint(component, 0, 0, root).y
 }

@@ -83,6 +83,20 @@ class TieredSearchFieldTest : BasePlatformTestCase() {
         assertEquals(1, notifications)
     }
 
+    fun testClearButtonClearsInputText() {
+        val field = TieredSearchField()
+        var notifications = 0
+        field.addSearchListener { notifications++ }
+        field.text = "backend"
+        notifications = 0
+
+        field.clearTextButtonForTest().doClick()
+
+        assertEquals("", field.text)
+        assertTrue(field.queries.isEmpty())
+        assertEquals(1, notifications)
+    }
+
     fun testClearAllResetsConditionsAndInputOnce() {
         val field = TieredSearchField()
         commitAll(field, "alpha", "beta")

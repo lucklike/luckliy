@@ -23,6 +23,7 @@ import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugElapsedFormat
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.ui.DividerGripSplitter
+import com.luckyframework.idea.ui.LoadingHintLabel
 import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -377,10 +378,43 @@ class DebugCallHistoryPanel(
         border = JBUI.Borders.empty()
     }
 
+    /** 加载提示条：打开调试页等后台解析期间显示在工具栏下方。 */
+    private val loadingHint = LoadingHintLabel().apply {
+        horizontalAlignment = SwingConstants.LEFT
+        border = JBUI.Borders.empty(2, 8, 4, 8)
+        isVisible = false
+    }
+
     /** 工具窗口内容组件。 */
     val component: JComponent = JPanel(BorderLayout()).apply {
-        add(toolbar, BorderLayout.NORTH)
+        add(
+            JPanel(BorderLayout()).apply {
+                isOpaque = false
+                add(toolbar, BorderLayout.NORTH)
+                add(loadingHint, BorderLayout.SOUTH)
+            },
+            BorderLayout.NORTH
+        )
         add(splitter, BorderLayout.CENTER)
+    }
+
+    /**
+     * 设置加载提示文案；null 表示清除提示。
+     *
+     * 供导航面板在后台解析（例如双击记录打开调试页）期间展示进度，
+     * 解析完成后传 null 恢复常规列表。
+     */
+    fun setLoadingHint(text: String?) {
+        if (disposed) {
+            return
+        }
+        val visible = !text.isNullOrBlank()
+        loadingHint.text = if (visible) text else ""
+        if (loadingHint.isVisible != visible) {
+            loadingHint.isVisible = visible
+            loadingHint.parent?.revalidate()
+            loadingHint.parent?.repaint()
+        }
     }
 
     /** 记录变化的监听器实体，注销时使用同一引用。 */

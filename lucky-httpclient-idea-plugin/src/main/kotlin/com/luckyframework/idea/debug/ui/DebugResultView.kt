@@ -98,6 +98,7 @@ import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
 import java.awt.Component
+import java.awt.Container
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FlowLayout
@@ -131,6 +132,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import javax.imageio.ImageIO
+import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
@@ -730,7 +732,14 @@ internal class DebugResultView(
      */
     private val kindRenderer = KindOptionRenderer()
 
-    private val kindCombo = ArrowlessComboBox<KindOption>().apply {
+    private val kindCombo = object : ArrowlessComboBox<KindOption>() {
+        override fun getPreferredSize(): Dimension {
+            val base = super.getPreferredSize()
+            // 折叠态高度与胶囊一致：ComboBox 自带首选高度远高于胶囊，
+            // 会撑高元信息行，导致胶囊上下留白不对称、奇数留白取整后向上偏
+            return Dimension(base.width, statusBadge.preferredSize.height)
+        }
+    }.apply {
         isFocusable = false
         // 自绘主题色背景：不透明填充可避免 ComboBox UI 在亮色主题下留下黑色底块
         isOpaque = true
@@ -770,7 +779,7 @@ internal class DebugResultView(
     private var updatingKindModel = false
 
     /** 元信息行右侧：数据类型下拉框。 */
-    private val kindArea = JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply {
+    private val kindArea = JPanel(CenteredRowLayout(FlowLayout.RIGHT, 0)).apply {
         isOpaque = false
         add(kindCombo)
     }
@@ -1390,7 +1399,7 @@ internal class DebugResultView(
         .apply { setTargetComponent(this@DebugResultView.cards) }
 
     /** 元信息单行：状态、执行时间、返回值类型；数据类型下拉框单独贴最右侧。 */
-    private val metaRow = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+    private val metaRow = JPanel(CenteredRowLayout(FlowLayout.LEFT, 6)).apply {
         isOpaque = false
         add(statusBadge)
         add(elapsedBadge)
@@ -1401,8 +1410,12 @@ internal class DebugResultView(
         isOpaque = true
         // 动态主题色：亮色/暗色主题切换后自动跟随，窗口不会残留黑底
         background = JBColor.PanelBackground
-        // 右侧不留白：数据类型文字是整行最右元素，直接贴到面板右边缘
-        border = JBUI.Borders.empty(2, 8, 2, 0)
+        // 右侧不留白：数据类型文字是整行最右元素，直接贴到边框右缘
+        // 外框 1px 描边，内侧保留原有上下左右内边距
+        border = BorderFactory.createCompoundBorder(
+            JBUI.Borders.customLine(JBColor.border()),
+            JBUI.Borders.empty(2, 8, 2, 0)
+        )
         // 三个胶囊左对齐，数据类型下拉框贴最右侧
         add(metaRow, BorderLayout.WEST)
         add(kindArea, BorderLayout.EAST)
@@ -5539,6 +5552,16 @@ internal class DebugResultView(
     /** 表格卡片；表头/行数据与只读属性都从它断言。 */
     internal fun tablePanelForTest(): JsonTablePanel = tablePanel
 
+    /** 元信息行边框内边距：四周应至少有 1px 描边。 */
+    internal fun metaBorderInsetsForTest(): Insets = metaPanel.insets
+
+    /** 状态胶囊在元信息边框内的上下留白；两者相等说明胶囊在框内竖直居中。 */
+    internal fun metaPillVerticalMarginsForTest(): Pair<Int, Int> {
+        val top = SwingUtilities.convertPoint(statusBadge, 0, 0, metaPanel).y
+        val bottom = metaPanel.height - top - statusBadge.height
+        return top to bottom
+    }
+
     /** 元信息行背景：应为动态主题色，亮色主题下不能是编辑器深色底。 */
     internal fun metaBackgroundForTest(): Color = metaPanel.background
 
@@ -6524,6 +6547,45 @@ internal class DebugResultView(
             JBColor(Color(0xEDEDED), Color(0x3A3D41)),
             UIUtil.getLabelForeground()
         )
+    }
+}
+
+/**
+ * 单行水平排列并竖直居中。
+ *
+ * BorderLayout 的 WEST/EAST 会把子项拉满整行高度，默认 FlowLayout 只把内容贴顶；
+ * 元信息行两侧的胶囊行比整行矮，这里按自身高度在行内竖直居中。
+ */
+private class CenteredRowLayout(
+    private val alignment: Int,
+    private val horizontalGap: Int
+) : FlowLayout(alignment, horizontalGap, 0) {
+
+    override fun layoutContainer(target: Container) {
+        val insets = target.insets
+        val visible = (0 until target.componentCount)
+            .map { target.getComponent(it) }
+            .filter { it.isVisible }
+        if (visible.isEmpty()) {
+            return
+        }
+        val sizes = visible.map { it.preferredSize }
+        val rowHeight = sizes.maxOf { it.height }
+        val contentWidth = sizes.sumOf { it.width } + horizontalGap * (sizes.size - 1)
+        val innerWidth = target.width - insets.left - insets.right
+        var x = when (alignment) {
+            RIGHT -> target.width - insets.right - contentWidth
+            CENTER -> insets.left + (innerWidth - contentWidth) / 2
+            else -> insets.left
+        }
+        val y = insets.top + maxOf(0, (target.height - insets.top - insets.bottom - rowHeight) / 2)
+        for (index in visible.indices) {
+            val component = visible[index]
+            val size = sizes[index]
+            // 子项高度保持首选高度，在单行高度内竖直居中
+            component.setBounds(x, y + (rowHeight - size.height) / 2, size.width, size.height)
+            x += size.width + horizontalGap
+        }
     }
 }
 

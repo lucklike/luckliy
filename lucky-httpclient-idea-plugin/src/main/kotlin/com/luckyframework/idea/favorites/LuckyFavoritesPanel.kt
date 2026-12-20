@@ -11,6 +11,7 @@ import com.intellij.openapi.actionSystem.Separator
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.ui.Messages
@@ -39,6 +40,7 @@ import com.luckyframework.idea.navigator.visibleCommentText
 import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.component.ComponentIconResolver
 import com.luckyframework.idea.ui.FilterSummaryChip
+import com.luckyframework.idea.ui.LoadingHintLabel
 import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.BasicStroke
 import java.awt.BorderLayout
@@ -69,6 +71,7 @@ import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JTree
 import javax.swing.ListCellRenderer
+import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.TransferHandler
 import javax.swing.TransferHandler.TransferSupport
@@ -352,8 +355,22 @@ internal class LuckyFavoritesPanel(
         add(searchArea, BorderLayout.CENTER)
     }
 
+    /** 加载提示条：后台解析组件详情或索引重建期间显示在工具栏下方。 */
+    private val loadingHint = LoadingHintLabel().apply {
+        horizontalAlignment = SwingConstants.LEFT
+        border = JBUI.Borders.empty(2, 8, 4, 8)
+        isVisible = false
+    }
+
     val component: JComponent = JPanel(BorderLayout()).apply {
-        add(toolbar, BorderLayout.NORTH)
+        add(
+            JPanel(BorderLayout()).apply {
+                isOpaque = false
+                add(toolbar, BorderLayout.NORTH)
+                add(loadingHint, BorderLayout.SOUTH)
+            },
+            BorderLayout.NORTH
+        )
         add(JBScrollPane(tree), BorderLayout.CENTER)
     }
 
@@ -423,6 +440,34 @@ internal class LuckyFavoritesPanel(
             }
         )
         service.addListener(serviceListener)
+        // 索引期间不发起 PSI 解析（导航建模会直接返回 null），索引就绪后再补解析
+        project.messageBus.connect(this).subscribe(
+            DumbService.DUMB_MODE,
+            object : DumbService.DumbModeListener {
+                override fun enteredDumbMode() {
+                    updateLoadingUi()
+                }
+
+                override fun exitDumbMode() {
+                    if (disposed) {
+                        return
+                    }
+                    val action = {
+                        if (!disposed) {
+                            // 丢弃索引期间缓存的解析失败结果，重新解析后回填
+                            resolvedClasses.entries.removeAll { it.value == null }
+                            refreshTree()
+                        }
+                    }
+                    val application = ApplicationManager.getApplication()
+                    if (application.isDispatchThread) {
+                        action()
+                    } else {
+                        application.invokeLater(action)
+                    }
+                }
+            }
+        )
         reload()
     }
 
@@ -832,6 +877,10 @@ internal class LuckyFavoritesPanel(
         if (disposed) {
             return
         }
+        if (DumbService.isDumb(project)) {
+            updateLoadingUi()
+            return
+        }
         val pending = LinkedHashSet<String>()
         // 搜索需要匹配注释：解析收藏夹里的全部类，而不只是过滤后可见的行；
         // 无搜索时按当前树解析，被隐藏的类等真正展示时再解析
@@ -851,6 +900,7 @@ internal class LuckyFavoritesPanel(
                 pending += className
             }
         }
+        updateLoadingUi()
         if (pending.isEmpty()) {
             applyResolvedRows()
             return
@@ -876,7 +926,29 @@ internal class LuckyFavoritesPanel(
             } else {
                 applyResolvedRows()
             }
+            updateLoadingUi()
         }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 刷新顶部加载提示条：索引重建优先，其次展示组件详情的后台解析进度。 */
+    private fun updateLoadingUi() {
+        if (disposed) {
+            return
+        }
+        val text = when {
+            DumbService.isDumb(project) ->
+                "Indexing in progress. The view will refresh automatically…"
+
+            loadingClasses.isNotEmpty() -> "Loading favorite details…"
+            else -> null
+        }
+        loadingHint.text = text.orEmpty()
+        val visible = text != null
+        if (loadingHint.isVisible != visible) {
+            loadingHint.isVisible = visible
+            loadingHint.parent?.revalidate()
+            loadingHint.parent?.repaint()
+        }
     }
 
     /** 把解析结果回填到当前树中的组件行、接口行与展开中的方法子行。 */
@@ -1949,6 +2021,12 @@ internal class LuckyFavoritesPanel(
                 is ComponentMethodNode -> {
                     icon = methodIconOf(data.api)
                     appendMethodRow(data.api)
+                }
+
+                // 组件方法仍在后台解析时的占位行
+                MethodsLoadingNode -> {
+                    icon = null
+                    append("Loading methods…", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                 }
 
                 // 方法加载失败/无接口的提示行

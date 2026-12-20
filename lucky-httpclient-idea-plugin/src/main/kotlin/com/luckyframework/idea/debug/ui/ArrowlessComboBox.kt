@@ -16,7 +16,7 @@ import javax.swing.JComboBox
  *
  * 切换主题会重建箭头按钮，因此在 [updateUI] 之后重新隐藏。
  */
-internal class ArrowlessComboBox<T> : ComboBox<T> {
+internal open class ArrowlessComboBox<T> : ComboBox<T> {
 
     constructor() : super()
 

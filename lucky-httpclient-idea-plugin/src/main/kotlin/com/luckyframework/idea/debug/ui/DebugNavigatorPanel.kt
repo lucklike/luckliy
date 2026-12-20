@@ -54,7 +54,6 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
-import com.intellij.ui.JBSplitter
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
@@ -94,6 +93,7 @@ import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.intellij.xdebugger.XDebuggerManager
 import com.intellij.xdebugger.breakpoints.XLineBreakpoint
+import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -109,12 +109,18 @@ import java.awt.Graphics2D
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
 import java.awt.Insets
+import java.awt.Point
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ItemEvent
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.geom.Ellipse2D
+import java.awt.geom.Line2D
+import java.awt.geom.Path2D
 import java.awt.geom.RoundRectangle2D
 import java.io.File
 import java.nio.file.Files
@@ -133,7 +139,6 @@ import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.JScrollPane
-import javax.swing.JTabbedPane
 import javax.swing.ListCellRenderer
 import javax.swing.ScrollPaneConstants
 import javax.swing.SwingConstants
@@ -146,6 +151,7 @@ import javax.swing.event.PopupMenuEvent
 import javax.swing.event.PopupMenuListener
 import javax.swing.text.JTextComponent
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
  * 接口调试面板：参数表单 + 执行 + 结果/日志。
@@ -162,8 +168,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 关闭时通过 [onClose] 收起，不弹出独立对话框。
  *
  * 顶部是两行头部：第一行标题行（左侧当前类名，右侧收起按钮），第二行是
- * 方法展示输入条——编辑器底色 + 中性 1px 描边（不做选中态填充），圆角取
- * 行高（两端半圆，与 Result 的 SpEL 输入条一致）；最左端是候选方法三角与
+ * 方法展示输入条——编辑器底色 + 中性 1px 描边（不做选中态填充），圆角与
+ * Result/Logs 标签页一致（[SelectedTabStyle.arc]）；最左端是候选方法三角与
  * 组件/方法图标，中间展示当前维度内容，右端依次是执行与更多，签名等细节
  * 放在 tooltip。
  * 展示维度（由“更多”菜单切换、随设置持久化）：默认方法维度为方法图标 +
@@ -411,8 +417,8 @@ class DebugNavigatorPanel(
 
     /**
      * 顶部方法展示输入条：编辑器底色 + 中性 1px 描边，不套用选中态样式
-     * （大块选中底色会连成一片“毛玻璃”）；圆角取行高（两端半圆），与
-     * Result 的 SpEL 输入条一致；最左端是候选方法三角与组件/方法图标，
+     * （大块选中底色会连成一片“毛玻璃”）；圆角与 Result/Logs 标签页一致
+     * （[SelectedTabStyle.arc]）；最左端是候选方法三角与组件/方法图标，
      * 中间方法路径，右端是执行与更多；点击输入条任意位置都弹出方法候选。
      *
      * 图标与按钮都放在输入条内部：WEST/EAST 用 [GridBagLayout] 承载，
@@ -424,8 +430,8 @@ class DebugNavigatorPanel(
             val g2 = g.create() as Graphics2D
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-                // 圆角取面板高度，两端为半圆：与 ResultExpressionBar.inputShell 的输入条一致
-                val arc = height
+                // 圆角与 Result/Logs 标签页一致，不再使用胶囊式半圆
+                val arc = JBUI.scale(SelectedTabStyle.arc)
                 g2.color = editorBackground()
                 g2.fillRoundRect(0, 0, width - 1, height - 1, arc, arc)
                 g2.color = JBColor.border()
@@ -483,6 +489,13 @@ class DebugNavigatorPanel(
 
     /** 参数编辑模式：表单逐字段、整段 JSON、或每个参数一个标签页。 */
     private enum class ArgumentMode { FORM, JSON, LABEL }
+
+    /** Args 行便签的身份键：Args 胶囊、参数胶囊或结果标签页。 */
+    private sealed interface HeaderTabKey {
+        object Args : HeaderTabKey
+        data class Parameter(val index: Int) : HeaderTabKey
+        data class ResultPage(val index: Int) : HeaderTabKey
+    }
 
     /** 当前参数编辑模式；由 Args 行右侧的模式下拉框切换。 */
     private var argumentMode = ArgumentMode.FORM
@@ -598,7 +611,7 @@ class DebugNavigatorPanel(
             }
         }
     }.apply {
-        // 参数较多时至少留出几行，避免分割条把 JSON 区压没
+        // 参数较多时至少留出几行，避免面板很矮时 JSON 区被压没
         minimumSize = Dimension(0, JBUI.scale(120))
         setOneLineMode(false)
         addSettingsProvider { editor ->
@@ -1077,18 +1090,41 @@ class DebugNavigatorPanel(
      *
      * 挂在 Args 行左侧；Form/Json 模式隐藏，此时由 Args 胶囊占据同一位置。
      */
-    private val labelTabBar = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+    private val labelTabBar = ReorderableTabBar(JBUI.scale(6)).apply {
         isOpaque = false
+        // FlowLayout 会在首个标签前也加一个 hgap；用负左内边距抵消，
+        // 让 Args 胶囊/参数标签贴齐 Args 行左缩进
+        border = JBUI.Borders.emptyLeft(-JBUI.scale(6))
     }
 
     /** 参数 index → 标签胶囊；选中态切换时只改属性，不重建控件。 */
     private val labelTabs = LinkedHashMap<Int, ParameterTab>()
 
+    /** Args 行便签的当前顺序键：拖动换位后按此顺序重建/重排标签栏。 */
+    private val headerTabOrder = ArrayList<HeaderTabKey>()
+
+    /** Args 行便签的拖动排序控制器：拖动阈值、插入指示线与释放后的顺序回调。 */
+    private val headerTabReorder = TabReorderController(labelTabBar) { newVisible, moved ->
+        reorderHeaderTabs(newVisible, moved)
+    }
+
     /** Label 模式当前选中的参数；null 表示尚未选择。 */
     private var selectedLabelIndex: Int? = null
 
+    /** 多窗格分屏时承载各结果窗格便签栏的宿主，排在 Args 参数便签右侧。 */
+    private val paneHeadersHost = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+        isOpaque = false
+    }
+
+    /** Args 行横向滚动内容：Args/参数便签条 + 多窗格结果便签组。 */
+    private val argsTabsRow = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+        isOpaque = false
+        add(labelTabBar)
+        add(paneHeadersHost)
+    }
+
     /** 标签栏单行展示，参数多时横向滚动，不换行把 Args 行撑高。 */
-    private val labelTabScroll = JBScrollPane(labelTabBar).apply {
+    private val labelTabScroll = JBScrollPane(argsTabsRow).apply {
         isOpaque = false
         border = JBUI.Borders.empty()
         viewport.isOpaque = false
@@ -1925,13 +1961,13 @@ class DebugNavigatorPanel(
         .apply { setTargetComponent(scriptPage) }
 
     /**
-     * 首次选中 Script 标签时创建编辑器。
+     * 首次打开 Script 页面时创建编辑器。
      *
      * 不打开 Script 页的执行不会创建编辑器：此时脚本内容来自项目存储，
      * 没有存储时使用默认恒等骨架，省去每个面板都加载 Java PSI 的开销。
      */
     private fun ensureScriptEditor() {
-        if (tabs.selectedIndex != tabs.indexOfComponent(scriptPage) || scriptEditorState != null) {
+        if (scriptEditorState != null) {
             return
         }
         val state = createScriptEditor()
@@ -2268,15 +2304,18 @@ class DebugNavigatorPanel(
         add(logToolbar.component, BorderLayout.EAST)
     }
 
-    private val tabs = JTabbedPane().apply {
-        addTab("Result", resultPage)
-        addTab("Script", scriptPage)
-        addTab("Logs", logsPanel)
-        addChangeListener { ensureScriptEditor() }
+    /**
+     * Result / Script / Logs 入口：左侧竖排标签点击后在 Args 行的参数标签列表
+     * 末尾追加（或切到）同名标签页，下方内容区切换到对应页面。
+     */
+    private val tabs = DebugResultTabs(editorFont()) { onResultTabStateChanged() }.apply {
+        addPage("Result", resultPage, "Show the invocation result", ResultTabIcon)
+        addPage("Script", scriptPage, "Edit the result script", ScriptTabIcon)
+        addPage("Logs", logsPanel, "View container logs", LogsTabIcon)
     }
 
-    /** 参数区标题：与 Result/Logs 选中标签一致的 Args 胶囊。 */
-    private val argsTab = ArgsTab("Args", editorFont())
+    /** 参数区标题：与 Result/Logs 标签页一致的 Args 胶囊，点击切回参数编辑。 */
+    private val argsTab = ArgsTab("Args", editorFont()) { onArgsTabClicked() }
 
     /** 参数编辑模式下拉项：Form 逐字段表单，Json 整段编辑，Label 每个参数一页。 */
     private val argumentModeOptions = listOf(
@@ -2289,21 +2328,62 @@ class DebugNavigatorPanel(
     /** 程序化同步选中项时不回调模式切换，避免与下拉事件互相触发。 */
     private var updatingArgumentMode = false
 
+    /** 参数模式图标是否处于鼠标悬停态：悬停时绘制与图标标签一致的底色。 */
+    private var argumentModeHovered = false
+
     /**
-     * 参数编辑模式下拉：样式与 Result 的数据类型下拉一致（无胶囊底色、无焦点框），
-     * 箭头已隐藏，当前模式文字贴 Args 行最右侧，点击文字弹出选项；
+     * 参数编辑模式下拉：位于左侧竖排入口条顶部、Result 图标上方，与图标之间
+     * 由横线分隔；样式与 Result 的数据类型下拉一致（无胶囊底色、无焦点框），
+     * 箭头已隐藏，折叠态只显示当前模式图标（不展示文案），点击图标弹出带文字的选项；
      * 图标、文字与颜色由 [ArgumentModeRenderer] 统一提供。
      */
-    private val argumentModeCombo = ArrowlessComboBox(argumentModeOptions.toTypedArray()).apply {
+    private val argumentModeCombo = object : ArrowlessComboBox<ArgumentModeOption>(argumentModeOptions.toTypedArray()) {
+        /**
+         * 折叠态自绘当前模式图标：平台 ComboBox 折叠绘制会按左内边距偏移，
+         * 图标无法与下方 Result / Script / Logs 图标列对齐，这里直接居中绘制。
+         */
+        override fun paintComponent(g: Graphics) {
+            val g2 = g.create() as Graphics2D
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                // 悬停底色与左侧 Result / Script / Logs 图标标签一致
+                if (argumentModeHovered) {
+                    val arc = JBUI.scale(SelectedTabStyle.arc).toFloat()
+                    val shape = RoundRectangle2D.Float(0.5f, 0.5f, width - 1f, height - 1f, arc, arc)
+                    g2.color = SelectedTabStyle.hoverBackground
+                    g2.fill(shape)
+                }
+                val option = argumentModeOptions.firstOrNull { it.mode == argumentMode } ?: return
+                val modeIcon = option.icon ?: return
+                modeIcon.paintIcon(
+                    this,
+                    g2,
+                    (width - modeIcon.iconWidth) / 2,
+                    (height - modeIcon.iconHeight) / 2
+                )
+            } finally {
+                g2.dispose()
+            }
+        }
+    }.apply {
         isFocusable = false
         isOpaque = false
         accessibleContext.accessibleName = "Argument format"
-        // 与 Args 行同底色：部分 LAF 会强制绘制 ComboBox 背景
+        // 与面板同底色：部分 LAF 会强制绘制 ComboBox 背景
         background = UIUtil.getPanelBackground()
         font = editorFont()
-        border = JBUI.Borders.empty(0, 4, 0, 0)
+        border = JBUI.Borders.empty(2, 0, 0, 0)
         renderer = ArgumentModeRenderer()
-        toolTipText = ARGUMENT_MODE_HINT
+        toolTipText = argumentModeHint(argumentMode)
+        addMouseListener(object : MouseAdapter() {
+            override fun mouseEntered(e: MouseEvent) {
+                updateArgumentModeHovered(true)
+            }
+
+            override fun mouseExited(e: MouseEvent) {
+                updateArgumentModeHovered(false)
+            }
+        })
         addItemListener { event ->
             if (event.stateChange != ItemEvent.SELECTED || updatingArgumentMode) {
                 return@addItemListener
@@ -2319,31 +2399,42 @@ class DebugNavigatorPanel(
         }
     }
 
-    /** 模式下拉容器：FlowLayout 让下拉在 Args 行内垂直居中，不被拉伸到整行高度。 */
-    private val argumentModeArea = JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply {
-        isOpaque = false
-        add(argumentModeCombo)
+    /** 模式下拉容器：在 Result 图标上方居中展示当前模式图标，不参与撑宽入口条。 */
+    private val argumentModeArea = object : JPanel(BorderLayout()) {
+        init {
+            isOpaque = false
+            add(argumentModeCombo, BorderLayout.CENTER)
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+
+        // 下拉默认按最长选项文字算宽度，会把入口条撑宽；折叠态只放图标，宽度交给图标标签决定
+        override fun getPreferredSize(): Dimension = Dimension(0, super.getPreferredSize().height)
+
+        override fun getMaximumSize(): Dimension = Dimension(Int.MAX_VALUE, preferredSize.height)
+    }
+
+    init {
+        // 参数模式下拉放到左侧竖排入口条顶部，与 Result/Script/Logs 图标之间用横线分隔
+        tabs.setLeadingControl(argumentModeArea)
+        // Args 行里的 Args 胶囊与结果标签页接入拖动排序；参数标签在重建时逐个接入
+        argsTab.dragHandler = headerTabReorder
+        tabs.headerTabs.forEach { (it as? ParameterTab)?.dragHandler = headerTabReorder }
     }
 
     /**
-     * Args 行左侧：Form/Json 显示 Args 胶囊，Label 显示参数标签栏。
-     *
-     * 两个组件共用同一块位置：Label 模式隐藏 Args 后，标签从原位置开始。
+     * Args 行左侧标签栏：Form/Json 显示 Args 胶囊，Label 显示参数标签，
+     * 已打开的 Result / Script / Logs 标签页统一接在参数标签之后。
      */
     private val headerLeading = JPanel(BorderLayout()).apply {
         isOpaque = false
-        add(argsTab, BorderLayout.WEST)
         add(labelTabScroll, BorderLayout.CENTER)
-        labelTabScroll.isVisible = false
     }
 
-    /** 参数区标题行：左侧 Args/参数标签，参数模式下拉靠右，同一水平线。 */
+    /** 参数区标题行：Args/参数标签与已打开的结果标签页排在同一水平线上。 */
     private val argsHeader = JPanel(BorderLayout()).apply {
         isOpaque = false
-        // 右侧不留白：模式文字是标题行最右元素，直接贴到面板右边缘
         border = JBUI.Borders.empty(4, 6, 2, 0)
         add(headerLeading, BorderLayout.CENTER)
-        add(argumentModeArea, BorderLayout.EAST)
     }
 
     /** 头部两行容器：左缩进由导航栏按 Method 标签页对齐，见 [alignContentLeftTo]。 */
@@ -2352,16 +2443,501 @@ class DebugNavigatorPanel(
     /** 最近一次应用的内容区左缩进（设备像素）；-1 表示尚未对齐。 */
     private var appliedLeftInset = -1
 
-    /** 参数区：顶部 Args 标题，下方是表单或 JSON 编辑器卡片。 */
+    /** 内容区卡片：Args 参数编辑与结果标签页共用 Args 行下方区域。 */
+    private val bodyCards = JPanel(CardLayout())
+
+    /** Args 参数卡片宿主；Args 独立窗格出现时参数卡片会临时迁到上方窗格。 */
+    private val argumentsCardHost = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(argumentCards, BorderLayout.CENTER)
+    }
+
+    /** 结果页面卡片宿主；Args 独立窗格出现时结果内容会临时迁到下方窗格。 */
+    private val resultPagesHost = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(tabs.content, BorderLayout.CENTER)
+    }
+
+    /** Args 独立窗格卡片：上方 Args 窗格与下方结果窗格的分割容器宿主。 */
+    private val argsPaneHost = JPanel(BorderLayout()).apply {
+        isOpaque = false
+    }
+
+    private var argsPaneSplitter: DividerGripSplitter? = null
+
+    /** 当前是否显示 Args 独立窗格布局（单结果窗格组时保留上下分屏）。 */
+    private var argsPaneSplitActive = false
+
+    /** 是否已进入统一分屏分组模式：Args 页面与结果页同处一棵 IDEA 风格分组树。 */
+    private var unifiedMode = false
+
+    /** 统一分屏模式下 Args 编辑页（Form/Json）使用的便签头。 */
+    private var argsEditorHeader: ParameterTab? = null
+
+    /** 主体内容行：左侧竖排图标栏，右侧表单/JSON 编辑器或当前结果标签页。 */
+    private val contentRow = JPanel(BorderLayout()).apply {
+        isOpaque = false
+        add(tabs.tabStrip, BorderLayout.WEST)
+        add(bodyCards, BorderLayout.CENTER)
+    }
+
+    /** 参数区：顶部 Args 标题行横跨整行，下方是竖排图标栏与内容区。 */
     private val argumentsPanel = JPanel(BorderLayout()).apply {
         add(argsHeader, BorderLayout.NORTH)
-        add(argumentCards, BorderLayout.CENTER)
+        add(contentRow, BorderLayout.CENTER)
         // CardLayout 会把 JSON 编辑器的 120px 最小高度传导成参数面板的最小高度，
-        // 不放开的话分隔条压不到三行，底部会留出空白
+        // 不放开的话窗口变矮时参数面板无法收缩
         minimumSize = Dimension(0, 0)
     }
 
-    private val rootPanel = JPanel(BorderLayout())
+    private val rootPanel = object : JPanel(BorderLayout()) {
+        var dragGhost: TabDragGhost? = null
+            private set
+
+        /** 安装/移除悬浮拖动影子；替换时释放旧的动画定时器。 */
+        fun installDragGhost(ghost: TabDragGhost?) {
+            if (dragGhost === ghost) return
+            dragGhost?.dispose()
+            dragGhost = ghost
+            repaint()
+        }
+
+        override fun paintChildren(g: Graphics) {
+            super.paintChildren(g)
+            // 先画分屏落点预览，再画悬浮影子：影子始终位于最上层
+            splitPreviewAnimator.paint(g)
+            dragGhost?.paint(g)
+        }
+    }
+
+    /** 结果页分屏落点预览动画：平滑切换高亮半屏并处理淡入淡出。 */
+    private val splitPreviewAnimator: SplitDropPreviewAnimator = SplitDropPreviewAnimator(
+        repaintArea = { area ->
+            rootPanel.repaint(area.x, area.y, area.width, area.height)
+        }
+    )
+
+    /** 把拖动中的便签快照渲染为跟随指针的悬浮影子（覆盖整块面板）。 */
+    private val dragGhostHost = object : TabDragGhostHost {
+        private var grabOffset = Point()
+
+        override fun startDragGhost(tab: JComponent, pointerInBar: Point, grabOffsetInTab: Point) {
+            if (tab.width <= 0 || tab.height <= 0) return
+            grabOffset = Point(grabOffsetInTab)
+            val pointer = SwingUtilities.convertPoint(labelTabBar, pointerInBar, rootPanel)
+            val initial = Point(pointer.x - grabOffset.x, pointer.y - grabOffset.y)
+            val ghost = TabDragGhost(tab, initial) { area ->
+                rootPanel.repaint(area.x, area.y, area.width, area.height)
+            }
+            rootPanel.installDragGhost(ghost)
+            ghost.start()
+        }
+
+        override fun moveDragGhost(pointerInBar: Point) {
+            val ghost = rootPanel.dragGhost ?: return
+            val pointer = SwingUtilities.convertPoint(labelTabBar, pointerInBar, rootPanel)
+            ghost.moveTo(pointer.x - grabOffset.x, pointer.y - grabOffset.y)
+        }
+
+        override fun endDragGhost() {
+            rootPanel.installDragGhost(null)
+        }
+    }
+
+    /**
+     * 分屏窗格便签拖动落点：落入某个窗格的便签组（组成可切换的便签组），
+     * 或落到某个窗格内容区边缘（按方向重新分屏）。
+     */
+    private sealed class ResultPaneDropTarget {
+        class Header(
+            val targetPage: Int,
+            val groupPages: List<Int>,
+            val insertIndex: Int,
+            val sameGroup: Boolean
+        ) : ResultPaneDropTarget()
+
+        class Split(
+            val pageIndex: Int,
+            val side: ResultSplitSide,
+            val previewBoundsInRoot: Rectangle
+        ) : ResultPaneDropTarget()
+
+        /** 单窗格便签组里的标签拖回顶部 Args 组，拆出新的顶部结果窗格。 */
+        object NewTopPane : ResultPaneDropTarget()
+    }
+
+    /**
+     * 分屏窗格顶部便签的拖动处理器：按住窗格便签拖动时显示与 Args 行相同的悬浮影子；
+     * 拖到另一个窗格的便签栏时，目标便签栏会平滑腾出插入槽位并显示落点预览，
+     * 释放后把便签并入该窗格形成可切换的便签组（同组则重排）；拖到窗格边缘时
+     * 仍按分屏预览重新拆分目标窗格；与原窗格重叠或未命中有效落点时取消。
+     */
+    private val paneTabDragHandler = object : TabDragHandler {
+        private var pressed: JComponent? = null
+        private var pressPointInRoot = Point()
+        private var grabOffset = Point()
+        private var dragged: JComponent? = null
+        private var cursorTab: JComponent? = null
+        private var savedCursor: Cursor? = null
+
+        override fun onTabPressed(tab: JComponent, e: MouseEvent) {
+            cancelDrag()
+            pressed = tab
+            pressPointInRoot = SwingUtilities.convertPoint(tab, e.point, rootPanel)
+            grabOffset = Point(e.x, e.y)
+        }
+
+        override fun onTabDragged(tab: JComponent, e: MouseEvent) {
+            if (pressed !== tab) return
+            val pointer = SwingUtilities.convertPoint(tab, e.point, rootPanel)
+            if (dragged == null) {
+                val threshold = JBUI.scale(4)
+                if (abs(pointer.x - pressPointInRoot.x) < threshold &&
+                    abs(pointer.y - pressPointInRoot.y) < threshold
+                ) {
+                    return
+                }
+                dragged = tab
+                startPaneDragGhost(tab, pointer, grabOffset)
+                (tab as? HeaderTabDragTarget)?.setDraggingVisual(true)
+                cursorTab = tab
+                savedCursor = tab.cursor
+                tab.cursor = Cursor.getPredefinedCursor(Cursor.MOVE_CURSOR)
+            }
+            movePaneDragGhost(pointer, grabOffset)
+            updatePaneDropPreview(tab, pointer)
+        }
+
+        override fun onTabReleased(tab: JComponent, e: MouseEvent): Boolean {
+            val wasPressed = pressed === tab
+            if (!wasPressed) return false
+            val moved = dragged
+            val pointer = SwingUtilities.convertPoint(tab, e.point, rootPanel)
+            if (moved === tab) {
+                dropPaneTab(tab, pointer)
+            }
+            cancelDrag()
+            return moved === tab
+        }
+
+        private fun cancelDrag() {
+            if (dragged != null) {
+                rootPanel.installDragGhost(null)
+                tabs.clearPaneHeaderDropPlaceholder()
+                splitPreviewAnimator.clearImmediately()
+            }
+            (dragged ?: pressed)?.let { (it as? HeaderTabDragTarget)?.setDraggingVisual(false) }
+            cursorTab?.let { tab -> savedCursor?.let { tab.cursor = it } }
+            cursorTab = null
+            savedCursor = null
+            dragged = null
+            pressed = null
+        }
+    }
+
+    private fun startPaneDragGhost(tab: JComponent, pointerInRoot: Point, grabOffset: Point) {
+        if (tab.width <= 0 || tab.height <= 0) return
+        val initial = Point(pointerInRoot.x - grabOffset.x, pointerInRoot.y - grabOffset.y)
+        val ghost = TabDragGhost(tab, initial) { area ->
+            rootPanel.repaint(area.x, area.y, area.width, area.height)
+        }
+        rootPanel.installDragGhost(ghost)
+        ghost.start()
+    }
+
+    private fun movePaneDragGhost(pointerInRoot: Point, grabOffset: Point) {
+        rootPanel.dragGhost?.moveTo(pointerInRoot.x - grabOffset.x, pointerInRoot.y - grabOffset.y)
+    }
+
+    private fun updatePaneDropPreview(tab: JComponent, pointerInRoot: Point) {
+        val sourcePage = tabs.paneHeaderPageIndex(tab) ?: return
+        val target = paneDropTargetAt(sourcePage, pointerInRoot)
+        when (target) {
+            null -> {
+                tabs.clearPaneHeaderDropPlaceholder()
+                splitPreviewAnimator.hide()
+            }
+            is ResultPaneDropTarget.Header -> showPaneHeaderDropPreview(sourcePage, target)
+            is ResultPaneDropTarget.Split -> {
+                tabs.clearPaneHeaderDropPlaceholder()
+                splitPreviewAnimator.show(target.side, target.previewBoundsInRoot)
+            }
+            is ResultPaneDropTarget.NewTopPane -> {
+                tabs.clearPaneHeaderDropPlaceholder()
+                val rowBounds = argsRowBoundsInRoot()
+                if (rowBounds != null) {
+                    splitPreviewAnimator.show(rowBounds)
+                } else {
+                    splitPreviewAnimator.hide()
+                }
+            }
+        }
+    }
+
+    private fun dropPaneTab(tab: JComponent, pointerInRoot: Point): Boolean {
+        val sourcePage = tabs.paneHeaderPageIndex(tab) ?: return false
+        val target = paneDropTargetAt(sourcePage, pointerInRoot) ?: return false
+        tabs.clearPaneHeaderDropPlaceholder()
+        return when (target) {
+            is ResultPaneDropTarget.Header -> {
+                val joined = tabs.joinPaneTab(sourcePage, target.targetPage, target.insertIndex)
+                if (joined && !tabs.hasPaneLayout()) {
+                    // 合组后收拢回 Args 行单页模式时，行内标签顺序沿用合并时的插入位置。
+                    val mergedOrder = target.groupPages.toMutableList().apply {
+                        add(target.insertIndex.coerceIn(0, size), sourcePage)
+                    }
+                    reorderResultHeaderTabs(mergedOrder)
+                }
+                joined
+            }
+            is ResultPaneDropTarget.Split -> tabs.splitPaneAt(sourcePage, target.pageIndex, target.side)
+            is ResultPaneDropTarget.NewTopPane -> tabs.splitPaneToTop(sourcePage)
+        }
+    }
+
+    /** 按指定顺序重排 Args 行中的结果标签键，其他非结果标签槽位保持不变。 */
+    private fun reorderResultHeaderTabs(orderedPages: List<Int>) {
+        if (orderedPages.isEmpty()) return
+        val resultKeys = headerTabOrder.filterIsInstance<HeaderTabKey.ResultPage>()
+        if (resultKeys.isEmpty()) return
+        val replacements = orderedPages.map { HeaderTabKey.ResultPage(it) }
+        val remaining = resultKeys.filter { it.index !in orderedPages }
+        val merged = ArrayList<HeaderTabKey.ResultPage>(resultKeys.size)
+        var replaceCursor = 0
+        var remainCursor = 0
+        for (key in resultKeys) {
+            if (key.index in orderedPages && replaceCursor < replacements.size) {
+                merged += replacements[replaceCursor++]
+            } else if (key.index !in orderedPages && remainCursor < remaining.size) {
+                merged += remaining[remainCursor++]
+            }
+        }
+        while (replaceCursor < replacements.size) merged += replacements[replaceCursor++]
+        while (remainCursor < remaining.size) merged += remaining[remainCursor++]
+        var mergedCursor = 0
+        for (i in headerTabOrder.indices) {
+            if (headerTabOrder[i] is HeaderTabKey.ResultPage && mergedCursor < merged.size) {
+                headerTabOrder[i] = merged[mergedCursor++]
+            }
+        }
+        applyHeaderTabOrder()
+    }
+
+    /** Args 行在根面板中的边界；Args 行始终固定可见。 */
+    private fun argsRowBoundsInRoot(): Rectangle? {
+        if (!argsHeader.isVisible || argsHeader.width <= 0 || argsHeader.height <= 0) return null
+        return SwingUtilities.convertRectangle(
+            argsHeader,
+            Rectangle(0, 0, argsHeader.width, argsHeader.height),
+            rootPanel
+        )
+    }
+
+    /**
+     * 指针落在固定的 Args 行上时的“拖回原组”落点：
+     * - 单窗格组（Args 独立窗格在下、结果组在下方）：拖到 Args 行拆出顶部结果窗格；
+     * - 多窗格分屏：拖到 Args 行并入首个窗格组。
+     */
+    private fun argsGroupDropTargetAt(sourcePage: Int, pointerInRoot: Point): ResultPaneDropTarget? {
+        if (!tabs.hasPaneLayout()) return null
+        val rowBounds = argsRowBoundsInRoot() ?: return null
+        if (!rowBounds.contains(pointerInRoot)) return null
+        if (!tabs.isSplitActive()) {
+            if (!tabs.isArgsStandalone()) return null
+            val group = tabs.paneGroups().singleOrNull() ?: return null
+            if (sourcePage !in group.pages) return null
+            return ResultPaneDropTarget.NewTopPane
+        }
+        val firstGroup = tabs.paneGroups().firstOrNull() ?: return null
+        if (sourcePage in firstGroup.pages) return null
+        val targetPage = if (firstGroup.activePage != sourcePage) {
+            firstGroup.activePage
+        } else {
+            firstGroup.pages.firstOrNull() ?: return null
+        }
+        return ResultPaneDropTarget.Header(
+            targetPage = targetPage,
+            groupPages = firstGroup.pages,
+            insertIndex = firstGroup.pages.size,
+            sameGroup = false
+        )
+    }
+
+    /** 根据指针在内容区中的位置计算窗格拖放落点；指针压在原窗格或非落点区域时为 null。 */
+    private fun paneDropTargetAt(sourcePage: Int, pointerInRoot: Point): ResultPaneDropTarget? {
+        if (!tabs.hasSelection) return null
+        val content = tabs.content
+        if (!content.isVisible || content.width <= 0 || content.height <= 0) return null
+        if (!tabs.hasPaneLayout()) return null
+        val contentPoint = SwingUtilities.convertPoint(rootPanel, pointerInRoot, content)
+        // 多窗格便签栏托管在 Args 行里，位于内容区上方，先判定便签栏落点再检查内容区
+        paneHeaderDropTargetAt(sourcePage, contentPoint)?.let { return it }
+        // 拖回固定的 Args 行/原组：单窗格组时拆出顶部结果窗格，多窗格时并入首个窗格组
+        argsGroupDropTargetAt(sourcePage, pointerInRoot)?.let { return it }
+        if (!content.contains(contentPoint)) return null
+        for (group in tabs.paneGroups()) {
+            val body = tabs.paneBodyBounds(group.activePage) ?: continue
+            if (!body.contains(contentPoint)) continue
+            // 同一窗格拖动时用同组其他便签代表目标窗格，单便签窗格拖到自身边缘不产生落点
+            val targetPage = if (group.activePage != sourcePage) {
+                group.activePage
+            } else {
+                group.pages.firstOrNull { it != sourcePage } ?: continue
+            }
+            val local = Point(contentPoint.x - body.x, contentPoint.y - body.y)
+            val side = ResultSplitGeometry.sideAt(local, body.size) ?: return null
+            val preview = ResultSplitGeometry.previewBounds(side, body)
+            val inRoot = SwingUtilities.convertRectangle(content, preview, rootPanel)
+            return ResultPaneDropTarget.Split(targetPage, side, inRoot)
+        }
+        return null
+    }
+
+    /** 指针落在某个窗格顶部便签栏上时，计算目标便签组与插入位置；未命中时为 null。 */
+    private fun paneHeaderDropTargetAt(sourcePage: Int, contentPoint: Point): ResultPaneDropTarget.Header? {
+        for (group in tabs.paneGroups()) {
+            val barBounds = tabs.paneHeaderBarBounds(group.activePage) ?: continue
+            if (!barBounds.contains(contentPoint)) continue
+            val sameGroup = sourcePage in group.pages
+            if (sameGroup && group.pages.size <= 1) return null
+            val insertionTabs = if (sameGroup) group.pages.filter { it != sourcePage } else group.pages
+            var insertIndex = insertionTabs.size
+            for ((i, page) in insertionTabs.withIndex()) {
+                val bounds = tabs.paneHeaderBounds(page) ?: continue
+                if (contentPoint.x < bounds.x + bounds.width / 2) {
+                    insertIndex = i
+                    break
+                }
+            }
+            val targetPage = if (group.activePage != sourcePage) {
+                group.activePage
+            } else {
+                group.pages.firstOrNull { it != sourcePage } ?: group.activePage
+            }
+            return ResultPaneDropTarget.Header(targetPage, group.pages, insertIndex, sameGroup)
+        }
+        return null
+    }
+
+    /** 显示拖入窗格便签栏的落点预览：目标窗格腾出插入槽位并高亮该槽位，同组重排显示插入线。 */
+    private fun showPaneHeaderDropPreview(
+        sourcePage: Int,
+        target: ResultPaneDropTarget.Header,
+        fallbackWidth: Int = 0,
+        fallbackHeight: Int = 0
+    ) {
+        val content = tabs.content
+        if (target.sameGroup) {
+            // 同一便签组内重排不额外插入占位条，只在目标缝隙绘制插入指示线
+            tabs.clearPaneHeaderDropPlaceholder()
+            val indicator = paneHeaderReorderIndicatorBounds(sourcePage, target)
+            if (indicator != null) splitPreviewAnimator.show(indicator) else splitPreviewAnimator.hide()
+            return
+        }
+        val sourceBounds = tabs.paneHeaderBounds(sourcePage)
+        val width = sourceBounds?.width ?: fallbackWidth.takeIf { it > 0 } ?: JBUI.scale(96)
+        val height = sourceBounds?.height ?: fallbackHeight.takeIf { it > 0 } ?: JBUI.scale(24)
+        val slot = tabs.showPaneHeaderDropPlaceholder(
+            target.targetPage,
+            sourcePage,
+            target.insertIndex,
+            width,
+            height
+        )
+        if (slot != null) {
+            splitPreviewAnimator.show(SwingUtilities.convertRectangle(content, slot, rootPanel))
+            return
+        }
+        val fallback = tabs.paneHeaderBounds(target.targetPage)
+        if (fallback != null) {
+            splitPreviewAnimator.show(SwingUtilities.convertRectangle(content, fallback, rootPanel))
+        } else {
+            splitPreviewAnimator.hide()
+        }
+    }
+
+    /** 同一窗格便签组内重排时的插入指示线区域（根面板坐标）。 */
+    private fun paneHeaderReorderIndicatorBounds(
+        sourcePage: Int,
+        target: ResultPaneDropTarget.Header
+    ): Rectangle? {
+        val content = tabs.content
+        val others = target.groupPages.filter { it != sourcePage }
+        if (others.isEmpty()) return null
+        val sourceBounds = tabs.paneHeaderBounds(sourcePage) ?: return null
+        val insert = target.insertIndex.coerceIn(0, others.size)
+        val referencePage = others.getOrNull(insert) ?: others.last()
+        val referenceBounds = tabs.paneHeaderBounds(referencePage) ?: return null
+        val gap = JBUI.scale(6)
+        val lineWidth = JBUI.scale(2)
+        val x = if (insert < others.size) {
+            referenceBounds.x - gap / 2
+        } else {
+            referenceBounds.x + referenceBounds.width + gap / 2
+        }
+        val inset = JBUI.scale(2)
+        val height = (sourceBounds.height - inset * 2).coerceAtLeast(1)
+        val indicator = Rectangle(x - lineWidth / 2, sourceBounds.y + inset, lineWidth, height)
+        return SwingUtilities.convertRectangle(content, indicator, rootPanel)
+    }
+
+    /**
+     * 处理结果标签拖到内容区的分屏投放。
+     *
+     * 只有已打开的结果标签页参与：指针进入内容区后就接管本次拖动，避免在内容区
+     * 释放时仍按横坐标触发标签换位；[commit] 为 true 时在落点有效的情况下创建
+     * 分屏，否则只刷新半透明落点预览。返回 true 表示本次拖动由内容区接管。
+     */
+    private fun handleResultSplitDrag(
+        tab: JComponent,
+        pointInBar: Point,
+        commit: Boolean
+    ): Boolean {
+        // 传统单页 Args 行里的任意标签（Args/参数/结果）都可拖出首次分屏
+        val sourceId = legacyPageIdOf(tab)
+        if (sourceId == null) {
+            if (!commit) splitPreviewAnimator.hide()
+            return false
+        }
+        val legacyEntries = legacyVisiblePages()
+        if (legacyEntries.size <= 1 || legacyEntries.none { it.second == sourceId }) {
+            if (!commit) splitPreviewAnimator.hide()
+            return false
+        }
+        val dropArea = bodyCards
+        if (dropArea.width <= 0 || dropArea.height <= 0) {
+            if (!commit) splitPreviewAnimator.hide()
+            return false
+        }
+        val pointInRow = SwingUtilities.convertPoint(labelTabBar, pointInBar, contentRow)
+        if (!contentRow.contains(pointInRow)) {
+            if (!commit) splitPreviewAnimator.hide()
+            return false
+        }
+        val pointInDropArea = SwingUtilities.convertPoint(labelTabBar, pointInBar, dropArea)
+        // 左侧竖排图标栏属于分隔区，拖到图标栏左侧边缘时按内容区左边缘处理
+        val contentPoint = Point(
+            pointInDropArea.x.coerceIn(0, dropArea.width - 1),
+            pointInDropArea.y.coerceIn(0, dropArea.height - 1)
+        )
+        val side = ResultSplitGeometry.sideAt(contentPoint, dropArea.size)
+        if (commit) {
+            if (side != null) {
+                enterUnifiedSplit(sourceId, side, legacyEntries)
+            }
+            splitPreviewAnimator.clearImmediately()
+        } else if (side != null) {
+            val contentBounds = SwingUtilities.convertRectangle(
+                dropArea,
+                Rectangle(0, 0, dropArea.width, dropArea.height),
+                rootPanel
+            )
+            splitPreviewAnimator.show(side, ResultSplitGeometry.previewBounds(side, contentBounds))
+        } else {
+            splitPreviewAnimator.hide()
+        }
+        return true
+    }
 
     private val inputFields = LinkedHashMap<String, ValueInput>()
 
@@ -2391,9 +2967,6 @@ class DebugNavigatorPanel(
 
     /** 已折叠的顶层参数下标；重建表单时保留。 */
     private val collapsedGroups = mutableSetOf<Int>()
-
-    /** 参数表单当前渲染的总行数（含对象分组标题行）；默认高度按它决定是否截断。 */
-    private var parameterRowCount = 0
 
     /** 上一次渲染到 Logs 的完整快照，用于增量追加新日志行。 */
     private var renderedLogs: List<String> = emptyList()
@@ -2469,11 +3042,27 @@ class DebugNavigatorPanel(
     }
 
     init {
+        headerTabReorder.ghostHost = dragGhostHost
+        headerTabReorder.outsideDropHandler = object : TabOutsideDropHandler {
+            override fun onTabDragMoved(tab: JComponent, pointInBar: Point): Boolean =
+                handleResultSplitDrag(tab, pointInBar, commit = false)
+
+            override fun onTabDropped(tab: JComponent, pointInBar: Point): Boolean =
+                handleResultSplitDrag(tab, pointInBar, commit = true)
+
+            override fun onTabDragFinished() = splitPreviewAnimator.clearImmediately()
+        }
+        tabs.setPaneTabDragHandler(paneTabDragHandler)
+        tabs.setExternalHeaderHost(paneHeadersHost)
         resultView.showMessage("Run the method to see the response.")
         buildParameterRows()
         argumentCards.add(formCard, CARD_FORM)
         argumentCards.add(jsonPanel, CARD_JSON)
         argumentCards.add(labelCard, CARD_LABEL)
+        bodyCards.add(argumentsCardHost, CARD_ARGUMENTS)
+        bodyCards.add(resultPagesHost, CARD_RESULT_PAGES)
+        bodyCards.add(argsPaneHost, CARD_ARGS_PANE_SPLIT)
+        refreshBodyContent()
         // 对象、列表与 Map 在表单里只能整段填 JSON，首次打开直接切到 JSON 模式；
         // 有项目级存储时优先恢复上次的输入模式与值
         restoreArguments()
@@ -2694,25 +3283,33 @@ class DebugNavigatorPanel(
     /** 嵌入标签页时内部标题行应隐藏，避免与标签页头重复。 */
     internal fun titleRowVisibleForTest(): Boolean = titleRow.isVisible
 
-    /** 参数表单内容的自然高度；验证默认高度按行数收敛。 */
-    internal fun parameterContentHeightForTest(): Int = parameterPanel.preferredSize.height
-
     /** 参数表单背景：应为动态主题色，亮色主题下不能是编辑器深色底。 */
     internal fun parameterBackgroundForTest(): Color = parameterPanel.background
 
-    /** 参数表单当前渲染的总行数；验证截断判断。 */
-    internal fun parameterRowCountForTest(): Int = parameterRowCount
+    /** 参数区当前高度；需先手动布局组件树。 */
+    internal fun argumentsHeightForTest(): Int = argumentsPanel.height
 
-    /** 参数表单实际布局出的行高；验证默认高度按行截断。 */
-    internal fun parameterRowHeightsForTest(): List<Int> = argumentRowHeights().toList()
+    /** 主体内容区高度；Args 始终占用竖排标签条右侧的主体区域，需先手动布局组件树。 */
+    internal fun bodyContentHeightForTest(): Int = argumentsPanel.parent?.height ?: 0
 
-    /** 参数区（分割条上方）当前高度；需先手动布局组件树。 */
-    internal fun argumentsHeightForTest(): Int =
-        ((rootPanel.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.CENTER) as? JBSplitter)
-            ?.firstComponent?.height ?: 0
+    /** 参数区当前是否可见：Args 标题行常驻，内容区在参数编辑与结果页之间切换。 */
+    internal fun argumentsVisibleForTest(): Boolean = argumentsPanel.isVisible
 
-    /** 参数区上下不展示内容的高度（Args 标题行 + 滚动面板边框）；验证不靠固定行高。 */
-    internal fun argumentsChromeHeightForTest(): Int = argumentsChromeHeight()
+    /** 参数编辑内容是否显示在 Args 标签行下方。 */
+    internal fun argumentsBodyVisibleForTest(): Boolean = argumentCards.isVisible
+
+    /** Result / Script / Logs 结果页是否显示在 Args 标签行下方。 */
+    internal fun resultPageVisibleForTest(): Boolean = tabs.content.isVisible
+
+    /** Args 胶囊当前是否为选中态（Form/Json 模式）。 */
+    internal fun argsTabSelectedForTest(): Boolean = argsTab.isSelected
+
+    /** 测试：向 Args 胶囊派发鼠标移入/移出事件。 */
+    internal fun hoverArgsTabForTest(hover: Boolean): Boolean =
+        dispatchHoverEvent(argsTab, hover)
+
+    /** Args 胶囊当前是否处于鼠标悬停态。 */
+    internal fun argsTabHoveredForTest(): Boolean = argsTab.hoveredForTest
 
     /** 参数行字体族：输入值可能含中文，应为带中文回退的 UI 字体。 */
     internal fun parameterFontFamilyForTest(): String? =
@@ -2724,6 +3321,9 @@ class DebugNavigatorPanel(
 
     /** Args 标题字体族：与参数行同一编辑器字体。 */
     internal fun argsTabFontFamilyForTest(): String = argsTab.font.family
+
+    /** Args 标题左侧图标。 */
+    internal fun argsTabIconForTest(): Icon = argsTab.iconForTest
 
     /** Args 标题是否位于参数卡片上方。 */
     internal fun argsTabAboveArgumentsForTest(): Boolean =
@@ -2846,6 +3446,10 @@ class DebugNavigatorPanel(
         switchArgumentMode(carried)
     }
 
+    /** 参数模式下拉选项（Form/Json/Label）对应图标：用于验证模式图标尺寸。 */
+    internal fun argumentModeIconForTest(mode: String): Icon? =
+        argumentModeOptions.firstOrNull { it.text == mode }?.icon
+
     /** Args 行右侧参数模式下拉的选项文字。 */
     internal fun argumentModeOptionsForTest(): List<String> = argumentModeOptions.map { it.text }
 
@@ -2853,33 +3457,58 @@ class DebugNavigatorPanel(
     internal fun argumentModeComboSelectedForTest(): String? =
         (argumentModeCombo.selectedItem as? ArgumentModeOption)?.text
 
-    /** 参数模式下拉是否挂在 Args 标题行右侧。 */
-    internal fun argumentModeComboOnHeaderRightForTest(): Boolean =
-        (argsHeader.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === argumentModeArea
+    /** 参数模式下拉是否位于左侧竖排入口条顶部（分隔线上方、Result 图标上方）。 */
+    internal fun argumentModeComboAboveResultForTest(): Boolean =
+        tabs.isLeadingControlAboveTabsForTest(argumentModeArea)
 
-    /** 模式下拉的箭头是否已隐藏：隐藏后当前模式文字贴到 Args 行最右侧。 */
+    /** 模式下拉与 Result 图标之间的横向分隔线宽度，未布局时为 0。 */
+    internal fun argumentModeSeparatorWidthForTest(): Int =
+        tabs.leadingSeparatorWidthForTest()
+
+    /** 模式下拉的箭头是否已隐藏：隐藏后点击当前模式文字展开下拉。 */
     internal fun argumentModeComboArrowHiddenForTest(): Boolean {
         val buttons = comboBoxArrowButtons(argumentModeCombo)
         return buttons.isNotEmpty() && buttons.all { !it.isVisible && it.preferredSize.width == 0 }
     }
 
-    /** Args 行右侧留白；模式文字应贴近面板右边缘。 */
-    internal fun argumentModeRightGapForTest(): Int = argsHeader.insets.right
-
-    /** 折叠显示的模式文字对齐：右对齐才能贴住 Args 行最右侧。 */
+    /** 折叠显示的模式文字对齐：居中才能与下方图标列对齐。 */
     internal fun argumentModeFoldedAlignmentForTest(): Int {
         val option = argumentModeOptions.first { it.mode == argumentMode }
         val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
         return (rendered as? JLabel)?.horizontalAlignment ?: -1
     }
 
-    /** 折叠显示的右侧内边距：贴右但不能贴死，否则最后一个字符会被组件边缘裁掉。 */
-    internal fun argumentModeFoldedRightInsetForTest(): Int {
+    /** 折叠显示的四周内边距：左右对称，图标才能在入口条中居中。 */
+    internal fun argumentModeFoldedInsetsForTest(): Insets {
         val option = argumentModeOptions.first { it.mode == argumentMode }
         val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
         // 校验带参版本：文本布局走的是这条路径
-        return (rendered as? JComponent)?.getInsets(Insets(0, 0, 0, 0))?.right ?: -1
+        return (rendered as? JComponent)?.getInsets(Insets(0, 0, 0, 0)) ?: Insets(0, 0, 0, 0)
     }
+
+    /** 折叠显示的文案：入口条只放图标，折叠态不应带文字。 */
+    internal fun argumentModeFoldedTextForTest(): String? {
+        val option = argumentModeOptions.first { it.mode == argumentMode }
+        val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
+        return (rendered as? JLabel)?.text
+    }
+
+    /** 折叠显示的图标：入口条只放当前模式图标。 */
+    internal fun argumentModeFoldedIconForTest(): Icon? {
+        val option = argumentModeOptions.first { it.mode == argumentMode }
+        val rendered = ArgumentModeRenderer().getListCellRendererComponent(JList(), option, -1, false, false)
+        return (rendered as? JLabel)?.icon
+    }
+
+    /** 模式下拉的悬停提示：图标不展示文案，提示里补充当前模式。 */
+    internal fun argumentModeComboTooltipForTest(): String? = argumentModeCombo.toolTipText
+
+    /** 测试：向参数模式图标派发鼠标移入/移出事件。 */
+    internal fun hoverArgumentModeComboForTest(hover: Boolean): Boolean =
+        dispatchHoverEvent(argumentModeCombo, hover)
+
+    /** 参数模式图标是否处于鼠标悬停态。 */
+    internal fun argumentModeComboHoveredForTest(): Boolean = argumentModeHovered
 
     /** 布局后箭头按钮实际占用的宽度；应为 0，当前值区域才能铺满下拉宽度。 */
     internal fun argumentModeComboArrowWidthAfterLayoutForTest(): Int {
@@ -2909,12 +3538,218 @@ class DebugNavigatorPanel(
     internal fun labelTabsOnArgsRowForTest(): Boolean =
         (headerLeading.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.CENTER) === labelTabScroll
 
+    /** 测试：Args 行可见便签从左到右的标题顺序（Args / 参数 / 结果标签页）。 */
+    internal fun headerTabOrderForTest(): List<String> =
+        labelTabBar.components.filter { it.isVisible }.mapNotNull { component ->
+            when (component) {
+                argsTab -> "Args"
+                is ParameterTab -> component.text
+                else -> null
+            }
+        }
+
+    /** 测试：Args 行中标题匹配的可见便签组件。 */
+    internal fun headerTabComponentForTest(title: String): JComponent? {
+        if (isUnifiedMode()) {
+            labelTabs.values.firstOrNull { it.text == title }?.let { return it }
+            argsEditorHeader?.takeIf { it.text == title }?.let { return it }
+            tabs.paneHeaderForTestList().firstOrNull { it.text == title }?.let { return it }
+            return null
+        }
+        return labelTabBar.components.firstOrNull { component ->
+            component.isVisible && when (component) {
+                argsTab -> title == "Args"
+                is ParameterTab -> component.text == title
+                else -> false
+            }
+        } as? JComponent
+    }
+
+    /** 测试：Args 行中指定标题的便签是否处于拖动高亮。 */
+    internal fun headerTabDraggingForTest(title: String): Boolean =
+        (headerTabComponentForTest(title) as? HeaderTabDragTarget)?.isDraggingVisualForTest() == true
+
+    /** 测试：当前是否正在拖动 Args 行便签。 */
+    internal fun headerTabDragActiveForTest(): Boolean = headerTabReorder.isDraggingForTest()
+
+    /** 测试：拖动插入指示线当前的位置；未显示时为 null。 */
+    internal fun headerTabDropIndicatorForTest(): Rectangle? = headerTabReorder.dropIndicatorForTest()
+
+    /** 测试：悬浮拖动影子当前是否已显示在面板浮层上。 */
+    internal fun headerTabDragGhostShownForTest(): Boolean = rootPanel.dragGhost != null
+
+    /** 测试：拖动预览中指定便签的动画目标 x；未在拖动预览时为 null。 */
+    internal fun headerTabPreviewTargetXForTest(title: String): Int? {
+        val component = headerTabComponentForTest(title) ?: return null
+        return labelTabBar.previewTargetBounds(component)?.x
+    }
+
+    /** 测试：Result / Script / Logs 内容容器（分屏页面与落点坐标的基准）。 */
+    internal fun resultContentForTest(): JComponent = tabs.content
+
+    /** 测试：结果页落点区域（Args 参数页激活时仍保持可见的卡片容器）。 */
+    internal fun resultDropAreaForTest(): JComponent = bodyCards
+
+    /** Args 胶囊组件；分屏结果页激活时随 Args 便签条一起挂到首个窗格便签栏上。 */
+    internal fun argsTabComponentForTest(): JComponent = argsTab
+
+    /** Args 行的便签条组件；分屏结果页激活时会借用到首个窗格便签栏。 */
+    internal fun headerTabBarComponentForTest(): JComponent = labelTabBar
+
+    /** Args 标题行当前是否可见。 */
+    internal fun argsHeaderVisibleForTest(): Boolean = argsHeader.isVisible
+
+    /** 当前是否处于 Args 独立窗格（上 Args、下结果）布局。 */
+    internal fun argsPaneSplitActiveForTest(): Boolean = argsPaneSplitActive
+
+    /** 参数编辑卡片当前是否真正显示在面板可见区域内。 */
+    internal fun argumentCardsVisibleForTest(): Boolean {
+        if (!argumentCards.isVisible) return false
+        var current: java.awt.Component? = argumentCards
+        while (current != null) {
+            if (!current.isVisible) return false
+            if (current === rootPanel) return true
+            current = current.parent
+        }
+        return false
+    }
+
+    /** Args 独立窗格中上方参数编辑内容的边界；未处于该布局时为 null。 */
+    internal fun argsPaneEditorBoundsForTest(): Rectangle? {
+        if (!argsPaneSplitActive) return null
+        val location = SwingUtilities.convertPoint(argumentCards, 0, 0, rootPanel)
+        return Rectangle(location.x, location.y, argumentCards.width, argumentCards.height)
+    }
+
+    /** 测试：切回 Args 参数页。 */
+    internal fun selectArgsPageForTest() = tabs.selectArgs()
+
+    /** 测试：当前是否处于结果页分屏展示。 */
+    internal fun resultSplitActiveForTest(): Boolean = tabs.isSplitActive()
+
+    /** 测试：当前结果区分屏方向；单页时为 null。 */
+    internal fun resultSplitOrientationForTest(): ResultSplitOrientation? = tabs.splitOrientation()
+
+    /** 测试：当前内容区展示的结果页下标（按界面从左到右、从上到下顺序）。 */
+    internal fun resultVisiblePagesForTest(): List<Int> =
+        tabs.visiblePageIndices().filter { it in 0..2 }
+
+    /** 测试：当前各窗格便签组包含的结果页下标（按界面顺序）。 */
+    internal fun resultPaneGroupsForTest(): List<List<Int>> =
+        tabs.paneGroups().map { group -> group.pages.filter { it in 0..2 } }.filter { it.isNotEmpty() }
+
+    /** 测试：统一分屏分组（包含 Args 与结果页面 id）的全部窗格分组。 */
+    internal fun unifiedPaneGroupsForTest(): List<List<Int>> =
+        tabs.paneGroups().map { it.pages }
+
+    /** 测试：统一分屏分组当前展示的全部页面 id（每个窗格取活动页）。 */
+    internal fun unifiedVisiblePagesForTest(): List<Int> =
+        tabs.visiblePageIndices()
+
+    /** 测试：统一分屏分组当前全局选中页面 id（Args 页面为额外页面 id）。 */
+    internal fun unifiedSelectedPageForTest(): Int = tabs.selectedIndex
+
+    /** 测试：Label 参数对应的统一页面 id。 */
+    internal fun argsParamPageIdForTest(index: Int): Int = argsParamPageId(index)
+
+    /** 测试：Form/Json Args 编辑页对应的统一页面 id。 */
+    internal fun argsEditorPageIdForTest(): Int = ARGS_EDITOR_PAGE_ID
+
+    /** 测试：统一分屏时托管首个窗格便签栏的 Args 行容器。 */
+    internal fun unifiedHeaderHostForTest(): JComponent = paneHeadersHost
+
+    /** 测试：某结果页在内容容器中的边界；未展示时为 null。 */
+    internal fun resultPageBoundsForTest(index: Int): Rectangle? = tabs.pageBoundsForTest(index)
+
+    /** 测试：分屏窗格顶部该页的便签组件。 */
+    internal fun resultPaneHeaderForTest(index: Int): ParameterTab? = tabs.paneHeaderForTest(index)
+
+    /** 测试：分屏窗格顶部该页的便签边界；单页模式或未展示时为 null。 */
+    internal fun resultPaneHeaderBoundsForTest(index: Int): Rectangle? =
+        tabs.paneHeaderBoundsForTest(index)
+
+    /** 测试：分屏窗格顶部该页的便签是否处于选中态。 */
+    internal fun resultPaneHeaderSelectedForTest(index: Int): Boolean =
+        resultPaneHeaderBoundsForTest(index) != null && tabs.paneHeaderForTest(index)?.isSelected == true
+
+    /** 测试：分屏窗格顶部该页的便签是否处于拖动高亮状态。 */
+    internal fun resultPaneHeaderDraggingForTest(index: Int): Boolean =
+        tabs.paneHeaderForTest(index)?.isDraggingVisualForTest() == true
+
+    /** 测试：点击分屏窗格顶部的便签，切换活动窗格。 */
+    internal fun clickResultPaneHeaderForTest(index: Int): Boolean {
+        val header = tabs.paneHeaderForTest(index) ?: return false
+        if (resultPaneHeaderBoundsForTest(index) == null || header.width <= 0 || header.height <= 0) {
+            return false
+        }
+        header.dispatchEvent(
+            MouseEvent(
+                header,
+                MouseEvent.MOUSE_RELEASED,
+                System.currentTimeMillis(),
+                0,
+                JBUI.scale(8),
+                header.height / 2,
+                1,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+        return true
+    }
+
+    /** 测试：点击分屏窗格顶部便签右侧的关闭按钮。 */
+    internal fun clickResultPaneHeaderCloseForTest(index: Int): Boolean {
+        val header = tabs.paneHeaderForTest(index) ?: return false
+        val bounds = header.closeButtonBoundsForTest() ?: return false
+        if (resultPaneHeaderBoundsForTest(index) == null || bounds.width <= 0 || header.width <= 0) {
+            return false
+        }
+        header.dispatchEvent(
+            MouseEvent(
+                header,
+                MouseEvent.MOUSE_RELEASED,
+                System.currentTimeMillis(),
+                0,
+                bounds.centerX.toInt(),
+                bounds.centerY.toInt(),
+                1,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+        return true
+    }
+
+    /** 测试：拖动结果标签时当前分屏预览落点；未命中时为 null。 */
+    internal fun resultSplitPreviewSideForTest(): ResultSplitSide? = splitPreviewAnimator.side
+
+    /** 测试：拖动结果标签时当前分屏预览高亮区域目标（根面板坐标）。 */
+    internal fun resultSplitPreviewBoundsForTest(): Rectangle? = splitPreviewAnimator.targetBoundsForTest()
+
+    /** 测试：预览动画当前插值中的高亮区域；不可见时为 null。 */
+    internal fun resultSplitPreviewCurrentBoundsForTest(): Rectangle? =
+        splitPreviewAnimator.currentBoundsForTest()
+
+    /** 测试：预览是否仍处于过渡动画中。 */
+    internal fun resultSplitPreviewAnimatingForTest(): Boolean = splitPreviewAnimator.isAnimatingForTest()
+
     /** Label 模式下 Args 胶囊是否隐藏。 */
     internal fun argsTabHiddenInLabelModeForTest(): Boolean = !argsTab.isVisible
 
     /** 标签胶囊的选中态。 */
     internal fun labelTabSelectedForTest(index: Int): Boolean =
         labelTabs[index]?.isSelected ?: false
+
+    /** 测试：向 Label 模式的参数标签派发鼠标移入/移出事件。 */
+    internal fun hoverLabelTabForTest(index: Int, hover: Boolean): Boolean {
+        val tab = labelTabs[index] ?: return false
+        return dispatchHoverEvent(tab, hover)
+    }
+
+    /** Label 模式的参数标签当前是否处于鼠标悬停态。 */
+    internal fun labelTabHoveredForTest(index: Int): Boolean =
+        labelTabs[index]?.isHoveredForTest() == true
 
     /** 当前 Label 卡片展示的参数 index；未进入 Label 模式为 null。 */
     internal fun shownLabelEditorForTest(): Int? = shownLabelIndex
@@ -3054,18 +3889,101 @@ class DebugNavigatorPanel(
 
     /** 测试：打开 Script 页并创建编辑器。 */
     internal fun openScriptTabForTest() {
-        tabs.selectedIndex = tabs.indexOfComponent(scriptPage)
+        openResultPage(DebugResultTabs.SCRIPT)
         ensureScriptEditor()
     }
 
     /** 测试：切回 Result 标签页。 */
     internal fun openResultTabForTest() {
-        tabs.selectedIndex = tabs.indexOfComponent(resultPage)
+        openResultPage(DebugResultTabs.RESULT)
     }
 
-    /** 测试：当前下方标签页是否为 Script。 */
+    /** 测试：当前高亮的结果标签页是否为 Script。 */
     internal fun scriptTabSelectedForTest(): Boolean =
-        tabs.selectedIndex == tabs.indexOfComponent(scriptPage)
+        tabs.selectedIndex == DebugResultTabs.SCRIPT
+
+    /** 测试：Result / Script / Logs 左侧竖排标签条组件。 */
+    internal fun resultTabsTabStripForTest(): JComponent = tabs.tabStrip
+
+    /** 测试：点击左侧结果标签，在 Args 标签行打开对应标签页并展示。 */
+    internal fun clickResultTabForTest(index: Int) = tabs.click(index)
+
+    /** 测试：点击 Args 标签行里已打开的结果标签页。 */
+    internal fun clickResultHeaderTabForTest(index: Int) = tabs.select(index)
+
+    /** 测试：点击结果标签右侧的关闭按钮；按钮不存在或尚未布局时返回 false。 */
+    internal fun clickResultTabCloseForTest(index: Int): Boolean {
+        val tab = tabs.headerTabs.getOrNull(index) as? ParameterTab ?: return false
+        val bounds = tab.closeButtonBoundsForTest() ?: return false
+        if (bounds.width <= 0 || tab.width <= 0) {
+            return false
+        }
+        val event = MouseEvent(
+            tab,
+            MouseEvent.MOUSE_RELEASED,
+            System.currentTimeMillis(),
+            0,
+            bounds.centerX.toInt(),
+            bounds.centerY.toInt(),
+            1,
+            false,
+            MouseEvent.BUTTON1
+        )
+        tab.dispatchEvent(event)
+        return true
+    }
+
+    /** 测试：Args 标签行中已打开的结果标签页文字，顺序与标签行一致。 */
+    internal fun headerResultTabsForTest(): List<String> =
+        tabs.headerTabs.filter { it.isVisible }.map { (it as ParameterTab).text }
+
+    /** 测试：Args 行中按实际布局顺序排列的可见结果标签标题。 */
+    internal fun headerVisibleResultTabTextsForTest(): List<String> =
+        labelTabBar.components
+            .filter { it.isVisible && tabs.headerTabs.any { tab -> tab === it } }
+            .map { (it as ParameterTab).text }
+
+    /** 测试：Args 标签行中某个结果标签页是否处于选中态。 */
+    internal fun headerResultTabSelectedForTest(index: Int): Boolean =
+        tabs.isOpened(index) && (tabs.headerTabs.getOrNull(index) as? ParameterTab)?.isSelected == true
+
+    /** 测试：Args 标签行中某个结果标签页左侧的图标。 */
+    internal fun resultHeaderTabIconForTest(index: Int): Icon? =
+        (tabs.headerTabs.getOrNull(index) as? ParameterTab)?.modeIcon
+
+    /** 测试：向 Args 标签行里的结果标签页派发鼠标移入/移出事件。 */
+    internal fun hoverResultHeaderTabForTest(index: Int, hover: Boolean): Boolean {
+        val tab = tabs.headerTabs.getOrNull(index) as? ParameterTab ?: return false
+        return dispatchHoverEvent(tab, hover)
+    }
+
+    /** Args 标签行里的结果标签页是否处于鼠标悬停态。 */
+    internal fun resultHeaderTabHoveredForTest(index: Int): Boolean =
+        (tabs.headerTabs.getOrNull(index) as? ParameterTab)?.isHoveredForTest() == true
+
+    /** 测试：向左侧竖排结果标签派发鼠标移入/移出事件。 */
+    internal fun hoverLeftResultTabForTest(index: Int, hover: Boolean): Boolean =
+        tabs.hoverLeftTabForTest(index, hover)
+
+    /** 左侧竖排结果标签是否处于鼠标悬停态。 */
+    internal fun leftResultTabHoveredForTest(index: Int): Boolean =
+        tabs.leftTabHoveredForTest(index)
+
+    /** 左侧竖排结果标签当前展示的图标。 */
+    internal fun leftResultTabIconForTest(index: Int): Icon? =
+        tabs.leftTabIconForTest(index)
+
+    /** 测试：向组件派发鼠标移入/移出事件。 */
+    private fun dispatchHoverEvent(component: JComponent, hover: Boolean): Boolean {
+        val id = if (hover) MouseEvent.MOUSE_ENTERED else MouseEvent.MOUSE_EXITED
+        component.dispatchEvent(
+            MouseEvent(component, id, System.currentTimeMillis(), 0, 0, 0, 0, false)
+        )
+        return true
+    }
+
+    /** 测试：当前展示的结果页下标；展示 Args 参数编辑时为 -1。 */
+    internal fun resultTabIndexForTest(): Int = tabs.selectedIndex.takeIf { it in 0..2 } ?: -1
 
     /** 测试：Script 编辑器内当前渲染的第一条骨架错误；没有错误时为 null。 */
     internal fun scriptErrorForTest(): String? = scriptSkeletonHints?.messages()?.firstOrNull()
@@ -3131,7 +4049,7 @@ class DebugNavigatorPanel(
             LuckyDebugOpener.getInstance(project).reveal(this)
             val scriptState = scriptEditorState
             if (scriptState?.codeFile?.virtualFile === file) {
-                tabs.selectedIndex = tabs.indexOfComponent(scriptPage)
+                openResultPage(DebugResultTabs.SCRIPT)
                 ensureScriptEditor()
                 val state = scriptEditorState ?: return@reveal
                 focusDebugCodeEditor(state.editor(), state.component, state.document, line, requestFocus)
@@ -3247,38 +4165,312 @@ class DebugNavigatorPanel(
         }
         headerPanel = header
 
-        // 嵌入标签页：参数在上、结果/日志在下，分隔条可拖动。
-        // 分割条按比例分配空间，布局时按实际参数行高折算比例，参数区最多露三行。
-        val splitter = object : DividerGripSplitter(true, DEFAULT_ARGUMENTS_PROPORTION) {
-            /** 用户拖动过分隔条后不再按默认行数校准。 */
-            private var userMovedDivider = false
-
-            /** 上一次由默认行高写入的比例；用户拖动会改变 proportion。 */
-            private var appliedProportion = DEFAULT_ARGUMENTS_PROPORTION
-
-            override fun doLayout() {
-                // 组件的尺寸往往在未显示时就被设定，componentResized 不会派发；
-                // doLayout 每次布局都会执行，在这里校准默认高度才可靠。
-                if (!userMovedDivider && height > 0) {
-                    if (proportion != appliedProportion) {
-                        // 比例不是我们写入的，说明用户拖过分隔条
-                        userMovedDivider = true
-                    } else {
-                        // 小窗口下参数区最多占一半，保证结果/日志仍有空间
-                        val wanted = defaultArgumentsHeight().coerceAtMost(height / 2)
-                        appliedProportion = wanted.toFloat() / height
-                        proportion = appliedProportion
-                    }
-                }
-                super.doLayout()
-            }
-        }.apply {
-            firstComponent = argumentsPanel
-            secondComponent = tabs
+        // 头部方法展示区独占顶部一整行；下方 Args 标签行横跨整行，使第一个
+        // 参数标签贴在左侧缩进处；标签行下面左侧是竖排图标栏、右侧是内容区，
+        // Result / Script / Logs 作为标签页追加在参数标签之后
+        val bodyPanel = JPanel(BorderLayout()).apply {
+            add(argumentsPanel, BorderLayout.CENTER)
         }
-
         rootPanel.add(header, BorderLayout.NORTH)
-        rootPanel.add(splitter, BorderLayout.CENTER)
+        rootPanel.add(bodyPanel, BorderLayout.CENTER)
+    }
+
+    /**
+     * 打开结果页：在 Args 标签行追加（或切到）对应标签页并切换内容区；
+     * 首次打开 Script 时创建脚本编辑器。
+     */
+    private fun openResultPage(index: Int) {
+        if (disposed) {
+            return
+        }
+        tabs.open(index)
+        if (index == DebugResultTabs.SCRIPT) {
+            ensureScriptEditor()
+        }
+        refreshBodyContent()
+    }
+
+    /** 结果标签页状态变化：创建 Script 编辑器并同步内容卡片与标签选中态。 */
+    private fun onResultTabStateChanged() {
+        if (disposed) {
+            return
+        }
+        if (isUnifiedMode()) {
+            syncSelectedArgsPageFromTabs()
+        }
+        if (tabs.selectedIndex == DebugResultTabs.SCRIPT) {
+            ensureScriptEditor()
+        }
+        refreshBodyContent()
+        refreshArgsTabSelection()
+    }
+
+    /** 是否已进入统一分屏分组模式：Args 页面与结果页共享 IDEA 风格分组树。 */
+    private fun isUnifiedMode(): Boolean = unifiedMode && tabs.hasPaneLayout()
+
+    private fun argsParamPageId(index: Int): Int = ARGS_PARAM_PAGE_BASE + index
+
+    private fun isArgsPageId(id: Int): Boolean =
+        id == ARGS_EDITOR_PAGE_ID || id >= ARGS_PARAM_PAGE_BASE
+
+    private fun ensureArgsEditorHeader(): ParameterTab {
+        argsEditorHeader?.let { return it }
+        val header = ParameterTab(
+            label = "Args",
+            font = editorFont(),
+            onSelect = { onArgsEditorHeaderSelected() }
+        ).apply {
+            modeIcon = ArgsTabIcon
+            toolTipText = "Edit arguments"
+        }
+        argsEditorHeader = header
+        return header
+    }
+
+    private fun onArgsEditorHeaderSelected() {
+        if (isUnifiedMode()) {
+            tabs.selectPage(ARGS_EDITOR_PAGE_ID)
+        } else {
+            tabs.selectArgs()
+        }
+    }
+
+    /** 传统单页布局 Args 行中可见标签对应的统一页面 id 与组件顺序。 */
+    private fun legacyVisiblePages(): List<Pair<JComponent, Int>> {
+        val entries = ArrayList<Pair<JComponent, Int>>()
+        for (component in labelTabBar.components) {
+            if (!component.isVisible || component !is JComponent) continue
+            val id = legacyPageIdOf(component) ?: continue
+            entries += component to id
+        }
+        return entries
+    }
+
+    private fun legacyPageIdOf(component: JComponent): Int? {
+        if (component === argsTab) return ARGS_EDITOR_PAGE_ID
+        val paramIndex = labelTabs.entries.firstOrNull { it.value === component }?.key
+        if (paramIndex != null) return argsParamPageId(paramIndex)
+        val resultIndex = tabs.headerTabs.indexOf(component)
+        return resultIndex.takeIf { it >= 0 && tabs.isOpened(it) }
+    }
+
+    private fun legacyActivePageId(): Int {
+        val selected = tabs.selectedIndex
+        if (selected in 0..2) return selected
+        if (argumentMode == ArgumentMode.LABEL) {
+            selectedLabelIndex?.takeIf { labelTabs.containsKey(it) }?.let { return argsParamPageId(it) }
+            labelTabs.keys.firstOrNull()?.let { return argsParamPageId(it) }
+        }
+        return ARGS_EDITOR_PAGE_ID
+    }
+
+    /** 把当前参数模式的 Args 页面注册进统一分屏树。 */
+    private fun ensureUnifiedArgsPagesForMode() {
+        if (argumentMode == ArgumentMode.LABEL) {
+            for (parameter in target.parameters) {
+                val header = labelTabs[parameter.index] ?: continue
+                val page = ensureLabelPage(parameter)
+                tabs.registerExtraPage(argsParamPageId(parameter.index), page.component, header)
+            }
+        } else {
+            val header = ensureArgsEditorHeader()
+            val card = when (argumentMode) {
+                ArgumentMode.FORM -> CARD_FORM
+                ArgumentMode.JSON -> CARD_JSON
+                ArgumentMode.LABEL -> CARD_LABEL
+            }
+            (argumentCards.layout as CardLayout).show(argumentCards, card)
+            argumentCards.isVisible = true
+            tabs.registerExtraPage(ARGS_EDITOR_PAGE_ID, argumentCards, header)
+        }
+    }
+
+    /** 首次从 Args 行任意标签拖出分屏：把所有当前页面收进统一分组树。 */
+    private fun enterUnifiedSplit(
+        sourcePage: Int,
+        side: ResultSplitSide,
+        legacyEntries: List<Pair<JComponent, Int>>
+    ): Boolean {
+        val orderedIds = legacyEntries.map { it.second }.distinct()
+        if (sourcePage !in orderedIds) return false
+        ensureUnifiedArgsPagesForMode()
+        val activeId = legacyActivePageId()
+        unifiedMode = true
+        labelTabBar.isVisible = false
+        paneHeadersHost.isVisible = true
+        // 统一分屏后把左侧竖排工具栏收进首个窗格，让下方/右侧窗格占满整行不留白
+        contentRow.remove(tabs.tabStrip)
+        tabs.setFirstPaneSidebar(tabs.tabStrip)
+        val remainingIds = orderedIds.filter { it != sourcePage }
+        val sourceIndex = orderedIds.indexOf(sourcePage)
+        val neighbor = orderedIds.getOrNull(sourceIndex + 1) ?: orderedIds.getOrNull(sourceIndex - 1)
+        val targetActive = if (activeId != sourcePage && activeId in remainingIds) {
+            activeId
+        } else {
+            neighbor?.takeIf { it in remainingIds } ?: remainingIds.firstOrNull() ?: orderedIds.first()
+        }
+        return tabs.startUnifiedSplit(orderedIds, sourcePage, side, targetActive)
+    }
+
+    /** 参数模式切换后把统一分组树里的 Args 页面替换为新模式的页面集合。 */
+    private fun reconfigureUnifiedArgsPages() {
+        if (!isUnifiedMode()) return
+        val oldIds = tabs.extraPageIds().toSet()
+        val newIds: List<Int>
+        if (argumentMode == ArgumentMode.LABEL) {
+            val orderedParams = labelTabBar.components.mapNotNull { component ->
+                labelTabs.entries.firstOrNull { it.value === component }?.key
+            }.ifEmpty { target.parameters.map { it.index } }.distinct()
+            newIds = orderedParams.map { argsParamPageId(it) }
+            for (paramIndex in orderedParams) {
+                val parameter = target.parameters.firstOrNull { it.index == paramIndex } ?: continue
+                val header = labelTabs[paramIndex] ?: continue
+                val page = ensureLabelPage(parameter)
+                tabs.registerExtraPage(argsParamPageId(paramIndex), page.component, header)
+            }
+        } else {
+            newIds = listOf(ARGS_EDITOR_PAGE_ID)
+            val card = when (argumentMode) {
+                ArgumentMode.FORM -> CARD_FORM
+                ArgumentMode.JSON -> CARD_JSON
+                ArgumentMode.LABEL -> CARD_LABEL
+            }
+            (argumentCards.layout as CardLayout).show(argumentCards, card)
+            argumentCards.isVisible = true
+            if (!tabs.isExtraPage(ARGS_EDITOR_PAGE_ID)) {
+                val header = ensureArgsEditorHeader()
+                tabs.registerExtraPage(ARGS_EDITOR_PAGE_ID, argumentCards, header)
+            }
+            argumentCards.revalidate()
+            argumentCards.repaint()
+        }
+        val newSet = newIds.toSet()
+        if (oldIds != newSet) {
+            val selectedNew = when {
+                isArgsPageId(tabs.selectedIndex) -> when {
+                    argumentMode == ArgumentMode.LABEL -> {
+                        selectedLabelIndex?.takeIf { labelTabs.containsKey(it) }
+                            ?.let { argsParamPageId(it) }
+                            ?: newIds.firstOrNull()
+                    }
+                    else -> ARGS_EDITOR_PAGE_ID
+                }
+                tabs.selectedIndex >= 0 -> tabs.selectedIndex
+                else -> newIds.firstOrNull()
+            }
+            tabs.replaceExtraPages(oldIds, newIds, selectedNew)
+            (oldIds - newSet).forEach { tabs.unregisterExtraPage(it) }
+        }
+        if (argumentMode == ArgumentMode.LABEL) {
+            val current = selectedLabelIndex?.takeIf { labelTabs.containsKey(it) }
+                ?: labelTabs.keys.firstOrNull()
+            if (current != null) {
+                selectedLabelIndex = current
+                showLabelEditor(current)
+            }
+        } else {
+            syncArgumentModeCombo()
+        }
+        syncArgsTabPlacement()
+    }
+
+    /** 统一模式下根据当前选中页面同步 Args 编辑内容/当前参数。 */
+    private fun syncSelectedArgsPageFromTabs() {
+        val selected = tabs.selectedIndex
+        if (selected >= ARGS_PARAM_PAGE_BASE) {
+            val index = selected - ARGS_PARAM_PAGE_BASE
+            if (labelTabs.containsKey(index)) {
+                selectedLabelIndex = index
+                showLabelEditor(index)
+            }
+        } else if (selected == ARGS_EDITOR_PAGE_ID) {
+            val card = when (argumentMode) {
+                ArgumentMode.FORM -> CARD_FORM
+                ArgumentMode.JSON -> CARD_JSON
+                ArgumentMode.LABEL -> CARD_LABEL
+            }
+            (argumentCards.layout as CardLayout).show(argumentCards, card)
+            argumentCards.isVisible = true
+            syncArgumentModeCombo()
+            argumentCards.revalidate()
+            argumentCards.repaint()
+        }
+    }
+
+    /** 内容区在 Args 参数编辑与 Result/Script/Logs 页之间切换。 */
+    private fun refreshBodyContent() {
+        if (isUnifiedMode()) {
+            (bodyCards.layout as CardLayout).show(bodyCards, CARD_RESULT_PAGES)
+            tabs.content.isVisible = true
+            syncArgsTabPlacement()
+            argsHeader.revalidate()
+            tabs.content.revalidate()
+            bodyCards.revalidate()
+            bodyCards.repaint()
+            return
+        }
+        val resultActive = tabs.hasSelection
+        (bodyCards.layout as CardLayout).show(
+            bodyCards,
+            if (resultActive) CARD_RESULT_PAGES else CARD_ARGUMENTS
+        )
+        argumentCards.isVisible = !resultActive
+        tabs.content.isVisible = resultActive
+        paneHeadersHost.isVisible = false
+        labelTabBar.isVisible = true
+        syncArgsTabPlacement()
+        bodyCards.revalidate()
+        bodyCards.repaint()
+    }
+
+    /**
+     * 同步 Args 行便签条状态：Args 行与左侧工具栏位置始终固定。
+     * 统一分屏模式下 Args 行托管首个窗格便签栏（含 Args 参数页与结果页），
+     * 传统单页模式仍使用原有 labelTabBar。
+     */
+    private fun syncArgsTabPlacement() {
+        if (!argsHeader.isVisible) {
+            argsHeader.isVisible = true
+        }
+        if (isUnifiedMode()) {
+            labelTabBar.isVisible = false
+            paneHeadersHost.isVisible = true
+        } else {
+            labelTabBar.isVisible = true
+            paneHeadersHost.isVisible = false
+            labelTabBar.border = JBUI.Borders.emptyLeft(-JBUI.scale(6))
+        }
+        labelTabBar.revalidate()
+        paneHeadersHost.revalidate()
+        argsTabsRow.revalidate()
+        argsHeader.revalidate()
+        argumentsPanel.revalidate()
+        argumentsPanel.repaint()
+    }
+
+    /** 同步 Args 标签行选中态：统一分屏时由各窗格便签自行维护选中态。 */
+    private fun refreshArgsTabSelection() {
+        if (isUnifiedMode()) {
+            tabs.refreshSelectionVisuals()
+            return
+        }
+        val argsActive = !tabs.hasSelection
+        if (argumentMode == ArgumentMode.LABEL) {
+            labelTabs.forEach { (index, tab) ->
+                tab.isSelected = argsActive && index == selectedLabelIndex
+            }
+            argsTab.isSelected = false
+        } else {
+            argsTab.isSelected = argsActive
+        }
+        tabs.refreshSelectionVisuals()
+        labelTabBar.revalidate()
+        labelTabBar.repaint()
+    }
+
+    /** 点击传统 Args 胶囊：切回 Args 参数页。 */
+    private fun onArgsTabClicked() {
+        tabs.selectArgs()
     }
 
     /**
@@ -3293,9 +4485,9 @@ class DebugNavigatorPanel(
         }
         appliedLeftInset = inset
         headerPanel?.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), JBUI.scale(6))
-        // Args 行右侧不留白，模式下拉文字直接贴到面板右边缘
+        // Args 行右侧不留白，仍占据整个内容区宽度
         argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), 0)
-        tabs.border = EmptyBorder(Insets(0, assignedLeftInset(), 0, 0))
+        tabs.setLeftInset(assignedLeftInset())
         rootPanel.revalidate()
         rootPanel.repaint()
     }
@@ -3307,48 +4499,6 @@ class DebugNavigatorPanel(
     /** 内容区边框：上/下/右用给定的设备像素，左侧统一对齐到当前缩进。 */
     private fun contentLeftBorder(top: Int, bottom: Int, right: Int): EmptyBorder =
         EmptyBorder(Insets(top, assignedLeftInset(), bottom, right))
-
-    /**
-     * 参数区默认高度：最多露出三行参数。
-     *
-     * 行高不写死像素：参数行不超过三行时直接取表单内容的自然高度，
-     * 参数模块与输入框贴合、底部不留空白；超过三行则只取前三个可见行的
-     * 实际布局高度，其余参数滚动查看。
-     */
-    private fun defaultArgumentsHeight(): Int {
-        val contentHeight = parameterPanel.preferredSize.height
-        val shownHeight = if (parameterRowCount <= DEFAULT_ARGUMENT_ROW_COUNT) {
-            // 不超过三行：跟随内容自然高度，输入框刚好占满参数区
-            contentHeight
-        } else {
-            val rows = argumentRowHeights()
-            if (rows.size < DEFAULT_ARGUMENT_ROW_COUNT) contentHeight else rows.take(DEFAULT_ARGUMENT_ROW_COUNT).sum()
-        }
-        return argumentsChromeHeight() + shownHeight
-    }
-
-    /** 参数区上下不展示内容的高度：Args 标题行 + 滚动面板边框。 */
-    private fun argumentsChromeHeight(): Int {
-        val headerHeight = argsHeader.preferredSize.height
-        val scrollInsets = parameterScroll.border?.getBorderInsets(parameterScroll) ?: Insets(0, 0, 0, 0)
-        return headerHeight + scrollInsets.top + scrollInsets.bottom
-    }
-
-    /**
-     * 参数表单实际布局出的行高。
-     *
-     * GridBagLayout 的行高缓存只在 layoutContainer 时填充，preferredSize 不会写入；
-     * 所以先按首选尺寸排练一次布局（面板未显示，不会影响最终外观），再读行高。
-     * 读到的行高已包含行内控件高度与表单行 insets。
-     */
-    private fun argumentRowHeights(): IntArray {
-        val layout = parameterPanel.layout as? GridBagLayout ?: return IntArray(0)
-        val preferred = parameterPanel.preferredSize
-        parameterPanel.setSize(preferred.width, preferred.height)
-        layout.layoutContainer(parameterPanel)
-        val dimensions = layout.getLayoutDimensions()
-        return if (dimensions.size > 1) dimensions[1] else IntArray(0)
-    }
 
     /** 两行 tooltip：状态提示（可选）+ 路径与方法名 + 模块与签名；尖括号必须转义。 */
     private fun targetTooltip(): String {
@@ -3513,7 +4663,6 @@ class DebugNavigatorPanel(
         groupHeaders.clear()
         parameterPageRows.clear()
         if (target.parameters.isEmpty()) {
-            parameterRowCount = 0
             parameterPanel.add(JBLabel("No arguments").apply { font = editorFont() })
             return
         }
@@ -3521,7 +4670,6 @@ class DebugNavigatorPanel(
         for (parameter in target.parameters) {
             row = addParameterGroup(parameter, row)
         }
-        parameterRowCount = row
         parameterPanel.add(
             JPanel(),
             GridBagConstraints().apply {
@@ -4307,7 +5455,7 @@ class DebugNavigatorPanel(
     private fun startContainer(current: Module, message: String) {
         val webServer = webServerCheckBox.isSelected
         webServerHint = null
-        tabs.selectedIndex = 0
+        openResultPage(DebugResultTabs.RESULT)
         setBusy(true, message)
         resultView.showLoading(message, current.name)
         AppExecutorUtil.getAppExecutorService().execute {
@@ -4325,7 +5473,7 @@ class DebugNavigatorPanel(
             ui {
                 setBusy(false, "")
                 refreshSnapshot()
-                tabs.selectedIndex = 0
+                openResultPage(DebugResultTabs.RESULT)
                 if (result is DebugContainerService.StartResult.Ready) {
                     // 启动成功后直接运行当前方法；启动耗时随这次调用写入历史
                     pendingStartupMs = startupMs
@@ -4557,9 +5705,9 @@ class DebugNavigatorPanel(
     }
 
     private fun renderOutcome(outcome: DebugCallOutcome) {
-        // 方法执行结束（成功或失败）后统一回到 Result 页，
+        // 方法执行结束（成功或失败）后统一打开（或切到）Result 标签页，
         // 用户即使停留在 Script/Logs 也不会错过本次结果
-        tabs.selectedIndex = tabs.indexOfComponent(resultPage)
+        openResultPage(DebugResultTabs.RESULT)
         when (outcome) {
             is DebugCallOutcome.Success -> resultView.showSuccess(
                 // 普通调用的展示类型取组件视角（继承方法的声明视角是 E / Result<E>）；
@@ -4602,7 +5750,7 @@ class DebugNavigatorPanel(
 
     private fun showMessage(message: String) {
         resultView.showMessage(message)
-        tabs.selectedIndex = 0
+        openResultPage(DebugResultTabs.RESULT)
     }
 
     /**
@@ -4926,20 +6074,21 @@ class DebugNavigatorPanel(
      */
     private fun switchArgumentMode(carried: Map<String, String> = emptyMap()) {
         val mode = argumentMode
-        val labelMode = mode == ArgumentMode.LABEL
-        // Args 行左侧：Label 隐藏 Args 胶囊，参数标签从原 Args 位置开始
-        argsTab.isVisible = !labelMode
-        labelTabScroll.isVisible = labelMode
-        if (labelMode) {
-            rebuildLabelTabs()
-        }
+        // Args 行标签重建：Args 胶囊/参数标签后接已打开的 Result/Script/Logs 标签
+        labelTabScroll.isVisible = true
+        rebuildHeaderTabs()
         val card = when (mode) {
             ArgumentMode.FORM -> CARD_FORM
             ArgumentMode.JSON -> CARD_JSON
             ArgumentMode.LABEL -> CARD_LABEL
         }
         (argumentCards.layout as CardLayout).show(argumentCards, card)
-        // Label 编辑器已在 rebuildLabelTabs 中创建，此时才能把值写进去
+        syncArgsTabPlacement()
+        refreshArgsTabSelection()
+        if (isUnifiedMode()) {
+            reconfigureUnifiedArgsPages()
+        }
+        // Label 编辑器已在 rebuildHeaderTabs 中创建，此时才能把值写进去
         applyArgumentValues(carried)
         // 图标工具栏只服务 JSON 编辑，其它模式不显示
         jsonToolbar.component.isVisible = mode == ArgumentMode.JSON
@@ -5059,45 +6208,195 @@ class DebugNavigatorPanel(
         }
     }
 
-    /** 重建参数标签栏；同时准备好每个参数的编辑页，切换标签只切卡片。 */
-    private fun rebuildLabelTabs() {
+    /** 同步 Args 行标签顺序：保留拖过后的相对顺序，新出现的标签按默认顺序补入。 */
+    private fun syncHeaderTabOrder() {
+        val canonical = ArrayList<HeaderTabKey>()
+        canonical += HeaderTabKey.Args
+        target.parameters.forEach { canonical += HeaderTabKey.Parameter(it.index) }
+        for (index in tabs.headerTabs.indices) {
+            canonical += HeaderTabKey.ResultPage(index)
+        }
+        val valid = canonical.toSet()
+        headerTabOrder.retainAll(valid)
+        for (key in canonical) {
+            if (key !in headerTabOrder) {
+                headerTabOrder.add(key)
+            }
+        }
+    }
+
+    /** 重建 Args 行标签：按 headerTabOrder 顺序添加 Args/参数标签与结果标签页。 */
+    private fun rebuildHeaderTabs() {
+        syncHeaderTabOrder()
+        // 复用中的 Args/结果标签会从便签栏摘下再挂回；先清掉悬停态，
+        // 否则鼠标已不在标签上时仍残留悬停底色
+        argsTab.clearHoverState()
+        tabs.headerTabs.forEach { (it as? ParameterTab)?.clearHoverState() }
         labelTabBar.removeAll()
         labelTabs.clear()
-        for (parameter in target.parameters) {
-            val page = ensureLabelPage(parameter)
-            val tab = ParameterTab(
-                label = parameter.name,
-                font = editorFont(),
-                onSelect = { selectParameterTab(parameter.index) },
-                onModeIconClick = { showLabelModePopup(parameter, it) }
-            ).apply {
-                // 模式入口：标签文字左侧的图标，不显示模式文字
-                modeIcon = labelModeIconOf(page.mode)
-                toolTipText = labelModeHint(page.mode)
+        val parametersByIndex = target.parameters.associateBy { it.index }
+        if (argumentMode == ArgumentMode.LABEL) {
+            argsTab.isVisible = false
+            val hasParameters = parametersByIndex.isNotEmpty()
+            var placeholderAdded = false
+            for (key in headerTabOrder) {
+                when (key) {
+                    HeaderTabKey.Args -> Unit
+                    is HeaderTabKey.Parameter -> {
+                        val parameter = parametersByIndex[key.index] ?: continue
+                        val page = ensureLabelPage(parameter)
+                        val tab = ParameterTab(
+                            label = parameter.name,
+                            font = editorFont(),
+                            onSelect = { selectParameterTab(parameter.index) },
+                            onModeIconClick = { showLabelModePopup(parameter, it) }
+                        ).apply {
+                            // 模式入口：标签文字左侧的图标，不显示模式文字
+                            modeIcon = labelModeIconOf(page.mode)
+                            toolTipText = labelModeHint(page.mode)
+                            dragHandler = headerTabReorder
+                        }
+                        labelTabs[parameter.index] = tab
+                        labelTabBar.add(tab)
+                    }
+
+                    is HeaderTabKey.ResultPage -> {
+                        if (!hasParameters && !placeholderAdded) {
+                            labelTabBar.add(JBLabel("No arguments").apply { font = editorFont() })
+                            placeholderAdded = true
+                        }
+                        labelTabBar.add(tabs.headerTabs[key.index])
+                    }
+                }
             }
-            labelTabs[parameter.index] = tab
-            labelTabBar.add(tab)
+            if (labelTabs.isEmpty() && !placeholderAdded) {
+                labelTabBar.add(JBLabel("No arguments").apply { font = editorFont() })
+            }
+            val current = selectedLabelIndex
+            if (current == null || !labelTabs.containsKey(current)) {
+                selectedLabelIndex = labelTabs.keys.firstOrNull()
+            }
+            showLabelEditor(selectedLabelIndex)
+        } else {
+            argsTab.isVisible = true
+            for (key in headerTabOrder) {
+                when (key) {
+                    HeaderTabKey.Args -> labelTabBar.add(argsTab)
+                    is HeaderTabKey.Parameter -> Unit
+                    is HeaderTabKey.ResultPage -> labelTabBar.add(tabs.headerTabs[key.index])
+                }
+            }
         }
-        if (labelTabs.isEmpty()) {
-            labelTabBar.add(JBLabel("No arguments").apply { font = editorFont() })
+        refreshArgsTabSelection()
+    }
+
+    /**
+     * 拖动释放后的顺序回调：只移动被拖动的标签键，隐藏标签的槽位保持不变，
+     * 避免关闭的结果标签页重新打开时位置漂移。
+     */
+    private fun reorderHeaderTabs(newVisible: List<JComponent>, moved: JComponent) {
+        val movedKey = headerTabKeyOf(moved) ?: return
+        val newKeys = newVisible.mapNotNull { headerTabKeyOf(it) }
+        val movedPos = newKeys.indexOf(movedKey)
+        if (movedPos < 0) {
+            return
         }
-        val current = selectedLabelIndex
-        if (current == null || !labelTabs.containsKey(current)) {
-            selectedLabelIndex = labelTabs.keys.firstOrNull()
+        headerTabOrder.remove(movedKey)
+        val nextKey = newKeys.drop(movedPos + 1).firstOrNull()
+        if (nextKey != null) {
+            val anchor = headerTabOrder.indexOf(nextKey).takeIf { it >= 0 } ?: headerTabOrder.size
+            headerTabOrder.add(anchor, movedKey)
+        } else {
+            val prevKey = newKeys.take(movedPos).lastOrNull()
+            val anchor = prevKey?.let { headerTabOrder.indexOf(it) + 1 }?.takeIf { it > 0 }
+                ?: headerTabOrder.size
+            headerTabOrder.add(anchor, movedKey)
         }
-        labelTabs.forEach { (index, tab) -> tab.isSelected = index == selectedLabelIndex }
-        showLabelEditor(selectedLabelIndex)
+        applyHeaderTabOrder()
+    }
+
+    /** 按当前顺序模型重排标签栏组件；不重建控件、不影响选中态与编辑内容。 */
+    private fun applyHeaderTabOrder() {
+        syncLabelTabMapOrder()
+        val keyedOrdered = headerTabOrder
+            .mapNotNull { key -> headerTabComponentOf(key)?.takeIf { it.parent === labelTabBar } }
+            .distinct()
+        val current = labelTabBar.components.toList()
+        val ordered = ArrayList<Component>(current.size)
+        var keyedCursor = 0
+        for (component in current) {
+            val isKeyedSlot = keyedOrdered.any { it === component }
+            if (isKeyedSlot && keyedCursor < keyedOrdered.size) {
+                ordered += keyedOrdered[keyedCursor++]
+            } else if (!isKeyedSlot) {
+                // 非标签组件（如占位文字）留在原来的槽位
+                ordered += component
+            }
+        }
+        while (keyedCursor < keyedOrdered.size) {
+            ordered += keyedOrdered[keyedCursor++]
+        }
+        for ((index, component) in ordered.withIndex()) {
+            if (labelTabBar.getComponentZOrder(component) != index) {
+                labelTabBar.setComponentZOrder(component, index)
+            }
+        }
         labelTabBar.revalidate()
         labelTabBar.repaint()
     }
 
-    /** 选中某个参数页：只切换标签选中态与编辑页卡片，编辑器内容不重建。 */
+    /** 参数标签映射也按可见顺序重排，默认选中与测试读取都跟随界面顺序。 */
+    private fun syncLabelTabMapOrder() {
+        if (labelTabs.size <= 1) {
+            return
+        }
+        val reordered = LinkedHashMap<Int, ParameterTab>()
+        for (key in headerTabOrder) {
+            if (key is HeaderTabKey.Parameter) {
+                labelTabs[key.index]?.let { reordered[key.index] = it }
+            }
+        }
+        for ((index, tab) in labelTabs) {
+            if (index !in reordered) {
+                reordered[index] = tab
+            }
+        }
+        labelTabs.clear()
+        labelTabs.putAll(reordered)
+    }
+
+    private fun headerTabKeyOf(component: Component): HeaderTabKey? {
+        if (component === argsTab) {
+            return HeaderTabKey.Args
+        }
+        labelTabs.entries.firstOrNull { it.value === component }?.let { return HeaderTabKey.Parameter(it.key) }
+        val resultIndex = tabs.headerTabs.indexOfFirst { it === component }
+        return if (resultIndex >= 0) HeaderTabKey.ResultPage(resultIndex) else null
+    }
+
+    private fun headerTabComponentOf(key: HeaderTabKey): Component? = when (key) {
+        HeaderTabKey.Args -> argsTab
+        is HeaderTabKey.Parameter -> labelTabs[key.index]
+        is HeaderTabKey.ResultPage -> tabs.headerTabs.getOrNull(key.index)
+    }
+
+    /** 选中某个参数页：切回 Args 内容并切换参数标签与编辑页卡片。 */
     private fun selectParameterTab(index: Int) {
         if (index !in labelTabs) {
             return
         }
         selectedLabelIndex = index
-        labelTabs.forEach { (i, tab) -> tab.isSelected = i == index }
+        if (isUnifiedMode()) {
+            val pageId = argsParamPageId(index)
+            if (tabs.selectedIndex == pageId) {
+                showLabelEditor(index)
+            } else {
+                tabs.selectPage(pageId)
+            }
+            return
+        }
+        tabs.selectArgs()
+        refreshArgsTabSelection()
         showLabelEditor(index)
     }
 
@@ -5120,7 +6419,9 @@ class DebugNavigatorPanel(
         val parameter = target.parameters.firstOrNull { it.index == index } ?: return
         val page = ensureLabelPage(parameter)
         shownLabelIndex = parameter.index
-        (labelEditorCards.layout as CardLayout).show(labelEditorCards, labelCardName(parameter.index))
+        if (!isUnifiedMode()) {
+            (labelEditorCards.layout as CardLayout).show(labelEditorCards, labelCardName(parameter.index))
+        }
         page.refreshComments()
         page.updateToolbar()
         // 首次显示/切回参数页时重新检查当前值，包括模板默认值
@@ -5131,8 +6432,13 @@ class DebugNavigatorPanel(
                 page.refreshValidation()
             }
         }
-        labelEditorCards.revalidate()
-        labelEditorCards.repaint()
+        if (isUnifiedMode()) {
+            page.component.revalidate()
+            page.component.repaint()
+        } else {
+            labelEditorCards.revalidate()
+            labelEditorCards.repaint()
+        }
     }
 
     /**
@@ -5255,6 +6561,8 @@ class DebugNavigatorPanel(
     /** 参数模式下拉跟随模式状态；程序化同步不触发切模式回调，避免互相重入。 */
     private fun syncArgumentModeCombo() {
         val option = argumentModeOptions.first { it.mode == argumentMode }
+        // 折叠态只显示图标，悬停提示同步当前模式
+        argumentModeCombo.toolTipText = argumentModeHint(argumentMode)
         if (argumentModeCombo.selectedItem == option) {
             return
         }
@@ -5265,6 +6573,15 @@ class DebugNavigatorPanel(
             updatingArgumentMode = false
         }
         argumentModeCombo.revalidate()
+        argumentModeCombo.repaint()
+    }
+
+    /** 参数模式图标悬停态变化时重绘悬停底色。 */
+    private fun updateArgumentModeHovered(value: Boolean) {
+        if (argumentModeHovered == value) {
+            return
+        }
+        argumentModeHovered = value
         argumentModeCombo.repaint()
     }
 
@@ -5364,6 +6681,7 @@ class DebugNavigatorPanel(
         busySpinner.stop()
         alarm.cancelAllRequests()
         Disposer.dispose(alarmDisposable)
+        splitPreviewAnimator.dispose()
         resultView.dispose()
         logView.dispose()
         // 编辑器已随 alarmDisposable 销毁，虚拟参数文件最后置为失效
@@ -5461,24 +6779,25 @@ class DebugNavigatorPanel(
             cellHasFocus: Boolean
         ): Component {
             val option = value ?: return JBLabel()
-            return object : JBLabel(option.text) {
+            // 折叠显示只放图标，不放文案；弹出列表仍展示图标 + 模式文字
+            return object : JBLabel(if (index < 0) "" else option.text) {
                 // ComboBox 绘制当前值时会 setForeground 覆盖模式色，这里固定返回
                 override fun getForeground(): Color = option.color
 
                 // 平台绘制当前值时会清空 JLabel 的 border，内边距必须由 insets 提供；
                 // BasicLabelUI 排文本只走带参 getInsets(Insets)，而 JComponent 无 border 时
-                // 该实现会把 insets 归零，所以两个版本都要覆写，右侧留白才真正生效
-                override fun getInsets(): Insets = JBUI.insets(0, 4, 0, 6)
+                // 该实现会把 insets 归零，所以两个版本都要覆写，左右留白对称才能居中
+                override fun getInsets(): Insets = JBUI.insets(0, 2, 0, 2)
 
                 override fun getInsets(insets: Insets?): Insets =
-                    (insets ?: Insets(0, 0, 0, 0)).apply { set(0, JBUI.scale(4), 0, JBUI.scale(6)) }
+                    (insets ?: Insets(0, 0, 0, 0)).apply { set(0, JBUI.scale(2), 0, JBUI.scale(2)) }
             }.apply {
                 icon = option.icon
                 font = editorFont()
                 iconTextGap = JBUI.scale(3)
                 if (index < 0) {
-                    // 折叠显示铺满整个下拉宽度，右对齐才能让文字贴住 Args 行右边缘
-                    horizontalAlignment = SwingConstants.RIGHT
+                    // 折叠显示铺满整个下拉宽度，居中与下方图标列对齐
+                    horizontalAlignment = SwingConstants.CENTER
                 } else if (list != null) {
                     // 弹出列表需要可见的选中背景；折叠显示由 ComboBox 自己绘制
                     isOpaque = true
@@ -5584,6 +6903,15 @@ class DebugNavigatorPanel(
 
     companion object {
 
+        private const val CARD_ARGUMENTS = "arguments"
+        private const val CARD_RESULT_PAGES = "result-pages"
+        private const val CARD_ARGS_PANE_SPLIT = "args-pane-split"
+
+        /** 统一分屏分组里的 Args 编辑页（Form/Json）页面 id。 */
+        private const val ARGS_EDITOR_PAGE_ID = 100
+
+        /** Label 模式各参数页的页面 id 基址：ARGS_PARAM_PAGE_BASE + parameter.index。 */
+        private const val ARGS_PARAM_PAGE_BASE = 1000
         private const val CARD_FORM = "form"
         private const val CARD_JSON = "json"
         private const val CARD_LABEL = "label"
@@ -5601,6 +6929,16 @@ class DebugNavigatorPanel(
         private val LABEL_MODE_COLOR = JBColor(Color(0x3574F0), Color(0x548AF7))
         private const val ARGUMENT_MODE_HINT =
             "Switch between the form, JSON and per-parameter tab editors"
+
+        /** 参数模式入口的悬停提示：图标不展示文案，提示里补充当前模式。 */
+        private fun argumentModeHint(mode: ArgumentMode): String {
+            val current = when (mode) {
+                ArgumentMode.FORM -> "Form"
+                ArgumentMode.JSON -> "Json"
+                ArgumentMode.LABEL -> "Label"
+            }
+            return "$ARGUMENT_MODE_HINT (current: $current)"
+        }
         // Label 页单参数的传参方式：Simple 字面量、Json 参数 JSON、Java 构造代码
         private val LABEL_MODE_OPTIONS: List<LabelModeOption> = listOf(
             LabelModeOption("Simple", FORM_MODE_COLOR, FormModeIcon, DebugLabelMode.SIMPLE),
@@ -5648,9 +6986,6 @@ class DebugNavigatorPanel(
         private const val DESCRIPTION_PREVIEW_LENGTH = 16
         // 对象字段相对分组标题的缩进像素
         private const val FIELD_INDENT = 18
-        // 参数区默认高度：首次布局时按实际参数行数折算分割比例，最多露三行
-        private const val DEFAULT_ARGUMENTS_PROPORTION = 0.4f
-        private const val DEFAULT_ARGUMENT_ROW_COUNT = 3
         // JSON 编辑器的虚拟文件名：扩展名决定语言与折叠构建器
         private const val JSON_EDITOR_FILE_NAME = "lucky-arguments.json"
         // Label 模式单参数编辑器的虚拟文件名前缀，扩展名同样决定 JSON 语言
@@ -5681,21 +7016,117 @@ class DebugNavigatorPanel(
  * 主题选中底色 + 1px 主题描边 + 平台圆角；字号取参数区的编辑器字体，
  * 与下方参数行保持同一排版。
  */
-private class ArgsTab(text: String, font: Font) : JComponent() {
+private class ArgsTab(
+    text: String,
+    font: Font,
+    private val onClick: () -> Unit = {}
+) : JComponent(), HeaderTabDragTarget {
+
+    /** 拖动排序回调：Args 胶囊与参数/结果标签页在同一行拖动换位。 */
+    override var dragHandler: TabDragHandler? = null
+
+    private var draggingVisual = false
+
+    override fun setDraggingVisual(dragging: Boolean) {
+        if (draggingVisual == dragging) return
+        draggingVisual = dragging
+        repaint()
+    }
+
+    override fun isDraggingVisualForTest(): Boolean = draggingVisual
 
     private val label = text
+
+    private val icon: Icon = ArgsTabIcon
+
+    /** 图标与文字间距：与参数标签的模式图标保持一致。 */
+    private val iconTextGap = JBUI.scale(4)
+
+    var isSelected: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            repaint()
+        }
+
+    private var hovered = false
+
+    /** 供测试读取鼠标是否悬停在标签上。 */
+    val hoveredForTest: Boolean get() = hovered
+
+    /** 供测试读取标题左侧图标。 */
+    val iconForTest: Icon get() = icon
 
     init {
         this.font = font
         isOpaque = false
+        cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
+        // 同一个 MouseAdapter 同时注册到 MouseListener 与 MouseMotionListener：
+        // 拖动事件（mouseDragged）只派发给 MouseMotionListener
+        val interaction = object : MouseAdapter() {
+            override fun mouseEntered(e: MouseEvent) {
+                updateHovered(true)
+            }
+
+            override fun mouseExited(e: MouseEvent) {
+                updateHovered(false)
+            }
+
+            override fun mousePressed(e: MouseEvent) {
+                if (SwingUtilities.isLeftMouseButton(e)) {
+                    dragHandler?.onTabPressed(this@ArgsTab, e)
+                }
+            }
+
+            override fun mouseDragged(e: MouseEvent) {
+                dragHandler?.onTabDragged(this@ArgsTab, e)
+            }
+
+            override fun mouseReleased(e: MouseEvent) {
+                if (dragHandler?.onTabReleased(this@ArgsTab, e) == true) {
+                    return
+                }
+                if (SwingUtilities.isLeftMouseButton(e) && contains(e.point)) {
+                    onClick()
+                }
+            }
+        }
+        addMouseListener(interaction)
+        addMouseMotionListener(interaction)
+        addComponentListener(object : ComponentAdapter() {
+            override fun componentHidden(e: ComponentEvent) {
+                clearHoverState()
+            }
+        })
+    }
+
+    /** 清掉悬停态；标签被重建或重新挂载时避免残留悬停底色。 */
+    internal fun clearHoverState() {
+        updateHovered(false)
+    }
+
+    override fun addNotify() {
+        super.addNotify()
+        clearHoverState()
+    }
+
+    override fun removeNotify() {
+        clearHoverState()
+        super.removeNotify()
+    }
+
+    private fun updateHovered(value: Boolean) {
+        if (hovered == value) return
+        hovered = value
+        repaint()
     }
 
     override fun getPreferredSize(): Dimension {
         val metrics = getFontMetrics(font)
         val insets = JBUI.insets(5, 12)
         return Dimension(
-            metrics.stringWidth(label) + insets.left + insets.right,
-            metrics.height + insets.top + insets.bottom
+            insets.left + icon.iconWidth + iconTextGap + metrics.stringWidth(label) + insets.right,
+            maxOf(metrics.height, icon.iconHeight) + insets.top + insets.bottom
         )
     }
 
@@ -5704,22 +7135,237 @@ private class ArgsTab(text: String, font: Font) : JComponent() {
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            if (draggingVisual) {
+                // 便签被“拎起”后，原位置只留半透明占位，悬浮影子在浮层跟随指针
+                g2.composite = AlphaComposite.getInstance(AlphaComposite.SRC_OVER, TAB_DRAG_SOURCE_ALPHA)
+            }
             val arc = JBUI.scale(SelectedTabStyle.arc).toFloat()
             // 半像素偏移让 1px 描边落在整像素上，圆角边缘不发虚
             val shape = RoundRectangle2D.Float(0.5f, 0.5f, width - 1f, height - 1f, arc, arc)
-            g2.color = SelectedTabStyle.background
-            g2.fill(shape)
-            g2.color = SelectedTabStyle.border
-            g2.stroke = BasicStroke(1f)
-            g2.draw(shape)
+            if (isSelected || hovered || draggingVisual) {
+                g2.color = if (isSelected) SelectedTabStyle.background else SelectedTabStyle.hoverBackground
+                g2.fill(shape)
+            }
+            if (isSelected) {
+                g2.color = SelectedTabStyle.border
+                g2.stroke = BasicStroke(1f)
+                g2.draw(shape)
+            }
+            // 图标 + 文字整体居中，图标垂直居中
             g2.font = font
-            g2.color = UIUtil.getLabelForeground()
             val metrics = g2.fontMetrics
+            val contentWidth = icon.iconWidth + iconTextGap + metrics.stringWidth(label)
+            val startX = (width - contentWidth) / 2
+            icon.paintIcon(this, g2, startX, (height - icon.iconHeight) / 2)
+            g2.color = UIUtil.getLabelForeground()
             g2.drawString(
                 label,
-                (width - metrics.stringWidth(label)) / 2,
+                startX + icon.iconWidth + iconTextGap,
                 (height - metrics.height) / 2 + metrics.ascent
             )
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * Args 便签图标：圆角方框内放一个向右箭头，表示方法调用的入参传递。
+ *
+ * 矢量绘制不依赖位图，HiDPI 下同样清晰；方框用中性灰、箭头用 Label 模式蓝，
+ * 与左侧入口条的模式图标配色一致。
+ */
+private object ArgsTabIcon : Icon {
+    private val FRAME = JBColor(Color(0x6C707E), Color(0xCED0D6))
+    private val ARROW = JBColor(Color(0x3574F0), Color(0x548AF7))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            // 在 16x16 逻辑网格里绘制，整体按图标尺寸缩放以适配 HiDPI
+            g2.translate(x, y)
+            val scale = getIconWidth() / 16.0
+            g2.scale(scale, scale)
+            // 圆角方框：与 Logs 图标终端外框保持完全一致的尺寸
+            g2.color = FRAME
+            g2.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.draw(RoundRectangle2D.Float(1.5f, 3f, 13f, 10f, 2.2f, 2.2f))
+            // 蓝色右箭头：适当放大以匹配更大的方框
+            g2.color = ARROW
+            g2.stroke = BasicStroke(1.75f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.draw(Line2D.Float(4.8f, 8f, 10.7f, 8f))
+            val head = Path2D.Float().apply {
+                moveTo(8.9f, 6.0f)
+                lineTo(11.2f, 8f)
+                lineTo(8.9f, 10.0f)
+            }
+            g2.draw(head)
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/** 侧边栏与结果标签图标的中性灰主体：彩色方案 A 只给关键细节上色。 */
+private val TAB_ICON_BODY = JBColor(Color(0x6C707E), Color(0xCED0D6))
+
+/**
+ * Result 图标：表格 + 眼睛徽标。
+ *
+ * 表格轮廓保持中性灰，表头线与眼睛徽标用蓝色点缀，
+ * 与 Result 页的数据主色一致；矢量绘制适配 HiDPI。
+ */
+private object ResultTabIcon : Icon {
+    private val ACCENT = JBColor(Color(0x3574F0), Color(0x548AF7))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            g2.translate(x, y)
+            val scale = getIconWidth() / 16.0
+            g2.scale(scale, scale)
+            // 表格外框：右下角留给眼睛徽标，不闭合
+            g2.color = TAB_ICON_BODY
+            g2.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            val frame = Path2D.Float().apply {
+                moveTo(14.4, 8.4)
+                lineTo(14.4, 4.2)
+                quadTo(14.4, 2.6, 12.8, 2.6)
+                lineTo(3.2, 2.6)
+                quadTo(1.6, 2.6, 1.6, 4.2)
+                lineTo(1.6, 11.8)
+                quadTo(1.6, 13.4, 3.2, 13.4)
+                lineTo(8.2, 13.4)
+            }
+            g2.draw(frame)
+            // 表头线：蓝色点缀
+            g2.color = ACCENT
+            g2.draw(Line2D.Float(2.2f, 5.4f, 13.8f, 5.4f))
+            // 列分隔线：中性灰
+            g2.color = TAB_ICON_BODY
+            g2.stroke = BasicStroke(1.1f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.draw(Line2D.Float(5.6f, 5.4f, 5.6f, 13.4f))
+            g2.draw(Line2D.Float(9.4f, 2.6f, 9.4f, 5.4f))
+            // 眼睛徽标：蓝色点缀
+            g2.color = ACCENT
+            val eye = Path2D.Float().apply {
+                moveTo(8.9, 12.4)
+                quadTo(11.6, 9.4, 14.3, 12.4)
+                quadTo(11.6, 15.4, 8.9, 12.4)
+                closePath()
+            }
+            g2.stroke = BasicStroke(1.15f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.draw(eye)
+            g2.fill(Ellipse2D.Float(10.55f, 11.35f, 2.1f, 2.1f))
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * Script 图标：两个圆环与两个 "1"。
+ *
+ * 圆环保持中性灰，两个 "1" 用琥珀橙色点缀，
+ * 与 Script 页的代码感呼应；矢量绘制适配 HiDPI。
+ */
+private object ScriptTabIcon : Icon {
+    private val ACCENT = JBColor(Color(0xD97706), Color(0xE8A33D))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            g2.translate(x, y)
+            val scale = getIconWidth() / 16.0
+            g2.scale(scale, scale)
+            // 两个圆环：中性灰
+            g2.color = TAB_ICON_BODY
+            g2.stroke = BasicStroke(1.25f)
+            g2.draw(Ellipse2D.Float(11.0f - 1.825f, 4.1f - 1.825f, 3.65f, 3.65f))
+            g2.draw(Ellipse2D.Float(5.0f - 1.825f, 11.9f - 1.825f, 3.65f, 3.65f))
+            // 两个 "1"：琥珀色点缀
+            g2.color = ACCENT
+            val one1 = Path2D.Float().apply {
+                moveTo(5.02, 1.35)
+                lineTo(5.86, 1.35)
+                lineTo(5.86, 6.99)
+                lineTo(4.96, 6.99)
+                lineTo(4.96, 2.75)
+                lineTo(3.34, 3.30)
+                lineTo(3.08, 2.42)
+                closePath()
+            }
+            g2.fill(one1)
+            val one2 = Path2D.Float().apply {
+                moveTo(11.02, 9.05)
+                lineTo(11.86, 9.05)
+                lineTo(11.86, 14.64)
+                lineTo(10.96, 14.64)
+                lineTo(10.96, 10.45)
+                lineTo(9.34, 11.00)
+                lineTo(9.08, 10.12)
+                closePath()
+            }
+            g2.fill(one2)
+        } finally {
+            g2.dispose()
+        }
+    }
+}
+
+/**
+ * Logs 图标：终端窗口 + 提示符 ">_"。
+ *
+ * 终端外框保持中性灰，提示符用青绿色点缀，
+ * 与日志输出的语义呼应；矢量绘制适配 HiDPI。
+ */
+private object LogsTabIcon : Icon {
+    private val ACCENT = JBColor(Color(0x0E9F8A), Color(0x3FC7B0))
+
+    override fun getIconWidth(): Int = JBUI.scale(16)
+
+    override fun getIconHeight(): Int = JBUI.scale(16)
+
+    override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
+        val g2 = g.create() as Graphics2D
+        try {
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
+            g2.translate(x, y)
+            val scale = getIconWidth() / 16.0
+            g2.scale(scale, scale)
+            // 终端外框：中性灰
+            g2.color = TAB_ICON_BODY
+            g2.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.draw(RoundRectangle2D.Float(1.5f, 3f, 13f, 10f, 2.2f, 2.2f))
+            // 提示符 >_：青绿色点缀
+            g2.color = ACCENT
+            g2.stroke = BasicStroke(1.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            val chevron = Path2D.Float().apply {
+                moveTo(4.7, 5.8)
+                lineTo(6.9, 7.95)
+                lineTo(4.7, 10.1)
+            }
+            g2.draw(chevron)
+            g2.draw(Line2D.Float(8.3f, 10.1f, 10.9f, 10.1f))
         } finally {
             g2.dispose()
         }
@@ -5739,14 +7385,14 @@ private fun ActionToolbar.updateActionsIfMounted() {
 }
 
 /**
- * Label 模式图标：两枚错位叠放的圆角卡片，表示每个参数被抽成独立的标签页。
+ * Label 模式图标：三条参数滑杆与错位滑块，表示逐项调整参数值。
  *
- * 矢量绘制不依赖位图，HiDPI 下同样清晰；颜色跟随主题。
+ * 配色跟随 Label 模式文字（蓝色滑块 + 中性灰滑轨），
+ * 矢量绘制在 HiDPI 下同样清晰。
  */
 private object LabelModeIcon : Icon {
-    private val FRONT = JBColor(Color(0x3574F0), Color(0x548AF7))
-    private val BACK = JBColor(Color(0x9DBBF7), Color(0x3C5A80))
-    private val INNER = JBColor(Color(0xFFFFFF), Color(0x0E1B2C))
+    private val TRACK = JBColor(Color(0x9AA0AE), Color(0x8B909B))
+    private val KNOB = JBColor(Color(0x3574F0), Color(0x548AF7))
 
     override fun getIconWidth(): Int = JBUI.scale(16)
 
@@ -5757,32 +7403,26 @@ private object LabelModeIcon : Icon {
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
             g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_NORMALIZE)
-            // 后层卡片：露出右上角，表示还有其它参数页
-            g2.color = BACK
-            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
-            g2.draw(
-                RoundRectangle2D.Float(
-                    x + JBUIScale.scale(6f), y + JBUIScale.scale(2f),
-                    JBUIScale.scale(8f), JBUIScale.scale(9f),
-                    JBUIScale.scale(2.5f), JBUIScale.scale(2.5f)
-                )
+            // 在 16x16 逻辑网格里绘制，整体按图标尺寸缩放以适配 HiDPI
+            g2.translate(x, y)
+            val scale = getIconWidth() / 16.0
+            g2.scale(scale, scale)
+            // 三条滑轨
+            g2.color = TRACK
+            g2.stroke = BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            for (trackY in floatArrayOf(4f, 8f, 12f)) {
+                g2.draw(Line2D.Float(2.2f, trackY, 13.8f, trackY))
+            }
+            // 错位滑块：蓝色圆点压在滑轨上
+            g2.color = KNOB
+            val knobs = arrayOf(
+                floatArrayOf(10.2f, 4f),
+                floatArrayOf(5.6f, 8f),
+                floatArrayOf(11.2f, 12f)
             )
-            // 前层卡片：当前参数页，实心填充
-            g2.color = FRONT
-            g2.fill(
-                RoundRectangle2D.Float(
-                    x + JBUIScale.scale(2f), y + JBUIScale.scale(5f),
-                    JBUIScale.scale(8f), JBUIScale.scale(9f),
-                    JBUIScale.scale(2.5f), JBUIScale.scale(2.5f)
-                )
-            )
-            // 卡片顶部的内容线：让实心块读起来像一页配置
-            g2.color = INNER
-            g2.stroke = BasicStroke(JBUIScale.scale(1.2f))
-            g2.drawLine(
-                x + JBUI.scale(4), y + JBUI.scale(8),
-                x + JBUI.scale(8), y + JBUI.scale(8)
-            )
+            for (knob in knobs) {
+                g2.fill(Ellipse2D.Float(knob[0] - 1.9f, knob[1] - 1.9f, 3.8f, 3.8f))
+            }
         } finally {
             g2.dispose()
         }

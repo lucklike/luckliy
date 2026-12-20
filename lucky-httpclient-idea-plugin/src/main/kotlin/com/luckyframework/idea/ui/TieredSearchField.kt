@@ -77,7 +77,8 @@ internal class TieredSearchField : JPanel(BorderLayout()) {
         border = JBUI.Borders.empty()
         preferredSize = JBUI.size(18, 18)
         isVisible = false
-        addActionListener { text = "" }
+        // 显式指向搜索框：JButton 自身也有 text 属性，否则只会改按钮文字
+        addActionListener { this@TieredSearchField.text = "" }
     }
 
     /** 前置组件插槽：用于把方法过滤胶囊等外部组件贴在搜索图标右侧。 */
@@ -346,7 +347,12 @@ internal class TieredSearchField : JPanel(BorderLayout()) {
     override fun requestFocusInWindow(): Boolean = textEditor.requestFocusInWindow()
 
     private fun syncClearButton() {
-        clearTextButton.isVisible = text.isNotEmpty()
+        val visible = text.isNotEmpty()
+        if (clearTextButton.isVisible != visible) {
+            clearTextButton.isVisible = visible
+            clearTextButton.parent?.revalidate()
+            clearTextButton.parent?.repaint()
+        }
     }
 
     private fun notifyIfNeeded() {
@@ -591,6 +597,9 @@ internal class TieredSearchField : JPanel(BorderLayout()) {
 
     /** 当前尾部组件。 */
     internal fun trailingComponentForTest(): JComponent? = trailingComponent
+
+    /** 测试用：输入框右侧的清除按钮。 */
+    internal fun clearTextButtonForTest(): JButton = clearTextButton
 
     /** 过滤摘要胶囊数量。 */
     internal fun filterChipCountForTest(): Int = filterChipsPanel.componentCount

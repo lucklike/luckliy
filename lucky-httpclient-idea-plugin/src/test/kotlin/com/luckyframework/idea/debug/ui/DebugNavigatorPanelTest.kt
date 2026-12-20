@@ -7,6 +7,7 @@ import com.intellij.diff.DiffContentFactory
 import com.intellij.ide.FileSelectInContext
 import com.intellij.ide.SelectInManager
 import com.intellij.ide.highlighter.JavaFileType
+import com.intellij.icons.AllIcons
 import com.intellij.json.JsonFileType
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -31,7 +32,6 @@ import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.JBColor
-import com.intellij.ui.JBSplitter
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.intellij.xdebugger.XDebuggerManager
@@ -57,8 +57,13 @@ import com.luckyframework.idea.debug.protocol.DebugProtocol
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
 import java.awt.Color
+import java.awt.Component
+import java.awt.Container
+import java.awt.Insets
 import java.awt.Point
 import java.awt.Rectangle
+import java.awt.event.InputEvent
+import java.awt.event.MouseEvent
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -66,8 +71,10 @@ import java.nio.file.Files
 import javax.imageio.ImageIO
 import java.io.File
 import java.util.Base64
+import javax.swing.JComponent
 import javax.swing.JMenuItem
 import javax.swing.SwingConstants
+import javax.swing.SwingUtilities
 
 class DebugNavigatorPanelTest : BasePlatformTestCase() {
 
@@ -153,50 +160,225 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test two argument rows fill the arguments area`() {
+    fun `test clicking result tab opens it in the args tab row and switches the body`() {
         val panel = panel(
-            parameter("origin", "java.lang.String", DebugParameterKind.STRING),
-            parameter("destination", "java.lang.String", DebugParameterKind.STRING)
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
         )
         try {
+            // 默认展示 Args 参数编辑，Args 标签行里还没有结果标签页
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertTrue(panel.argumentsBodyVisibleForTest())
+            assertFalse(panel.resultPageVisibleForTest())
+            assertTrue(panel.argsTabSelectedForTest())
+            assertEquals(emptyList<String>(), panel.headerResultTabsForTest())
+            // 左侧竖排入口以自绘彩色图标展示 Result / Script / Logs（不再用平台单色图标）
+            val resultLeftIcon = panel.leftResultTabIconForTest(DebugResultTabs.RESULT)
+            val scriptLeftIcon = panel.leftResultTabIconForTest(DebugResultTabs.SCRIPT)
+            val logsLeftIcon = panel.leftResultTabIconForTest(DebugResultTabs.LOGS)
+            assertNotNull(resultLeftIcon)
+            assertNotNull(scriptLeftIcon)
+            assertNotNull(logsLeftIcon)
+            assertNotSame(AllIcons.Toolwindows.ToolWindowDataView, resultLeftIcon)
+            assertNotSame(AllIcons.FileTypes.JavaClass, scriptLeftIcon)
+            assertNotSame(AllIcons.Debugger.Console, logsLeftIcon)
+            assertEquals(resultLeftIcon!!.iconWidth, resultLeftIcon.iconHeight)
+            assertEquals(scriptLeftIcon!!.iconWidth, scriptLeftIcon.iconHeight)
+            assertEquals(logsLeftIcon!!.iconWidth, logsLeftIcon.iconHeight)
             layoutPanel(panel)
-            val contentHeight = panel.parameterContentHeightForTest()
-            val chrome = panel.argumentsChromeHeightForTest()
-            val argumentsHeight = panel.argumentsHeightForTest()
-            // 两行参数时参数区高度贴合内容，不按比例预留空白
-            assertTrue(
-                "arguments area should hug two rows: $argumentsHeight, content $contentHeight, chrome $chrome",
-                argumentsHeight >= contentHeight + chrome - 4 && argumentsHeight <= contentHeight + chrome + 6
-            )
+            val bodyHeight = panel.bodyContentHeightForTest()
+            assertTrue("body content should be laid out", bodyHeight > 0)
+            assertEquals(bodyHeight, panel.argumentsHeightForTest())
+
+            // 点击左侧 Result：参数标签列表末尾新增 Result 标签，内容区切到结果页
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertEquals(listOf("Result"), panel.headerResultTabsForTest())
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.RESULT))
+            assertSame(resultLeftIcon, panel.resultHeaderTabIconForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.argsTabSelectedForTest())
+            assertFalse(panel.argumentsBodyVisibleForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            layoutPanel(panel)
+            assertEquals(panel.bodyContentHeightForTest(), panel.argumentsHeightForTest())
+
+            // 继续点击 Script / Logs：新标签依次追加在参数标签列表末尾
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            assertEquals(listOf("Result", "Script", "Logs"), panel.headerResultTabsForTest())
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.LOGS))
+            assertSame(scriptLeftIcon, panel.resultHeaderTabIconForTest(DebugResultTabs.SCRIPT))
+            assertSame(logsLeftIcon, panel.resultHeaderTabIconForTest(DebugResultTabs.LOGS))
+            assertNotNull(panel.scriptDocumentForTest())
+
+            // 切到 Label 模式：参数标签在前，已打开的结果标签仍接在后面且保持选中
+            panel.selectArgumentModeForTest(2)
+            assertEquals(listOf("token", "count"), panel.labelTabLabelsForTest())
+            assertEquals(listOf("Result", "Script", "Logs"), panel.headerResultTabsForTest())
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            assertFalse(panel.labelTabSelectedForTest(0))
+
+            // 点击参数标签：切回参数编辑，结果标签页留在标签行中
+            panel.selectLabelTabForTest(1)
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertTrue(panel.argumentsBodyVisibleForTest())
+            assertFalse(panel.resultPageVisibleForTest())
+            assertTrue(panel.labelTabSelectedForTest(1))
+            assertEquals(listOf("Result", "Script", "Logs"), panel.headerResultTabsForTest())
+            assertFalse(panel.headerResultTabSelectedForTest(DebugResultTabs.LOGS))
+
+            // 点击 Args 行的 Result 标签：切回结果页，参数标签取消选中
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            assertFalse(panel.argumentsBodyVisibleForTest())
+            assertFalse(panel.labelTabSelectedForTest(1))
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.RESULT))
+
+            // 程序化打开 Script（如断点定位）同样切到 Script 标签并创建编辑器
+            panel.openScriptTabForTest()
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertTrue(panel.scriptTabSelectedForTest())
+            assertNotNull(panel.scriptDocumentForTest())
+
+            // 程序化回到 Result（如执行结束）切回 Result 标签
+            panel.openResultTabForTest()
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.RESULT))
         } finally {
             Disposer.dispose(panel)
         }
     }
 
-    fun `test more than three argument rows reveal only three rows`() {
+    fun `test closing result tabs removes the tab and returns to args`() {
         val panel = panel(
-            parameter("a", "java.lang.String", DebugParameterKind.STRING),
-            parameter("b", "java.lang.String", DebugParameterKind.STRING),
-            parameter("c", "java.lang.String", DebugParameterKind.STRING),
-            parameter("d", "java.lang.String", DebugParameterKind.STRING)
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
         )
         try {
-            val splitter = layoutPanel(panel)
-            val contentHeight = panel.parameterContentHeightForTest()
-            val chrome = panel.argumentsChromeHeightForTest()
-            val argumentsHeight = panel.argumentsHeightForTest()
-            val state = "rows=${panel.parameterRowCountForTest()}, splitter=${splitter.height}, " +
-                "proportion=${splitter.proportion}, content=$contentHeight, chrome=$chrome, " +
-                "arguments=$argumentsHeight, heights=${panel.parameterRowHeightsForTest()}"
-            // 四行参数时只露出三行，第四行隐藏到滚动区
-            assertTrue(
-                "arguments area should hide the fourth row ($state)",
-                argumentsHeight < contentHeight + chrome - 8
-            )
-            assertTrue(
-                "arguments area should keep about three rows ($state)",
-                argumentsHeight > (contentHeight + chrome) / 2
-            )
+            // Label 模式：参数标签在前，结果标签页追加在后面
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.LOGS))
+
+            // 点击当前 Logs 标签右侧关闭按钮：标签移除并回到 Args 参数页
+            assertTrue(panel.clickResultTabCloseForTest(DebugResultTabs.LOGS))
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertTrue(panel.argumentsBodyVisibleForTest())
+            assertFalse(panel.resultPageVisibleForTest())
+            assertEquals(listOf("Result", "Script"), panel.headerResultTabsForTest())
+            assertFalse(panel.headerResultTabSelectedForTest(DebugResultTabs.SCRIPT))
+            assertTrue(panel.labelTabSelectedForTest(0))
+
+            // 切到 Script 后关闭非当前的 Result：仍停留在 Script 页
+            panel.clickResultHeaderTabForTest(DebugResultTabs.SCRIPT)
+            layoutPanel(panel)
+            assertTrue(panel.clickResultTabCloseForTest(DebugResultTabs.RESULT))
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            assertFalse(panel.argumentsBodyVisibleForTest())
+            assertEquals(listOf("Script"), panel.headerResultTabsForTest())
+            assertFalse(panel.labelTabSelectedForTest(0))
+
+            // 关闭最后一个 Script：同样回到 Args 参数页并恢复参数标签选中
+            layoutPanel(panel)
+            assertTrue(panel.clickResultTabCloseForTest(DebugResultTabs.SCRIPT))
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertTrue(panel.argumentsBodyVisibleForTest())
+            assertTrue(panel.labelTabSelectedForTest(0))
+            assertEquals(emptyList<String>(), panel.headerResultTabsForTest())
+
+            // 关闭后仍可从左侧标签重新打开
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            assertTrue(panel.scriptTabSelectedForTest())
+            assertEquals(listOf("Script"), panel.headerResultTabsForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test result and argument tabs show hover effect on mouse enter`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            // 左侧竖排标签：移入高亮、移出恢复
+            // 顶部参数模式图标与下方三个图标一致，移入高亮、移出恢复
+            assertFalse(panel.argumentModeComboHoveredForTest())
+            assertTrue(panel.hoverArgumentModeComboForTest(true))
+            assertTrue(panel.argumentModeComboHoveredForTest())
+            assertTrue(panel.hoverArgumentModeComboForTest(false))
+            assertFalse(panel.argumentModeComboHoveredForTest())
+
+            assertFalse(panel.leftResultTabHoveredForTest(DebugResultTabs.RESULT))
+            assertTrue(panel.hoverLeftResultTabForTest(DebugResultTabs.RESULT, true))
+            assertTrue(panel.leftResultTabHoveredForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.leftResultTabHoveredForTest(DebugResultTabs.SCRIPT))
+            assertTrue(panel.hoverLeftResultTabForTest(DebugResultTabs.RESULT, false))
+            assertFalse(panel.leftResultTabHoveredForTest(DebugResultTabs.RESULT))
+
+            // Args 标签行里打开的 Result 标签页：移入高亮、移出恢复
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+            assertTrue(panel.hoverResultHeaderTabForTest(DebugResultTabs.RESULT, true))
+            assertTrue(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+            panel.hoverResultHeaderTabForTest(DebugResultTabs.RESULT, false)
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+
+            // Args 胶囊未选中时移入同样显示悬停效果
+            assertFalse(panel.argsTabSelectedForTest())
+            assertTrue(panel.hoverArgsTabForTest(true))
+            assertTrue(panel.argsTabHoveredForTest())
+            panel.hoverArgsTabForTest(false)
+            assertFalse(panel.argsTabHoveredForTest())
+
+            // Label 模式的参数标签同样支持鼠标移入效果
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            assertEquals(listOf("token", "count"), panel.labelTabLabelsForTest())
+            assertFalse(panel.labelTabHoveredForTest(0))
+            assertTrue(panel.hoverLabelTabForTest(0, true))
+            assertTrue(panel.labelTabHoveredForTest(0))
+            assertFalse(panel.labelTabHoveredForTest(1))
+            panel.hoverLabelTabForTest(0, false)
+            assertFalse(panel.labelTabHoveredForTest(0))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test unselected result tabs clear hover style after being reparented`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+
+            assertTrue(panel.hoverResultHeaderTabForTest(DebugResultTabs.RESULT, true))
+            assertTrue(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+            // 切换参数模式会重建 Args 行并重新挂载结果标签，悬停态不能跟着残留
+            panel.selectArgumentModeForTest(1)
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.LOGS))
+
+            // 直接摘下再换挂组件（模拟分屏重建）同样应清掉悬停态
+            val scriptTab = panel.headerTabComponentForTest("Script") as ParameterTab
+            panel.hoverResultHeaderTabForTest(DebugResultTabs.SCRIPT, true)
+            assertTrue(panel.resultHeaderTabHoveredForTest(DebugResultTabs.SCRIPT))
+            scriptTab.removeNotify()
+            assertFalse(panel.resultHeaderTabHoveredForTest(DebugResultTabs.SCRIPT))
         } finally {
             Disposer.dispose(panel)
         }
@@ -214,6 +396,14 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             )
             // Args 标题仍用编辑器等宽字体
             assertEquals(scheme.editorFontName, panel.argsTabFontFamilyForTest())
+            // Args 胶囊左侧带实参列表图标，尺寸与参数标签图标一致
+            val argsIcon = panel.argsTabIconForTest()
+            assertTrue("Args tab should show an icon", argsIcon.iconWidth > 0 && argsIcon.iconHeight > 0)
+            assertEquals(argsIcon.iconWidth, argsIcon.iconHeight)
+            // Label 模式图标（滑杆）尺寸与其它模式图标一致
+            val labelIcon = panel.argumentModeIconForTest("Label")
+            assertNotNull("Label mode should show an icon", labelIcon)
+            assertEquals(labelIcon!!.iconWidth, labelIcon.iconHeight)
             assertTrue("Args tab should sit above the argument cards", panel.argsTabAboveArgumentsForTest())
             assertEquals(listOf("token"), panel.groupLabelsForTest())
         } finally {
@@ -1818,6 +2008,42 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    fun `test result meta row has a border above the code editor`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.renderOutcomeForTest(
+                    DebugCallOutcome.Success(
+                        returnType = "java.lang.String",
+                        kind = "json",
+                        body = """{"a":1}""",
+                        elapsedMs = 12
+                    )
+                )
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertNotNull(view.ensureEditorForTest())
+                // 元信息行保留在正文外上方，不再嵌进编辑器头部
+                val insets = view.metaBorderInsetsForTest()
+                assertTrue(
+                    "元信息行应有四周描边：$insets",
+                    insets.top >= 1 && insets.left >= 1 && insets.bottom >= 1 && insets.right >= 1
+                )
+                // 胶囊在边框内竖直居中：上下留白相等，且恰等于边框 insets（无额外 slack）
+                val root = view.component
+                root.setSize(800, 600)
+                layoutDeep(root)
+                val (top, bottom) = view.metaPillVerticalMarginsForTest()
+                assertEquals("胶囊应在框内严格竖直居中：top=$top bottom=$bottom", top, bottom)
+                assertEquals("胶囊上留白应恰等于边框 insets", insets.top, top)
+                assertEquals("胶囊下留白应恰等于边框 insets", insets.bottom, bottom)
+            }
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
     fun `test failure pills show red status and text kind`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
@@ -1948,7 +2174,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 assertTrue("下拉箭头按钮应仍可被找到", view.kindArrowButtonCountForTest() > 0)
                 assertFalse("下拉箭头应隐藏", view.kindArrowButtonVisibleForTest())
                 assertEquals("隐藏后箭头不应占宽度", 0, view.kindArrowButtonWidthForTest())
-                assertEquals("数据类型文字应贴到最右边缘", 0, view.kindAreaRightGapForTest())
+                // 右侧仅保留边框线的 1px，不再有额外内边距
+                assertEquals("数据类型文字应贴到边框右缘", JBUI.scale(1), view.kindAreaRightGapForTest())
                 // 平台绘制当前值时会把前景色改成 ComboBox 默认色，类型色不能被冲掉
                 assertEquals(
                     "下拉文字应保留类型色",
@@ -2129,17 +2356,21 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test argument mode combo sits on the args header right`() {
+    fun `test argument mode combo sits above result in the left tab strip`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             assertEquals(listOf("Form", "Json", "Label"), panel.argumentModeOptionsForTest())
             assertTrue(
-                "mode combo should sit at the args header right",
-                panel.argumentModeComboOnHeaderRightForTest()
+                "mode combo should sit above Result in the left tab strip",
+                panel.argumentModeComboAboveResultForTest()
             )
-            // 箭头已去掉：模式文字贴 Args 行最右侧，点击文字展开下拉
+            layoutPanel(panel)
+            assertTrue(
+                "separator line should span the left tab strip",
+                panel.argumentModeSeparatorWidthForTest() > 0
+            )
+            // 箭头已去掉：点击当前模式文字展开下拉
             assertTrue("mode combo arrow should be hidden", panel.argumentModeComboArrowHiddenForTest())
-            assertEquals("模式文字应贴到最右边缘", 0, panel.argumentModeRightGapForTest())
             // 简单参数默认表单模式
             assertEquals("Form", panel.argumentModeComboSelectedForTest())
             assertFalse(panel.isJsonModeForTest())
@@ -2211,6 +2442,1772 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             panel.selectArgumentModeForTest(0)
             assertFalse(panel.argsTabHiddenInLabelModeForTest())
             assertFalse(panel.isLabelModeForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging parameter tabs reorders pills without resetting selection`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            assertEquals(listOf("token", "count"), panel.headerTabOrderForTest())
+
+            // 轻微位移未过拖动阈值：不进入拖动，也不显示指示线
+            val token = panel.headerTabComponentForTest("token")!!
+            val jitter = Point(token.width / 2 + 1, token.height / 2)
+            pressHeaderTab(token, Point(token.width / 2, token.height / 2))
+            dragHeaderTabTo(token, jitter)
+            assertFalse(panel.headerTabDragActiveForTest())
+            assertFalse(panel.headerTabDraggingForTest("token"))
+            assertNull(panel.headerTabDropIndicatorForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+            releaseHeaderTab(token, jitter)
+            assertFalse(panel.headerTabDragActiveForTest())
+
+            // 拖到 count 右侧：拖动中源标签变半透明占位并显示插入指示线，浮层出现悬浮影子
+            layoutPanel(panel)
+            val tokenTab = panel.headerTabComponentForTest("token")!!
+            val countTab = panel.headerTabComponentForTest("count")!!
+            val start = Point(tokenTab.width / 2, tokenTab.height / 2)
+            val moved = Point(start.x + 10, start.y)
+            val afterCount = SwingUtilities.convertPoint(
+                countTab,
+                Point(countTab.width + 1, countTab.height / 2),
+                tokenTab
+            )
+            pressHeaderTab(tokenTab, start)
+            val tokenStartX = tokenTab.x
+            dragHeaderTabTo(tokenTab, moved)
+            dragHeaderTabTo(tokenTab, afterCount)
+            assertTrue(panel.headerTabDragActiveForTest())
+            assertTrue(panel.headerTabDraggingForTest("token"))
+            assertNotNull("dragging should show a drop indicator", panel.headerTabDropIndicatorForTest())
+            assertTrue("dragging should show a floating drag ghost", panel.headerTabDragGhostShownForTest())
+            // 让位动画：count 的目标槽位滑向 token 原位，token 占位滑到 count 右侧
+            assertEquals(
+                "neighbor tab should target the dragged tab's original slot",
+                tokenStartX,
+                panel.headerTabPreviewTargetXForTest("count")
+            )
+            val tokenTargetX = panel.headerTabPreviewTargetXForTest("token")
+            assertNotNull("dragged tab should have a preview target slot", tokenTargetX)
+            assertTrue("dragged placeholder should move right", tokenTargetX!! > tokenStartX)
+            releaseHeaderTab(tokenTab, afterCount)
+            assertFalse(panel.headerTabDragActiveForTest())
+            assertFalse(panel.headerTabDraggingForTest("token"))
+            assertNull(panel.headerTabDropIndicatorForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+            assertNull(panel.headerTabPreviewTargetXForTest("token"))
+            assertNull(panel.headerTabPreviewTargetXForTest("count"))
+
+            // 顺序按界面交换；选中参数与编辑页不因拖动而改变
+            assertEquals(listOf("count", "token"), panel.headerTabOrderForTest())
+            assertEquals(listOf("count", "token"), panel.labelTabLabelsForTest())
+            assertEquals(0, panel.selectedLabelIndexForTest())
+            assertTrue(panel.labelTabSelectedForTest(0))
+            assertEquals(0, panel.shownLabelEditorForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tabs mixes with parameters and persists across modes`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            parameter("count", "int", DebugParameterKind.INT)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            layoutPanel(panel)
+            assertEquals(listOf("token", "count", "Result", "Script"), panel.headerTabOrderForTest())
+
+            // 把 Result 拖到参数标签左侧：结果与参数标签页可混排
+            dragHeaderTab(panel, "Result", "token", after = false)
+            layoutPanel(panel)
+            assertEquals(listOf("Result", "token", "count", "Script"), panel.headerTabOrderForTest())
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+
+            // Script 拖到 Result 后面
+            dragHeaderTab(panel, "Script", "Result", after = true)
+            layoutPanel(panel)
+            assertEquals(listOf("Result", "Script", "token", "count"), panel.headerTabOrderForTest())
+
+            // 切到 Form：Args 胶囊仍占原位，与 Result 也能换位
+            panel.selectArgumentModeForTest(0)
+            layoutPanel(panel)
+            assertEquals(listOf("Args", "Result", "Script"), panel.headerTabOrderForTest())
+            dragHeaderTab(panel, "Args", "Result", after = true)
+            layoutPanel(panel)
+            assertEquals(listOf("Result", "Args", "Script"), panel.headerTabOrderForTest())
+
+            // 再切回 Label：参数与结果标签页保持拖动后的相对顺序
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            assertEquals(listOf("Result", "Script", "token", "count"), panel.headerTabOrderForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab to top keeps Args page in remaining result group`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.SCRIPT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val logsTab = requireNotNull(panel.headerTabComponentForTest("Logs"))
+            val start = Point(logsTab.width / 2, logsTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 10),
+                logsTab
+            )
+            pressHeaderTab(logsTab, start)
+            dragHeaderTabTo(logsTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(logsTab, target)
+            releaseHeaderTab(logsTab, target)
+            layoutPanel(panel)
+
+            val argsPage = panel.argsEditorPageIdForTest()
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(2, groups.size)
+            assertEquals(listOf(DebugResultTabs.LOGS), groups[0])
+            assertEquals(setOf(argsPage, DebugResultTabs.RESULT, DebugResultTabs.SCRIPT), groups[1].toSet())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.LOGS), listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertTrue(panel.argsHeaderVisibleForTest())
+
+            val logsHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            assertTrue(
+                "first pane header stays hosted in the fixed Args row",
+                SwingUtilities.isDescendingFrom(logsHeader, panel.unifiedHeaderHostForTest())
+            )
+            val argsHeaderTab = requireNotNull(panel.headerTabComponentForTest("Args"))
+            assertFalse(
+                "Args page tab stays in the remaining pane group header",
+                SwingUtilities.isDescendingFrom(argsHeaderTab, panel.unifiedHeaderHostForTest())
+            )
+            val logsBounds = SwingUtilities.convertRectangle(logsHeader.parent, logsHeader.bounds, root)
+            val bottomScriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val bottomScriptBounds = SwingUtilities.convertRectangle(bottomScriptHeader.parent, bottomScriptHeader.bounds, root)
+            assertTrue("remaining pane header sits inside the lower pane", bottomScriptBounds.y > logsBounds.y)
+
+            // 点击下方窗格里的 Args 标签：只切该窗格活动页，不退出分屏
+            val argsCenter = Point(argsHeaderTab.width / 2, argsHeaderTab.height / 2)
+            pressHeaderTab(argsHeaderTab, argsCenter)
+            releaseHeaderTab(argsHeaderTab, argsCenter)
+            assertEquals(argsPage, panel.unifiedSelectedPageForTest())
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+
+            // 从左侧竖排入口选回 Logs：选中顶部窗格的 Logs 页
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            assertTrue(panel.resultSplitActiveForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test switching argument modes keeps args tab placement in split layout`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            splitResultWithScriptOnRight(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+
+            val firstPaneHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertTrue("args row stays fixed at the top", panel.argsHeaderVisibleForTest())
+            assertFalse(
+                "pane header should be hosted next to the args row",
+                panel.headerTabBarComponentForTest().parent === firstPaneHeader.parent
+            )
+
+            // 切到 JSON 模式：仍是分屏结果页，Args 行位置保持不变
+            panel.selectArgumentModeForTest(1)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            val resultHeaderAfterJson = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterJson.parent)
+
+            // 切到 Label 模式：参数便签条仍留在 Args 行，窗口结果便签保持在 Args 行右侧
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            val resultHeaderAfterLabel = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterLabel.parent)
+            assertNotNull("parameter tab should stay in the args row", panel.headerTabComponentForTest("token"))
+
+            // 切回 Form 模式：Args 便签条继续与首个窗格便签同排
+            panel.selectArgumentModeForTest(0)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            val resultHeaderAfterForm = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterForm.parent)
+            val argsTab = requireNotNull(panel.headerTabComponentForTest("Args"))
+            val root = panel.component
+            val argsBounds = SwingUtilities.convertRectangle(argsTab.parent, argsTab.bounds, root)
+            val resultBounds = SwingUtilities.convertRectangle(resultHeaderAfterForm.parent, resultHeaderAfterForm.bounds, root)
+            assertEquals("Args tab and Result share the hosted first pane row", argsBounds.y, resultBounds.y)
+            assertTrue("Args tab sits before Result in the hosted row", argsBounds.x < resultBounds.x)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label args pages share unified split groups and merge back into one group`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            val userPage = panel.argsParamPageIdForTest(0)
+            val handlerPage = panel.argsParamPageIdForTest(1)
+            val root = panel.component
+
+            // 把 Script 拖到内容区顶部：上方 Script 单独成为首个分组，下方保留 Args 页与其余结果页
+            val content = panel.resultContentForTest()
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 10),
+                scriptTab
+            )
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+            releaseHeaderTab(scriptTab, target)
+            layoutPanel(panel)
+
+            assertEquals(
+                listOf(listOf(DebugResultTabs.SCRIPT), listOf(DebugResultTabs.RESULT, DebugResultTabs.LOGS)),
+                panel.resultPaneGroupsForTest()
+            )
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(2, groups.size)
+            assertEquals(listOf(DebugResultTabs.SCRIPT), groups[0])
+            assertEquals(setOf(userPage, handlerPage, DebugResultTabs.RESULT, DebugResultTabs.LOGS), groups[1].toSet())
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            assertTrue("first pane header is hosted in the Args row", SwingUtilities.isDescendingFrom(scriptHeader, panel.unifiedHeaderHostForTest()))
+            val userTab = requireNotNull(panel.headerTabComponentForTest("user"))
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val logsHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val userBounds = SwingUtilities.convertRectangle(userTab.parent, userTab.bounds, root)
+            val handlerBounds = SwingUtilities.convertRectangle(handlerTab.parent, handlerTab.bounds, root)
+            val logsBounds = SwingUtilities.convertRectangle(logsHeader.parent, logsHeader.bounds, root)
+            val scriptBounds = SwingUtilities.convertRectangle(scriptHeader.parent, scriptHeader.bounds, root)
+            assertEquals("Args parameter tabs stay on one row", userBounds.y, handlerBounds.y)
+            assertEquals("Args params and remaining result tabs share the lower group row", userBounds.y, logsBounds.y)
+            assertTrue("hosted first pane header sits above the lower group", scriptBounds.y < userBounds.y)
+
+            // 把顶部 Script 并入下方组：上方分组关闭，只剩一个统一分组铺满内容区
+            val logsHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val dropTarget = SwingUtilities.convertPoint(
+                content,
+                Point(logsHeaderBounds.x + logsHeaderBounds.width * 3 / 4, logsHeaderBounds.y + logsHeaderBounds.height / 2),
+                scriptHeader
+            )
+            val scriptStart = Point(scriptHeader.width / 2, scriptHeader.height / 2)
+            pressHeaderTab(scriptHeader, scriptStart)
+            dragHeaderTabTo(scriptHeader, Point(scriptStart.x + 10, scriptStart.y))
+            dragHeaderTabTo(scriptHeader, dropTarget)
+            releaseHeaderTab(scriptHeader, dropTarget)
+            layoutPanel(panel)
+
+            assertFalse(panel.resultSplitActiveForTest())
+            assertFalse(panel.argsPaneSplitActiveForTest())
+            assertEquals(1, panel.unifiedPaneGroupsForTest().size)
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            assertFalse("Label args pages do not use the Form/Json argument card", panel.argumentCardsVisibleForTest())
+
+            val userAfter = requireNotNull(panel.headerTabComponentForTest("user"))
+            val handlerAfter = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val resultAfter = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val logsAfter = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val scriptAfter = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val rowY = SwingUtilities.convertRectangle(userAfter.parent, userAfter.bounds, root).y
+            assertEquals(rowY, SwingUtilities.convertRectangle(handlerAfter.parent, handlerAfter.bounds, root).y)
+            assertEquals(rowY, SwingUtilities.convertRectangle(resultAfter.parent, resultAfter.bounds, root).y)
+            assertEquals(rowY, SwingUtilities.convertRectangle(logsAfter.parent, logsAfter.bounds, root).y)
+            assertEquals(rowY, SwingUtilities.convertRectangle(scriptAfter.parent, scriptAfter.bounds, root).y)
+
+            // 点击同组里的 handler 参数便签：只切换该分组活动页到 handler 编辑页
+            val handlerAgain = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val handlerCenter = Point(handlerAgain.width / 2, handlerAgain.height / 2)
+            pressHeaderTab(handlerAgain, handlerCenter)
+            releaseHeaderTab(handlerAgain, handlerCenter)
+            assertEquals(1, panel.selectedLabelIndexForTest())
+            assertEquals(handlerPage, panel.unifiedSelectedPageForTest())
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertFalse(panel.resultSplitActiveForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            layoutPanel(panel)
+            val handlerPageBounds = requireNotNull(panel.resultPageBoundsForTest(handlerPage))
+            assertTrue("handler editor page should be laid out", handlerPageBounds.width > 0 && handlerPageBounds.height > 0)
+
+            // 点击左侧入口切回 Result：单分组内切页，Args 参数页仍保留在标签行
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tabs into one group leaves Args group and result group split`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+
+            val userPage = panel.argsParamPageIdForTest(0)
+            val handlerPage = panel.argsParamPageIdForTest(1)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+
+            // 先把 Logs 拖到下方：上方 Result + Script (+Args 页)，下方 Logs
+            val logsTab = requireNotNull(panel.headerTabComponentForTest("Logs"))
+            val logsStart = Point(logsTab.width / 2, logsTab.height / 2)
+            val bottomTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height * 9 / 10),
+                logsTab
+            )
+            pressHeaderTab(logsTab, logsStart)
+            dragHeaderTabTo(logsTab, Point(logsStart.x + 10, logsStart.y))
+            dragHeaderTabTo(logsTab, bottomTarget)
+            releaseHeaderTab(logsTab, bottomTarget)
+            layoutPanel(panel)
+
+            // 再把 Script 从上方并入下方 Logs 组
+            val topContent = panel.resultContentForTest()
+            val scriptPaneHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val scriptStart = Point(scriptPaneHeader.width / 2, scriptPaneHeader.height / 2)
+            val logsBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val scriptDrop = SwingUtilities.convertPoint(
+                topContent,
+                Point(logsBounds.x + logsBounds.width / 2, logsBounds.y + logsBounds.height / 2),
+                scriptPaneHeader
+            )
+            pressHeaderTab(scriptPaneHeader, scriptStart)
+            dragHeaderTabTo(scriptPaneHeader, Point(scriptStart.x + 10, scriptStart.y))
+            dragHeaderTabTo(scriptPaneHeader, scriptDrop)
+            releaseHeaderTab(scriptPaneHeader, scriptDrop)
+            layoutPanel(panel)
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT), listOf(DebugResultTabs.LOGS, DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+
+            // 再把上方 Result 并入下方组：上方只剩 Args 页，构成自然的 Args 分组
+            val resultPaneHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val resultStart = Point(resultPaneHeader.width / 2, resultPaneHeader.height / 2)
+            val scriptBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            val resultDrop = SwingUtilities.convertPoint(
+                topContent,
+                Point(scriptBounds.x + scriptBounds.width * 3 / 4, scriptBounds.y + scriptBounds.height / 2),
+                resultPaneHeader
+            )
+            pressHeaderTab(resultPaneHeader, resultStart)
+            dragHeaderTabTo(resultPaneHeader, Point(resultStart.x + 10, resultStart.y))
+            dragHeaderTabTo(resultPaneHeader, resultDrop)
+            releaseHeaderTab(resultPaneHeader, resultDrop)
+            layoutPanel(panel)
+
+            assertTrue("Args group and result group remain split", panel.resultSplitActiveForTest())
+            assertFalse(panel.argsPaneSplitActiveForTest())
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(2, groups.size)
+            assertEquals(setOf(userPage, handlerPage), groups[0].toSet())
+            assertEquals(
+                setOf(DebugResultTabs.LOGS, DebugResultTabs.SCRIPT, DebugResultTabs.RESULT),
+                groups[1].toSet()
+            )
+            assertEquals(
+                listOf(listOf(DebugResultTabs.LOGS, DebugResultTabs.SCRIPT, DebugResultTabs.RESULT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+
+            val userTab = requireNotNull(panel.headerTabComponentForTest("user"))
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val userBounds = SwingUtilities.convertRectangle(userTab.parent, userTab.bounds, root)
+            val handlerBounds = SwingUtilities.convertRectangle(handlerTab.parent, handlerTab.bounds, root)
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val logsHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val resultHeaderBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
+            val logsHeaderBounds = SwingUtilities.convertRectangle(logsHeader.parent, logsHeader.bounds, root)
+            val scriptHeaderBounds = SwingUtilities.convertRectangle(scriptHeader.parent, scriptHeader.bounds, root)
+            assertEquals("Args params stay on one row in the top Args group", userBounds.y, handlerBounds.y)
+            assertEquals("result tabs stay on one row in the bottom result group", resultHeaderBounds.y, logsHeaderBounds.y)
+            assertEquals(resultHeaderBounds.y, scriptHeaderBounds.y)
+            assertTrue("Args group header row sits above the result group header row", userBounds.y < resultHeaderBounds.y)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+
+            val topActive = panel.unifiedVisiblePagesForTest().first()
+            assertTrue(topActive == userPage || topActive == handlerPage)
+            val topPageBounds = requireNotNull(panel.resultPageBoundsForTest(topActive))
+            assertTrue("active Args page should be laid out in the top pane", topPageBounds.width > 0 && topPageBounds.height > 0)
+            assertTrue("Args page should sit above the result header strip", topPageBounds.y + topPageBounds.height <= resultHeaderBounds.y)
+            val resultPageBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            assertTrue("Result content should be laid out in the bottom pane", resultPageBounds.width > 0 && resultPageBounds.height > 0)
+
+            // 从下方结果窗格继续拖出一个标签：在结果区域内继续按 IDEA 分组拆分
+            val resultPaneHeaderAgain = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val againStart = Point(resultPaneHeaderAgain.width / 2, resultPaneHeaderAgain.height / 2)
+            val inBody = Point(
+                resultPageBounds.x + resultPageBounds.width / 10,
+                resultPageBounds.y + resultPageBounds.height / 2
+            )
+            val leftTarget = SwingUtilities.convertPoint(content, inBody, resultPaneHeaderAgain)
+            pressHeaderTab(resultPaneHeaderAgain, againStart)
+            dragHeaderTabTo(resultPaneHeaderAgain, Point(againStart.x + 10, againStart.y))
+            dragHeaderTabTo(resultPaneHeaderAgain, leftTarget)
+            releaseHeaderTab(resultPaneHeaderAgain, leftTarget)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            val afterGroups = panel.unifiedPaneGroupsForTest()
+            assertEquals(3, afterGroups.size)
+            assertTrue(afterGroups.any { it.toSet() == setOf(userPage, handlerPage) })
+            assertTrue(afterGroups.any { it == listOf(DebugResultTabs.RESULT) })
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging only result tab back into args group closes empty result group`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val resultTab = requireNotNull(panel.headerTabComponentForTest("Result"))
+            val resultStart = Point(resultTab.width / 2, resultTab.height / 2)
+            val topTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 10),
+                resultTab
+            )
+            pressHeaderTab(resultTab, resultStart)
+            dragHeaderTabTo(resultTab, Point(resultStart.x + 10, resultStart.y))
+            dragHeaderTabTo(resultTab, topTarget)
+            releaseHeaderTab(resultTab, topTarget)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(2, panel.unifiedPaneGroupsForTest().size)
+
+            // 把上方唯一的 Result 拖回下方 Args+Script+Logs 组：上方分组关闭，只剩一个完整分组
+            val hostedResult = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val hostedStart = Point(hostedResult.width / 2, hostedResult.height / 2)
+            val logsBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val logsRoot = SwingUtilities.convertRectangle(content, logsBounds, root)
+            val intoBottom = SwingUtilities.convertPoint(
+                root,
+                Point(logsRoot.x + logsRoot.width * 3 / 4, logsRoot.y + logsRoot.height / 2),
+                hostedResult
+            )
+            pressHeaderTab(hostedResult, hostedStart)
+            dragHeaderTabTo(hostedResult, Point(hostedStart.x + 10, hostedStart.y))
+            dragHeaderTabTo(hostedResult, intoBottom)
+            releaseHeaderTab(hostedResult, intoBottom)
+            layoutPanel(panel)
+
+            assertFalse("single remaining group fills the area", panel.resultSplitActiveForTest())
+            assertFalse(panel.argsPaneSplitActiveForTest())
+            assertEquals(1, panel.unifiedPaneGroupsForTest().size)
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertTrue(panel.argsHeaderVisibleForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            val userTab = requireNotNull(panel.headerTabComponentForTest("user"))
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val rootNow = panel.component
+            val userBounds = SwingUtilities.convertRectangle(userTab.parent, userTab.bounds, rootNow)
+            val handlerBounds = SwingUtilities.convertRectangle(handlerTab.parent, handlerTab.bounds, rootNow)
+            val resultBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, rootNow)
+            assertEquals(userBounds.y, handlerBounds.y)
+            assertEquals("all tabs share one Args row in single group", userBounds.y, resultBounds.y)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test moving last bottom result tab into args group keeps one full group instead of args split`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+
+            // 先把 Logs 拖到内容底部：上方 Result + Script，下方只剩 Logs 一个标签
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val logsTab = requireNotNull(panel.headerTabComponentForTest("Logs"))
+            val logsStart = Point(logsTab.width / 2, logsTab.height / 2)
+            val bottomTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height * 9 / 10),
+                logsTab
+            )
+            pressHeaderTab(logsTab, logsStart)
+            dragHeaderTabTo(logsTab, Point(logsStart.x + 10, logsStart.y))
+            dragHeaderTabTo(logsTab, bottomTarget)
+            releaseHeaderTab(logsTab, bottomTarget)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT), listOf(DebugResultTabs.LOGS)),
+                panel.resultPaneGroupsForTest()
+            )
+
+            // 把下方最后一个 Logs 拖回 Args 顶部原组：下方分组关闭，只剩一个完整结果组铺满内容区
+            val bottomLogsHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val bottomStart = Point(bottomLogsHeader.width / 2, bottomLogsHeader.height / 2)
+            val hostedResultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val hostedResultRect = SwingUtilities.convertRectangle(hostedResultHeader.parent, hostedResultHeader.bounds, root)
+            val argsGroupPoint = Point(
+                hostedResultRect.x + hostedResultRect.width / 2,
+                hostedResultRect.y + hostedResultRect.height / 2
+            )
+            val backTarget = SwingUtilities.convertPoint(root, argsGroupPoint, bottomLogsHeader)
+            pressHeaderTab(bottomLogsHeader, bottomStart)
+            dragHeaderTabTo(bottomLogsHeader, Point(bottomStart.x + 10, bottomStart.y))
+            dragHeaderTabTo(bottomLogsHeader, backTarget)
+            releaseHeaderTab(bottomLogsHeader, backTarget)
+            layoutPanel(panel)
+
+            assertFalse("bottom result pane should close", panel.resultSplitActiveForTest())
+            assertFalse(
+                "must not revert to the Args-vs-result top-bottom split",
+                panel.argsPaneSplitActiveForTest()
+            )
+            assertTrue(panel.argsHeaderVisibleForTest())
+            assertFalse("args parameter editor should not take a split pane", panel.argumentCardsVisibleForTest())
+            assertTrue("result content should fill the area", panel.resultPageVisibleForTest())
+            assertEquals(1, panel.resultPaneGroupsForTest().size)
+            assertEquals(
+                setOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT, DebugResultTabs.LOGS),
+                panel.resultPaneGroupsForTest().single().toSet()
+            )
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            val userTab = requireNotNull(panel.headerTabComponentForTest("user"))
+            val userBounds = SwingUtilities.convertRectangle(userTab.parent, userTab.bounds, root)
+            val logsHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val logsHeaderBounds = SwingUtilities.convertRectangle(logsHeader.parent, logsHeader.bounds, root)
+            assertEquals("remaining result tabs stay in the Args row", userBounds.y, logsHeaderBounds.y)
+            assertTrue(
+                "result tabs should be hosted in the Args row",
+                panel.headerTabBarComponentForTest().parent !== logsHeader.parent
+            )
+            val resultPageBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.LOGS))
+            assertTrue("result page should occupy the content area", resultPageBounds.width > 0 && resultPageBounds.height > 0)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test merging result tab into lower group keeps one unified group and Args pages stay draggable`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.LOGS)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+
+            // 先把 Result 拖到顶部，再把顶部 Result 拖入下方组：只剩一个统一分组
+            val resultArgsTab = requireNotNull(panel.headerTabComponentForTest("Result"))
+            val start = Point(resultArgsTab.width / 2, resultArgsTab.height / 2)
+            val topTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 10),
+                resultArgsTab
+            )
+            pressHeaderTab(resultArgsTab, start)
+            dragHeaderTabTo(resultArgsTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(resultArgsTab, topTarget)
+            releaseHeaderTab(resultArgsTab, topTarget)
+            layoutPanel(panel)
+            assertEquals(2, panel.unifiedPaneGroupsForTest().size)
+
+            val hostedResultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val hostedResultStart = Point(hostedResultHeader.width / 2, hostedResultHeader.height / 2)
+            val logsBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val logsRoot = SwingUtilities.convertRectangle(content, logsBounds, root)
+            val intoBottomTarget = SwingUtilities.convertPoint(
+                root,
+                Point(logsRoot.x + logsRoot.width * 3 / 4, logsRoot.y + logsRoot.height / 2),
+                hostedResultHeader
+            )
+            pressHeaderTab(hostedResultHeader, hostedResultStart)
+            dragHeaderTabTo(hostedResultHeader, Point(hostedResultStart.x + 10, hostedResultStart.y))
+            dragHeaderTabTo(hostedResultHeader, intoBottomTarget)
+            releaseHeaderTab(hostedResultHeader, intoBottomTarget)
+            layoutPanel(panel)
+            assertFalse(panel.resultSplitActiveForTest())
+            assertFalse(panel.argsPaneSplitActiveForTest())
+            assertEquals(1, panel.unifiedPaneGroupsForTest().size)
+            assertTrue(panel.resultPageVisibleForTest())
+
+            // 单分组里 Args 参数便签仍可拖出分屏
+            val userTab = requireNotNull(panel.headerTabComponentForTest("user"))
+            val userStart = Point(userTab.width / 2, userTab.height / 2)
+            val rightTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width * 9 / 10, content.height / 2),
+                userTab
+            )
+            pressHeaderTab(userTab, userStart)
+            dragHeaderTabTo(userTab, Point(userStart.x + 10, userStart.y))
+            dragHeaderTabTo(userTab, rightTarget)
+            releaseHeaderTab(userTab, rightTarget)
+            layoutPanel(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(2, groups.size)
+            assertEquals(listOf(panel.argsParamPageIdForTest(0)), groups[1])
+            assertTrue(panel.argsParamPageIdForTest(0) in panel.unifiedVisiblePagesForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging args parameter tab splits args page with result pages`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val start = Point(handlerTab.width / 2, handlerTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width * 9 / 10, content.height / 2),
+                handlerTab
+            )
+            pressHeaderTab(handlerTab, start)
+            dragHeaderTabTo(handlerTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(handlerTab, target)
+            releaseHeaderTab(handlerTab, target)
+            layoutPanel(panel)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            val handlerPageId = panel.argsParamPageIdForTest(0) + 1
+            val userPageId = panel.argsParamPageIdForTest(0)
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(2, groups.size)
+            assertTrue("left group keeps Args param user + Result", userPageId in groups[0])
+            assertEquals(listOf(handlerPageId), groups[1])
+            assertEquals(handlerPageId, panel.unifiedSelectedPageForTest())
+            val handlerHeader = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val handlerBounds = SwingUtilities.convertRectangle(handlerHeader.parent, handlerHeader.bounds, root)
+            val userHeader = requireNotNull(panel.headerTabComponentForTest("user"))
+            val userBounds = SwingUtilities.convertRectangle(userHeader.parent, userHeader.bounds, root)
+            assertTrue("handler pane header is inside the right pane", handlerBounds.y > userBounds.y)
+            val handlerPageBounds = requireNotNull(panel.resultPageBoundsForTest(handlerPageId))
+            assertTrue("handler Args page should be laid out in its own pane", handlerPageBounds.width > 0 && handlerPageBounds.height > 0)
+            val leftActive = groups[0].firstOrNull { it == panel.unifiedVisiblePagesForTest()[0] }
+            assertNotNull(leftActive)
+            assertTrue(panel.unifiedVisiblePagesForTest().contains(handlerPageId))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging form args tab splits with result page like a normal editor tab`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val argsTab = requireNotNull(panel.headerTabComponentForTest("Args"))
+            val start = Point(argsTab.width / 2, argsTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width * 9 / 10, content.height / 2),
+                argsTab
+            )
+            pressHeaderTab(argsTab, start)
+            dragHeaderTabTo(argsTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(argsTab, target)
+            releaseHeaderTab(argsTab, target)
+            layoutPanel(panel)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            val argsPage = panel.argsEditorPageIdForTest()
+            val groups = panel.unifiedPaneGroupsForTest()
+            assertEquals(listOf(listOf(DebugResultTabs.RESULT), listOf(argsPage)), groups)
+            assertEquals(argsPage, panel.unifiedSelectedPageForTest())
+            assertTrue(panel.argumentCardsVisibleForTest())
+            val argsPageBounds = requireNotNull(panel.resultPageBoundsForTest(argsPage))
+            val resultPageBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            assertTrue("Args page should be laid out in the right pane", argsPageBounds.width > 0 && argsPageBounds.height > 0)
+            assertEquals("side-by-side panes should share top with Args page", resultPageBounds.y, argsPageBounds.y)
+            assertTrue("Args pane should be on the right", resultPageBounds.x < argsPageBounds.x)
+            val argsHeader = requireNotNull(panel.headerTabComponentForTest("Args"))
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            val argsHeaderBounds = SwingUtilities.convertRectangle(argsHeader.parent, argsHeader.bounds, root)
+            val resultHeaderBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
+            assertTrue("Args header sits in the right pane header row", argsHeaderBounds.y > resultHeaderBounds.y)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test label args parameter pages can split with each other without result tabs`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            val content = panel.resultDropAreaForTest()
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val start = Point(handlerTab.width / 2, handlerTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width * 9 / 10, content.height / 2),
+                handlerTab
+            )
+            pressHeaderTab(handlerTab, start)
+            dragHeaderTabTo(handlerTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(handlerTab, target)
+            releaseHeaderTab(handlerTab, target)
+            layoutPanel(panel)
+
+            val userPage = panel.argsParamPageIdForTest(0)
+            val handlerPage = panel.argsParamPageIdForTest(1)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(listOf(listOf(userPage), listOf(handlerPage)), panel.unifiedPaneGroupsForTest())
+            assertEquals(handlerPage, panel.unifiedSelectedPageForTest())
+            val userBounds = requireNotNull(panel.resultPageBoundsForTest(userPage))
+            val handlerBounds = requireNotNull(panel.resultPageBoundsForTest(handlerPage))
+            assertTrue("user editor pane laid out", userBounds.width > 0 && userBounds.height > 0)
+            assertTrue("handler editor pane laid out", handlerBounds.width > 0 && handlerBounds.height > 0)
+            assertTrue("handler pane is on the right", userBounds.x < handlerBounds.x)
+            assertEquals("side-by-side Args pages share top", userBounds.y, handlerBounds.y)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging args param pane tab back to another group closes empty group`() {
+        val panel = panel(
+            parameter("user", "java.lang.String", DebugParameterKind.STRING),
+            parameter("handler", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            layoutPanel(panel)
+            val dropArea = panel.resultDropAreaForTest()
+            val root = panel.component
+            val handlerTab = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val start = Point(handlerTab.width / 2, handlerTab.height / 2)
+            val rightTarget = SwingUtilities.convertPoint(
+                dropArea,
+                Point(dropArea.width * 9 / 10, dropArea.height / 2),
+                handlerTab
+            )
+            pressHeaderTab(handlerTab, start)
+            dragHeaderTabTo(handlerTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(handlerTab, rightTarget)
+            releaseHeaderTab(handlerTab, rightTarget)
+            layoutPanel(panel)
+            assertEquals(2, panel.unifiedPaneGroupsForTest().size)
+
+            // 将左分组里的 user 标签拖回右分组 handler 便签栏：左分组清空关闭，合并为单分组
+            val userHeader = requireNotNull(panel.headerTabComponentForTest("user"))
+            val userStart = Point(userHeader.width / 2, userHeader.height / 2)
+            val hostedHandler = requireNotNull(panel.headerTabComponentForTest("handler"))
+            val handlerRect = SwingUtilities.convertRectangle(hostedHandler.parent, hostedHandler.bounds, root)
+            val handlerCenterRoot = Point(
+                handlerRect.x + handlerRect.width / 2,
+                handlerRect.y + handlerRect.height / 2
+            )
+            val dropTarget = SwingUtilities.convertPoint(root, handlerCenterRoot, userHeader)
+            pressHeaderTab(userHeader, userStart)
+            dragHeaderTabTo(userHeader, Point(userStart.x + 10, userStart.y))
+            dragHeaderTabTo(userHeader, dropTarget)
+            releaseHeaderTab(userHeader, dropTarget)
+            layoutPanel(panel)
+
+            assertFalse(panel.resultSplitActiveForTest())
+            assertEquals(1, panel.unifiedPaneGroupsForTest().size)
+            assertEquals(
+                setOf(panel.argsParamPageIdForTest(0), panel.argsParamPageIdForTest(1)),
+                panel.unifiedPaneGroupsForTest().single().toSet()
+            )
+            assertEquals(panel.argsParamPageIdForTest(0), panel.unifiedSelectedPageForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test many label args parameter tabs stay on one row with horizontal scroll`() {
+        val params = (0 until 8).map { index ->
+            parameter("veryLongParameterName$index", "java.lang.String", DebugParameterKind.STRING)
+        }.toTypedArray()
+        val panel = panel(*params)
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            splitResultWithScriptOnRight(panel)
+            layoutPanel(panel)
+            layoutPanel(panel)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertTrue("args row stays fixed at the top", panel.argsHeaderVisibleForTest())
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertFalse(
+                "pane header should be hosted next to the args row",
+                panel.headerTabBarComponentForTest().parent === resultHeader.parent
+            )
+            val root = panel.component
+            val resultBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
+            val tabTops = (0 until 8).map { index ->
+                val tab = requireNotNull(panel.headerTabComponentForTest("veryLongParameterName$index"))
+                assertTrue("parameter tab should have real size", tab.width > 0 && tab.height > 0)
+                SwingUtilities.convertRectangle(tab.parent, tab.bounds, root).y
+            }
+            assertEquals("all parameter tabs should be on one row", 1, tabTops.distinct().size)
+            assertEquals("Args parameter tabs and hosted first pane header share one row", resultBounds.y, tabTops.first())
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+
+            val headerHost = panel.unifiedHeaderHostForTest()
+            var ancestor: Container? = headerHost.parent
+            var scrollPane: javax.swing.JScrollPane? = null
+            while (ancestor != null) {
+                if (ancestor is javax.swing.JScrollPane) {
+                    scrollPane = ancestor
+                    break
+                }
+                ancestor = ancestor.parent
+            }
+            assertNotNull("first pane header should be wrapped in a scroll pane", scrollPane)
+            assertTrue(
+                "many Args parameter tabs should scroll horizontally instead of wrapping",
+                scrollPane!!.horizontalScrollBar.isVisible
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab to content left edge splits left and right`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            // 让 Result 作为当前页，Script 标签留在 Args 行里待拖
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            assertTrue("content should be laid out", content.width > 0 && content.height > 0)
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 10, content.height / 2),
+                scriptTab
+            )
+
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+
+            // 拖动到内容区左侧：显示左半屏预览，不显示便签插入线
+            assertEquals(ResultSplitSide.LEFT, panel.resultSplitPreviewSideForTest())
+            val preview = panel.resultSplitPreviewBoundsForTest()
+            assertNotNull("split drop preview should be painted", preview)
+            assertTrue("split preview should animate in", panel.resultSplitPreviewAnimatingForTest())
+            assertNotNull(
+                "split preview should have a current animated rect",
+                panel.resultSplitPreviewCurrentBoundsForTest()
+            )
+            assertNull("split drag should suppress reorder indicator", panel.headerTabDropIndicatorForTest())
+
+            releaseHeaderTab(scriptTab, target)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertEquals(
+                listOf(DebugResultTabs.SCRIPT, DebugResultTabs.RESULT),
+                panel.resultVisiblePagesForTest()
+            )
+            // 被拖进来的 Script 成为活动页，Result 留在右侧窗格
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertTrue(panel.headerResultTabSelectedForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.headerResultTabSelectedForTest(DebugResultTabs.RESULT))
+            assertNull(panel.resultSplitPreviewSideForTest())
+            assertNull("preview should be cleared on commit", panel.resultSplitPreviewCurrentBoundsForTest())
+            assertFalse(panel.resultSplitPreviewAnimatingForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+
+            layoutPanel(panel)
+            val scriptBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.SCRIPT))
+            val resultBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            assertTrue("script pane should be on the left", scriptBounds.x < resultBounds.x)
+            assertEquals("side-by-side panes should share top", scriptBounds.y, resultBounds.y)
+            assertTrue("both panes should have positive size", scriptBounds.width > 0 && resultBounds.width > 0)
+            assertTrue("content should leave room for pane headers", scriptBounds.height < content.height)
+
+            // 分屏时每块窗格都带自己的便签页（像 IDEA 编辑器分屏一样跟过来）
+            val scriptHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            val resultHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertEquals("Script", scriptHeader.text)
+            assertEquals("Result", resultHeader.text)
+            assertEquals(panel.resultHeaderTabIconForTest(DebugResultTabs.SCRIPT), scriptHeader.modeIcon)
+            assertEquals(panel.resultHeaderTabIconForTest(DebugResultTabs.RESULT), resultHeader.modeIcon)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertTrue(
+                "each pane highlights its own active tab",
+                panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT)
+            )
+            assertTrue("script header should sit in the left pane", scriptHeaderBounds.x < resultHeaderBounds.x)
+            assertTrue("script header should be above its page", scriptHeaderBounds.y + scriptHeaderBounds.height <= scriptBounds.y)
+            assertTrue("result header should be above its page", resultHeaderBounds.y + resultHeaderBounds.height <= resultBounds.y)
+
+            // 关闭活动 Script 窗格：该窗格收起，Result 单窗格便签组保留窗格便签栏
+            assertTrue(panel.clickResultTabCloseForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.resultSplitActiveForTest())
+            assertEquals(listOf(DebugResultTabs.RESULT), panel.resultVisiblePagesForTest())
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertEquals(listOf(listOf(DebugResultTabs.RESULT)), panel.resultPaneGroupsForTest())
+            layoutPanel(panel)
+            assertNotNull(
+                "single pane group should keep its pane header after closing the other pane",
+                panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT)
+            )
+            assertFalse(
+                "closing the second pane keeps one unified group instead of an Args split",
+                panel.argsPaneSplitActiveForTest()
+            )
+            assertTrue(panel.argsHeaderVisibleForTest())
+            assertTrue(panel.resultPageVisibleForTest())
+            assertEquals(1, panel.unifiedPaneGroupsForTest().size)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab while args page active splits and reveals result panes`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.selectArgsPageForTest()
+            layoutPanel(panel)
+            assertFalse("args page should hide result content", panel.resultPageVisibleForTest())
+            assertEquals(-1, panel.resultTabIndexForTest())
+
+            val dropArea = panel.resultDropAreaForTest()
+            assertTrue("drop area should be laid out", dropArea.width > 0 && dropArea.height > 0)
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                dropArea,
+                Point(dropArea.width / 10, dropArea.height / 2),
+                scriptTab
+            )
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+            assertEquals(ResultSplitSide.LEFT, panel.resultSplitPreviewSideForTest())
+            releaseHeaderTab(scriptTab, target)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertTrue("dropping should switch from args back to result panes", panel.resultPageVisibleForTest())
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertEquals(
+                listOf(DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertTrue(
+                "right pane keeps the Args editor page active",
+                panel.argsEditorPageIdForTest() in panel.unifiedVisiblePagesForTest()
+            )
+            assertEquals(
+                listOf(listOf(DebugResultTabs.SCRIPT), listOf(DebugResultTabs.RESULT, DebugResultTabs.LOGS)),
+                panel.resultPaneGroupsForTest()
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab onto left vertical strip splits to the left`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val strip = panel.resultTabsTabStripForTest()
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                strip,
+                Point(strip.width / 2, strip.height / 3),
+                scriptTab
+            )
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+            assertEquals(ResultSplitSide.LEFT, panel.resultSplitPreviewSideForTest())
+            releaseHeaderTab(scriptTab, target)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertEquals(
+                listOf(DebugResultTabs.SCRIPT, DebugResultTabs.RESULT),
+                panel.resultVisiblePagesForTest()
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging active result tab splits and keeps other opened tabs in source pane`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            // 选回 Result 作为当前活动页，直接拖动这个活动标签
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val resultTab = requireNotNull(panel.headerTabComponentForTest("Result"))
+            val start = Point(resultTab.width / 2, resultTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 10, content.height / 2),
+                resultTab
+            )
+
+            pressHeaderTab(resultTab, start)
+            dragHeaderTabTo(resultTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(resultTab, target)
+            assertEquals(ResultSplitSide.LEFT, panel.resultSplitPreviewSideForTest())
+            releaseHeaderTab(resultTab, target)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertEquals(
+                "dragged active page goes to the new left pane; remaining opened tabs stay together on the right",
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT), listOf(DebugResultTabs.SCRIPT, DebugResultTabs.LOGS)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            layoutPanel(panel)
+            assertEquals("Result", panel.resultPaneHeaderForTest(DebugResultTabs.RESULT)?.text)
+            assertEquals("Script", panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT)?.text)
+            assertEquals("Logs", panel.resultPaneHeaderForTest(DebugResultTabs.LOGS)?.text)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+            assertTrue(
+                "each pane highlights its own active tab",
+                panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT)
+            )
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab to content top edge splits top and bottom`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val logsTab = requireNotNull(panel.headerTabComponentForTest("Logs"))
+            val start = Point(logsTab.width / 2, logsTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 10),
+                logsTab
+            )
+
+            pressHeaderTab(logsTab, start)
+            dragHeaderTabTo(logsTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(logsTab, target)
+            assertEquals(ResultSplitSide.TOP, panel.resultSplitPreviewSideForTest())
+            assertNotNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            releaseHeaderTab(logsTab, target)
+
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.TOP_BOTTOM, panel.resultSplitOrientationForTest())
+            assertEquals(
+                listOf(DebugResultTabs.LOGS, DebugResultTabs.RESULT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            layoutPanel(panel)
+            val logsBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.LOGS))
+            val resultBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            assertTrue("logs pane should be above result", logsBounds.y < resultBounds.y)
+            assertTrue(
+                "lower pane should start at content left edge without toolbar gutter",
+                resultBounds.x < logsBounds.x
+            )
+            assertTrue("both panes should have positive height", logsBounds.height > 0 && resultBounds.height > 0)
+            assertEquals("lower pane should span full content width", content.width, resultBounds.width)
+            assertTrue("top pane reserves sidebar width", logsBounds.width < content.width)
+            val logsHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val resultHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            assertEquals("Logs", panel.resultPaneHeaderForTest(DebugResultTabs.LOGS)?.text)
+            assertEquals("Result", panel.resultPaneHeaderForTest(DebugResultTabs.RESULT)?.text)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.LOGS))
+            assertTrue(
+                "each pane highlights its own active tab",
+                panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT)
+            )
+            assertTrue("logs header should be above result header", logsHeaderBounds.y < resultHeaderBounds.y)
+            assertTrue("logs header should be above its page", logsHeaderBounds.y + logsHeaderBounds.height <= logsBounds.y)
+            assertTrue("result header should be above its page", resultHeaderBounds.y + resultHeaderBounds.height <= resultBounds.y)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging result tab to content center cancels without reordering or splitting`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            layoutPanel(panel)
+            val orderBefore = panel.headerTabOrderForTest()
+            val content = panel.resultContentForTest()
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 2),
+                scriptTab
+            )
+
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+            assertNull("center of content is not a split zone", panel.resultSplitPreviewSideForTest())
+            assertNull(panel.headerTabDropIndicatorForTest())
+            releaseHeaderTab(scriptTab, target)
+
+            assertFalse(panel.resultSplitActiveForTest())
+            assertEquals(listOf(DebugResultTabs.SCRIPT), panel.resultVisiblePagesForTest())
+            assertEquals(orderBefore, panel.headerTabOrderForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test split preview smoothly switches sides and fades outside drop zone`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val orderBefore = panel.headerTabOrderForTest()
+            val content = panel.resultContentForTest()
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val leftTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 10, content.height / 2),
+                scriptTab
+            )
+            val rightTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width * 9 / 10, content.height / 2),
+                scriptTab
+            )
+            val centerTarget = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 2, content.height / 2),
+                scriptTab
+            )
+
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, leftTarget)
+            assertEquals(ResultSplitSide.LEFT, panel.resultSplitPreviewSideForTest())
+            val leftBounds = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            val appearing = requireNotNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+            assertTrue("appearing preview should grow into target", appearing.width <= leftBounds.width)
+
+            // 指针从左落点切到右落点：预览目标变为右半屏，但当前区域从左侧缓出滑向右半屏
+            dragHeaderTabTo(scriptTab, rightTarget)
+            assertEquals(ResultSplitSide.RIGHT, panel.resultSplitPreviewSideForTest())
+            val rightBounds = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue("right preview should lie to the right of left preview", rightBounds.x > leftBounds.x)
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+            val gliding = requireNotNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertTrue("preview should glide from left instead of jumping", gliding.x < rightBounds.x)
+
+            // 指针移到中央非落点区：落点立即取消，但预览在原地淡出而不是瞬间消失
+            dragHeaderTabTo(scriptTab, centerTarget)
+            assertNull(panel.resultSplitPreviewSideForTest())
+            assertNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue("preview should fade out after leaving drop zone", panel.resultSplitPreviewAnimatingForTest())
+            assertNotNull(
+                "fading preview should keep its current rect",
+                panel.resultSplitPreviewCurrentBoundsForTest()
+            )
+
+            // 在中央释放：取消本次拖动，不分屏也不改变当前页与便签顺序
+            releaseHeaderTab(scriptTab, centerTarget)
+            assertFalse(panel.resultSplitActiveForTest())
+            assertFalse(panel.resultSplitPreviewAnimatingForTest())
+            assertNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertEquals(listOf(DebugResultTabs.RESULT), panel.resultVisiblePagesForTest())
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertEquals(orderBefore, panel.headerTabOrderForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test split pane headers follow pages and can activate and close panes`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+            val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+            val target = SwingUtilities.convertPoint(
+                content,
+                Point(content.width / 10, content.height / 2),
+                scriptTab
+            )
+            pressHeaderTab(scriptTab, start)
+            dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptTab, target)
+            releaseHeaderTab(scriptTab, target)
+            layoutPanel(panel)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+
+            // 点击 Result 窗格顶部便签：切换该窗格活动页，分屏保持不变
+            assertTrue(panel.clickResultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(
+                listOf(DebugResultTabs.SCRIPT, DebugResultTabs.RESULT),
+                panel.resultVisiblePagesForTest()
+            )
+
+            // 关闭 Result 标签：Args 页仍留在该分组中，因此分组不收起
+            assertTrue(panel.clickResultPaneHeaderCloseForTest(DebugResultTabs.RESULT))
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(listOf(DebugResultTabs.SCRIPT), panel.resultVisiblePagesForTest())
+            assertEquals(-1, panel.resultTabIndexForTest())
+            assertEquals(panel.argsEditorPageIdForTest(), panel.unifiedSelectedPageForTest())
+            assertEquals(listOf(listOf(DebugResultTabs.SCRIPT)), panel.resultPaneGroupsForTest())
+            assertFalse(panel.headerResultTabsForTest().contains("Result"))
+            layoutPanel(panel)
+            assertNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertTrue("Args page keeps its own pane group", panel.argsHeaderVisibleForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging pane header onto another pane header forms switchable tab group`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            assertEquals(listOf("Result", "Script"), panel.headerResultTabsForTest())
+
+            splitResultWithScriptOnRight(panel)
+            assertEquals(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT), listOf(DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            // 分屏后两页都由各窗格顶部便签承载，Args 行不再重复列出同名结果标签
+            assertTrue(
+                "split pages should not be duplicated in the args row",
+                panel.headerResultTabsForTest().isEmpty()
+            )
+
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val resultHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val resultBoundsInRoot = SwingUtilities.convertRectangle(content, resultHeaderBounds, root)
+            val start = Point(scriptHeader.width / 2, scriptHeader.height / 2)
+            val rightHalf = SwingUtilities.convertPoint(
+                content,
+                Point(
+                    resultHeaderBounds.x + resultHeaderBounds.width * 3 / 4,
+                    resultHeaderBounds.y + resultHeaderBounds.height / 2
+                ),
+                scriptHeader
+            )
+            val leftHalf = SwingUtilities.convertPoint(
+                content,
+                Point(
+                    resultHeaderBounds.x + resultHeaderBounds.width / 4,
+                    resultHeaderBounds.y + resultHeaderBounds.height / 2
+                ),
+                scriptHeader
+            )
+            pressHeaderTab(scriptHeader, start)
+            dragHeaderTabTo(scriptHeader, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptHeader, rightHalf)
+
+            // 拖到目标便签栏右半边：目标便签腾出插入槽位，预览落在 Result 便签右侧；不显示分屏方向
+            assertNull(panel.resultSplitPreviewSideForTest())
+            val rightPreview = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue(
+                "insertion slot should sit after target tab",
+                rightPreview.x > resultBoundsInRoot.x + resultBoundsInRoot.width / 2
+            )
+            assertEquals("insertion slot should match dragged tab width", scriptHeader.width, rightPreview.width)
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+            assertTrue(panel.headerTabDragGhostShownForTest())
+            assertTrue(panel.resultPaneHeaderDraggingForTest(DebugResultTabs.SCRIPT))
+
+            // 拖到左半边：插入槽位平滑切换到 Result 便签之前
+            dragHeaderTabTo(scriptHeader, leftHalf)
+            assertNull(panel.resultSplitPreviewSideForTest())
+            val leftPreview = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue("left insertion slot should precede right slot", leftPreview.x < rightPreview.x)
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+
+            // 再拖回左半边并释放：并入目标标签形成单窗格便签组，不回到初始布局
+            releaseHeaderTab(scriptHeader, leftHalf)
+            assertFalse("merged tab group should no longer be a physical split", panel.resultSplitActiveForTest())
+            assertNull(panel.resultSplitOrientationForTest())
+            assertEquals(
+                "single-pane merge should keep one pane tab group instead of reverting to initial layout",
+                listOf(listOf(DebugResultTabs.SCRIPT, DebugResultTabs.RESULT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(listOf(DebugResultTabs.SCRIPT), panel.resultVisiblePagesForTest())
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+            assertFalse(panel.resultPaneHeaderDraggingForTest(DebugResultTabs.SCRIPT))
+            assertNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertFalse(panel.resultSplitPreviewAnimatingForTest())
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
+
+            layoutPanel(panel)
+            val mergedResultHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val mergedScriptHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            assertEquals("merged tabs should share the pane header row", mergedScriptHeader.y, mergedResultHeader.y)
+            assertTrue(
+                "drop insertion position should be preserved in pane header order",
+                mergedScriptHeader.x < mergedResultHeader.x
+            )
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+            assertFalse(
+                "merging into the Args-bearing pane keeps one full result group",
+                panel.argsPaneSplitActiveForTest()
+            )
+            assertTrue("Args row stays fixed at the top", panel.argsHeaderVisibleForTest())
+            assertFalse("Args editor should not occupy a split pane", panel.argumentCardsVisibleForTest())
+            assertTrue("result content should fill the area", panel.resultPageVisibleForTest())
+            assertFalse(
+                "args tab bar should no longer be merged into the result pane header",
+                panel.headerTabBarComponentForTest().parent === requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT)).parent
+            )
+            val scriptPageBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.SCRIPT))
+            assertTrue("active page should be laid out", scriptPageBounds.width > 0 && scriptPageBounds.height > 0)
+            assertNull("inactive page host should not be laid out", panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+
+            // 点击同组便签里的 Result：在同一窗格内切换当前展示页
+            assertTrue(panel.clickResultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertEquals(listOf(DebugResultTabs.RESULT), panel.resultVisiblePagesForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.SCRIPT, DebugResultTabs.RESULT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            layoutPanel(panel)
+            assertNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            assertNull(panel.resultPageBoundsForTest(DebugResultTabs.SCRIPT))
+
+            // 关闭 Result 标签：只剩 Script，仍保留窗格便签组，不跳回初始 Args 行布局
+            assertTrue(panel.clickResultPaneHeaderCloseForTest(DebugResultTabs.RESULT))
+            assertFalse(panel.resultSplitActiveForTest())
+            assertEquals(listOf(listOf(DebugResultTabs.SCRIPT)), panel.resultPaneGroupsForTest())
+            assertEquals(listOf(DebugResultTabs.SCRIPT), panel.resultVisiblePagesForTest())
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
+            layoutPanel(panel)
+            val remainingHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            assertTrue("remaining single tab should stay laid out in the pane header", remainingHeader.width > 0 && remainingHeader.height > 0)
+            assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
+            assertFalse(
+                "remaining single result group stays a single full group without Args split",
+                panel.argsPaneSplitActiveForTest()
+            )
+            assertTrue("Args row stays fixed at the top", panel.argsHeaderVisibleForTest())
+            assertFalse("Args editor should not occupy a split pane", panel.argumentCardsVisibleForTest())
+            assertTrue("result content should fill the area", panel.resultPageVisibleForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test splitting while another result tab is open keeps it in the original pane tab group`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultTabForTest(DebugResultTabs.LOGS)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            splitResultWithScriptOnRight(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertTrue(
+                "split should absorb all opened result tabs out of the args row",
+                panel.headerResultTabsForTest().isEmpty()
+            )
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT, DebugResultTabs.LOGS), listOf(DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+
+            layoutPanel(panel)
+            val content = panel.resultContentForTest()
+            val resultHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val logsHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            assertEquals("remaining tabs should share the original pane header row", resultHeader.y, logsHeader.y)
+            assertTrue("Logs should sit after Result", logsHeader.x > resultHeader.x)
+            assertTrue("Logs should stay inside the original pane", logsHeader.x + logsHeader.width < scriptHeader.x)
+
+            // 点击同组 Logs 切换左窗格活动页
+            assertTrue(panel.clickResultPaneHeaderForTest(DebugResultTabs.LOGS))
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+            assertEquals(
+                listOf(DebugResultTabs.LOGS, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT, DebugResultTabs.LOGS), listOf(DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            layoutPanel(panel)
+            assertNotNull(panel.resultPageBoundsForTest(DebugResultTabs.LOGS))
+            assertNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+
+            // 同组内拖动 Logs 到 Result 左侧：显示插入线并重排左窗格便签顺序
+            val logsHeaderComponent = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.LOGS))
+            val reorderStart = Point(logsHeaderComponent.width / 2, logsHeaderComponent.height / 2)
+            val reorderTarget = SwingUtilities.convertPoint(
+                content,
+                Point(
+                    resultHeader.x + resultHeader.width / 4,
+                    resultHeader.y + resultHeader.height / 2
+                ),
+                logsHeaderComponent
+            )
+            pressHeaderTab(logsHeaderComponent, reorderStart)
+            dragHeaderTabTo(logsHeaderComponent, Point(reorderStart.x + 10, reorderStart.y))
+            dragHeaderTabTo(logsHeaderComponent, reorderTarget)
+            assertNull(panel.resultSplitPreviewSideForTest())
+            val reorderIndicator = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue(
+                "same-group reorder preview should be a thin insertion line",
+                reorderIndicator.width < logsHeaderComponent.width / 2
+            )
+            releaseHeaderTab(logsHeaderComponent, reorderTarget)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.LOGS, DebugResultTabs.RESULT), listOf(DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(
+                listOf(DebugResultTabs.LOGS, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            layoutPanel(panel)
+            val logsHeaderReordered = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+            val resultHeaderReordered = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            assertTrue("reordered Logs tab should move before Result", logsHeaderReordered.x < resultHeaderReordered.x)
+
+            // 点击同组 Result 切换活动页；关闭 Logs 后左窗格保留 Result，分屏仍在
+            assertTrue(panel.clickResultPaneHeaderForTest(DebugResultTabs.RESULT))
+            assertEquals(DebugResultTabs.RESULT, panel.resultTabIndexForTest())
+            assertEquals(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            layoutPanel(panel)
+            assertTrue(panel.clickResultPaneHeaderCloseForTest(DebugResultTabs.LOGS))
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.RESULT), listOf(DebugResultTabs.SCRIPT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
+            layoutPanel(panel)
+            assertNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.LOGS))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging pane header to another pane edge resplits the target pane`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            splitResultWithScriptOnRight(panel)
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
+
+            val content = panel.resultContentForTest()
+            val root = panel.component
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val resultBody = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            val start = Point(scriptHeader.width / 2, scriptHeader.height / 2)
+            val pointInContent = Point(
+                resultBody.x + resultBody.width / 2,
+                resultBody.y + resultBody.height * 9 / 10
+            )
+            val target = SwingUtilities.convertPoint(content, pointInContent, scriptHeader)
+            pressHeaderTab(scriptHeader, start)
+            dragHeaderTabTo(scriptHeader, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptHeader, target)
+
+            // 拖到 Result 窗格下边缘：预览目标窗格内被分出的下半块
+            assertEquals(ResultSplitSide.BOTTOM, panel.resultSplitPreviewSideForTest())
+            val preview = requireNotNull(panel.resultSplitPreviewBoundsForTest())
+            val expectedContent = ResultSplitGeometry.previewBounds(ResultSplitSide.BOTTOM, resultBody)
+            val expectedPreview = SwingUtilities.convertRectangle(content, expectedContent, root)
+            assertEquals(expectedPreview, preview)
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+            assertNotNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertTrue(panel.headerTabDragGhostShownForTest())
+            assertTrue(panel.resultPaneHeaderDraggingForTest(DebugResultTabs.SCRIPT))
+
+            releaseHeaderTab(scriptHeader, target)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.TOP_BOTTOM, panel.resultSplitOrientationForTest())
+            assertEquals(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+            assertFalse(panel.resultPaneHeaderDraggingForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.resultSplitPreviewAnimatingForTest())
+            assertNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
+
+            layoutPanel(panel)
+            val resultBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            val scriptBounds = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.SCRIPT))
+            assertTrue("result pane should be above script", resultBounds.y < scriptBounds.y)
+            assertTrue(
+                "lower pane should start at content left edge without toolbar gutter",
+                scriptBounds.x < resultBounds.x
+            )
+            assertTrue("both panes should have positive height", resultBounds.height > 0 && scriptBounds.height > 0)
+            assertEquals("lower pane should span full content width", content.width, scriptBounds.width)
+            val resultHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val scriptHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
+            assertTrue(resultHeaderBounds.y + resultHeaderBounds.height <= resultBounds.y)
+            assertTrue(scriptHeaderBounds.y + scriptHeaderBounds.height <= scriptBounds.y)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test dragging pane header to pane center cancels and fades preview`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            layoutPanel(panel)
+            splitResultWithScriptOnRight(panel)
+
+            val content = panel.resultContentForTest()
+            val scriptHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.SCRIPT))
+            val resultHeaderBounds = requireNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.RESULT))
+            val resultBody = requireNotNull(panel.resultPageBoundsForTest(DebugResultTabs.RESULT))
+            val start = Point(scriptHeader.width / 2, scriptHeader.height / 2)
+            val headerTarget = SwingUtilities.convertPoint(
+                content,
+                Point(
+                    resultHeaderBounds.x + resultHeaderBounds.width / 2,
+                    resultHeaderBounds.y + resultHeaderBounds.height / 2
+                ),
+                scriptHeader
+            )
+            val centerTarget = SwingUtilities.convertPoint(
+                content,
+                Point(resultBody.x + resultBody.width / 2, resultBody.y + resultBody.height / 2),
+                scriptHeader
+            )
+            pressHeaderTab(scriptHeader, start)
+            dragHeaderTabTo(scriptHeader, Point(start.x + 10, start.y))
+            dragHeaderTabTo(scriptHeader, headerTarget)
+            assertNotNull(panel.resultSplitPreviewBoundsForTest())
+            dragHeaderTabTo(scriptHeader, centerTarget)
+
+            // 指针移到窗格中央：目标失效，预览淡出而非瞬间消失
+            assertNull(panel.resultSplitPreviewSideForTest())
+            assertNull(panel.resultSplitPreviewBoundsForTest())
+            assertTrue(panel.resultSplitPreviewAnimatingForTest())
+            assertNotNull(panel.resultSplitPreviewCurrentBoundsForTest())
+
+            releaseHeaderTab(scriptHeader, centerTarget)
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT, panel.resultSplitOrientationForTest())
+            assertEquals(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT),
+                panel.resultVisiblePagesForTest()
+            )
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            assertFalse(panel.headerTabDragGhostShownForTest())
+            assertFalse(panel.resultPaneHeaderDraggingForTest(DebugResultTabs.SCRIPT))
+            assertFalse(panel.resultSplitPreviewAnimatingForTest())
+            assertNull(panel.resultSplitPreviewCurrentBoundsForTest())
+            assertTrue(panel.headerResultTabsForTest().isEmpty())
         } finally {
             Disposer.dispose(panel)
         }
@@ -3667,14 +5664,69 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test argument mode fold display is flush right`() {
+    fun `test argument mode icon paints centered in the left tab strip`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
-            // 折叠显示右对齐 + 箭头布局宽度为 0，文字才能真的贴到行右缘；
-            // 右侧留出内边距，避免最后一个字符被组件边缘裁掉
-            assertEquals(SwingConstants.RIGHT, panel.argumentModeFoldedAlignmentForTest())
+            layoutPanel(panel)
+            val combo = findCombo(panel.resultTabsTabStripForTest()) ?: error("模式下拉未创建")
+            val image = BufferedImage(maxOf(combo.width, 1), maxOf(combo.height, 1), BufferedImage.TYPE_INT_ARGB)
+            val g = image.createGraphics()
+            try {
+                combo.paint(g)
+            } finally {
+                g.dispose()
+            }
+            var minX = Int.MAX_VALUE
+            var maxX = -1
+            for (x in 0 until image.width) {
+                for (y in 0 until image.height) {
+                    if ((image.getRGB(x, y) ushr 24) != 0) {
+                        minX = minOf(minX, x)
+                        maxX = maxOf(maxX, x)
+                    }
+                }
+            }
+            assertTrue("模式图标应被绘制", maxX >= minX)
+            // 左右留白一致，图标与下方 Result / Script / Logs 图标在同一垂直中线上
+            assertTrue(
+                "模式图标应在入口条内居中：left=$minX right=${image.width - 1 - maxX}",
+                kotlin.math.abs(minX - (image.width - 1 - maxX)) <= 1
+            )
+            // 悬停时额外绘制圆角悬停底色
+            fun paintedPixels(img: BufferedImage): Int {
+                var count = 0
+                for (x in 0 until img.width) for (y in 0 until img.height) {
+                    if ((img.getRGB(x, y) ushr 24) != 0) count++
+                }
+                return count
+            }
+            panel.hoverArgumentModeComboForTest(true)
+            val hoverImage = BufferedImage(maxOf(combo.width, 1), maxOf(combo.height, 1), BufferedImage.TYPE_INT_ARGB)
+            val hoverGraphics = hoverImage.createGraphics()
+            try {
+                combo.paint(hoverGraphics)
+            } finally {
+                hoverGraphics.dispose()
+            }
+            assertTrue("悬停时应绘制悬停底色", paintedPixels(hoverImage) > paintedPixels(image))
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test argument mode fold display is centered above result`() {
+        val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            // 入口条只放图标不放文案：折叠态文字为空、图标居中、左右内边距对称；箭头布局宽度为 0
+            assertEquals(SwingConstants.CENTER, panel.argumentModeFoldedAlignmentForTest())
             assertEquals(0, panel.argumentModeComboArrowWidthAfterLayoutForTest())
-            assertEquals(JBUI.scale(6), panel.argumentModeFoldedRightInsetForTest())
+            val insets = panel.argumentModeFoldedInsetsForTest()
+            assertEquals(JBUI.scale(2), insets.left)
+            assertEquals(JBUI.scale(2), insets.right)
+            assertEquals("", panel.argumentModeFoldedTextForTest())
+            assertNotNull(panel.argumentModeFoldedIconForTest())
+            // 图标不展示文案，当前模式放在悬停提示里
+            assertTrue(panel.argumentModeComboTooltipForTest()?.contains("Form") == true)
         } finally {
             Disposer.dispose(panel)
         }
@@ -3928,17 +5980,121 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
     /**
      * 模拟首次显示：给根面板尺寸后手动布局。
      *
-     * 不创建真实窗口，直接调用 doLayout，避免测试依赖窗口系统；
-     * 分割条的默认高度校准就发生在它的 doLayout 里。
+     * 不创建真实窗口，直接调用 doLayout，避免测试依赖窗口系统。
      */
-    private fun layoutPanel(panel: DebugNavigatorPanel): JBSplitter {
+    private fun findCombo(component: Component): ArrowlessComboBox<*>? {
+        if (component is ArrowlessComboBox<*>) return component
+        if (component is Container) {
+            for (child in component.components) findCombo(child)?.let { return it }
+        }
+        return null
+    }
+
+    /** 模拟鼠标事件把 Args 行的 [fromTitle] 便签拖到 [toTitle] 的左侧/右侧。 */
+    private fun dragHeaderTab(
+        panel: DebugNavigatorPanel,
+        fromTitle: String,
+        toTitle: String,
+        after: Boolean
+    ) {
+        val from = requireNotNull(panel.headerTabComponentForTest(fromTitle)) { "missing tab: $fromTitle" }
+        val to = requireNotNull(panel.headerTabComponentForTest(toTitle)) { "missing tab: $toTitle" }
+        val start = Point(from.width / 2, from.height / 2)
+        val targetInTo = if (after) {
+            Point(to.width + 1, to.height / 2)
+        } else {
+            Point(-1, to.height / 2)
+        }
+        val target = SwingUtilities.convertPoint(to, targetInTo, from)
+        pressHeaderTab(from, start)
+        // 先越过拖动阈值，再移动到目标缝隙
+        dragHeaderTabTo(from, Point(start.x + 10, start.y))
+        dragHeaderTabTo(from, target)
+        releaseHeaderTab(from, target)
+    }
+
+    /** 把 Script 拖到内容区右边缘，形成 Result | Script 左右分屏（Script 为活动页）。 */
+    private fun splitResultWithScriptOnRight(panel: DebugNavigatorPanel) {
+        layoutPanel(panel)
+        val content = panel.resultContentForTest()
+        val scriptTab = requireNotNull(panel.headerTabComponentForTest("Script"))
+        val start = Point(scriptTab.width / 2, scriptTab.height / 2)
+        val target = SwingUtilities.convertPoint(
+            content,
+            Point(content.width * 9 / 10, content.height / 2),
+            scriptTab
+        )
+        pressHeaderTab(scriptTab, start)
+        dragHeaderTabTo(scriptTab, Point(start.x + 10, start.y))
+        dragHeaderTabTo(scriptTab, target)
+        releaseHeaderTab(scriptTab, target)
+        layoutPanel(panel)
+    }
+
+    private fun pressHeaderTab(tab: JComponent, point: Point) {
+        tab.dispatchEvent(
+            MouseEvent(
+                tab,
+                MouseEvent.MOUSE_PRESSED,
+                System.currentTimeMillis(),
+                InputEvent.BUTTON1_DOWN_MASK,
+                point.x,
+                point.y,
+                1,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+    }
+
+    private fun dragHeaderTabTo(tab: JComponent, point: Point) {
+        tab.dispatchEvent(
+            MouseEvent(
+                tab,
+                MouseEvent.MOUSE_DRAGGED,
+                System.currentTimeMillis(),
+                InputEvent.BUTTON1_DOWN_MASK,
+                point.x,
+                point.y,
+                0,
+                false,
+                MouseEvent.NOBUTTON
+            )
+        )
+    }
+
+    private fun releaseHeaderTab(tab: JComponent, point: Point) {
+        tab.dispatchEvent(
+            MouseEvent(
+                tab,
+                MouseEvent.MOUSE_RELEASED,
+                System.currentTimeMillis(),
+                0,
+                point.x,
+                point.y,
+                1,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+    }
+
+    private fun layoutPanel(panel: DebugNavigatorPanel): JComponent {
         val root = panel.component
         root.setSize(800, 900)
-        root.doLayout()
-        val splitter = (root.layout as BorderLayout)
-            .getLayoutComponent(BorderLayout.CENTER) as JBSplitter
-        splitter.doLayout()
-        return splitter
+        layoutDeep(root)
+        return root
+    }
+
+    private fun layoutDeep(component: Component) {
+        component.doLayout()
+        if (component is Container) {
+            component.components.forEach { child ->
+                if (child.isVisible) {
+                    layoutDeep(child)
+                }
+            }
+        }
     }
 
     private fun panel(
@@ -3962,7 +6118,12 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             requestPath = requestPath,
             returnType = returnType
         )
-        return DebugNavigatorPanel(project, target, siblings = listOf(target) + siblings, showTitleRow = showTitleRow)
+        return DebugNavigatorPanel(
+            project,
+            target,
+            siblings = listOf(target) + siblings,
+            showTitleRow = showTitleRow
+        )
     }
 
     private fun requestParameter(): DebugParameter = parameter(

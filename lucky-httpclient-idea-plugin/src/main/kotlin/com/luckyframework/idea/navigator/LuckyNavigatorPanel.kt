@@ -90,6 +90,7 @@ import com.luckyframework.idea.spel.settings.LuckyHttpClientConfigurable
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.std.StdHttpClientIndex
+import com.luckyframework.idea.ui.LoadingHintLabel
 import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.AWTEvent
 import java.awt.AlphaComposite
@@ -143,6 +144,7 @@ import javax.swing.tree.TreeModel
 import javax.swing.tree.TreePath
 import javax.swing.tree.TreeSelectionModel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Predicate
 import java.util.function.Supplier
 import kotlin.math.sin
@@ -327,7 +329,11 @@ class LuckyNavigatorPanel(
     private val debugSessionStore = DebugSessionStore.getInstance(project)
 
     /** 恢复会话期间抑制标签变化触发的保存，避免中间状态覆盖存储。 */
+    @Volatile
     private var restoringDebugSession = false
+
+    /** 后台解析目标、尚未展示到调试页的打开请求数；大于 0 时在调试页展示打开提示。 */
+    private val pendingDebugOpens = AtomicInteger(0)
 
     /** 最近一次应用到调试页的统一左缩进；-1 表示尚未测量。 */
     private var appliedLeftInset = -1
@@ -365,7 +371,7 @@ class LuckyNavigatorPanel(
         add(debugPageTabs.component, BorderLayout.CENTER)
     }
 
-    /** 没有打开任何调试页时的占位提示。 */
+    /** 没有打开任何调试页且未在加载时的占位提示。 */
     private val debugEmptyPanel = JPanel(BorderLayout()).apply {
         add(
             JBLabel("Open a method from Navigator to start debugging.", SwingConstants.CENTER).apply {
@@ -375,9 +381,13 @@ class LuckyNavigatorPanel(
         )
     }
 
-    /** Debug 页内容：有调试页时展示子标签栏，没有时展示占位提示。 */
+    /** 调试页加载中的文字提示：恢复会话、扫描组件、索引重建或后台打开调试页时展示。 */
+    private val debugLoadingHint = LoadingHintLabel()
+
+    /** Debug 页内容：有调试页时展示子标签栏，加载中展示提示，否则展示占位提示。 */
     private val debugCards = JPanel(CardLayout()).apply {
         add(debugEmptyPanel, DEBUG_EMPTY_CARD)
+        add(debugLoadingHint, DEBUG_LOADING_CARD)
         add(debugPageTabsHost, DEBUG_TABS_CARD)
     }
 
@@ -437,9 +447,15 @@ class LuckyNavigatorPanel(
      * 调用记录页：展示所有调试页产生的调用历史。
      *
      * 双击记录回到对应方法的调试页；记录来源是项目级
-     * `DebugCallHistoryService`，面板自己订阅变化并刷新。
+     * `DebugCallHistoryService`，面板自己订阅变化并刷新。面板延迟到首次切到
+     * History 页时创建，避免启动时同步加载历史存储拖慢工具窗构建。
      */
-    private val historyPanel = DebugCallHistoryPanel(project, ::openHistoryRecord)
+    private var historyPanel: DebugCallHistoryPanel? = null
+
+    /** History 页首次创建前的卡片宿主：先展示加载提示，创建完成后切到真实面板。 */
+    private val historyHost = JPanel(CardLayout()).apply {
+        add(LoadingHintLabel("Loading call history…"), HISTORY_LOADING_CARD)
+    }
 
     /** 收藏页：自定义收藏夹与接口收藏。 */
     private val favoritesPanel = LuckyFavoritesPanel(
@@ -453,7 +469,7 @@ class LuckyNavigatorPanel(
         add(navigatorPage, NAVIGATOR_CARD)
         add(debugPage, DEBUG_CARD)
         add(favoritesPanel.component, FAVORITES_CARD)
-        add(historyPanel.component, HISTORY_CARD)
+        add(historyHost, HISTORY_CARD)
     }
 
     /** 当前显示的顶层页签；标题栏动作按页分派。 */
@@ -559,7 +575,12 @@ class LuckyNavigatorPanel(
                     persistDebugSession()
                 }
 
-                override fun tabsMoved() = scheduleTabCloseIconRefresh()
+                override fun tabsMoved() {
+                    // 拖动标签后同步内存列表顺序并持久化，重启后仍保持用户调整的顺序
+                    syncDebugTabOrder()
+                    persistDebugSession()
+                    scheduleTabCloseIconRefresh()
+                }
             },
             alarmDisposable
         )
@@ -591,6 +612,14 @@ class LuckyNavigatorPanel(
         project.messageBus.connect(alarmDisposable).subscribe(
             DumbService.DUMB_MODE,
             object : DumbService.DumbModeListener {
+                override fun enteredDumbMode() {
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!disposed) {
+                            updateDebugCards()
+                        }
+                    }
+                }
+
                 override fun exitDumbMode() = refreshAfterEnvironmentChange()
             }
         )
@@ -649,6 +678,7 @@ class LuckyNavigatorPanel(
             if (!disposed) {
                 invalidateScans()
                 refresh()
+                updateDebugCards()
             }
         }
         val application = ApplicationManager.getApplication()
@@ -683,6 +713,8 @@ class LuckyNavigatorPanel(
         refreshing = true
         // 扫描期间让标题栏刷新图标转起来；完成或失败都会在 ED 线程停掉
         refreshIcon.start()
+        // 调试页没有标签时同步展示「扫描中」加载提示
+        refreshDebugCards()
         // 只在还没有成功内容时展示扫描提示：已有模型（包括搜索结果的提示行）
         // 必须保留当前树，否则完成后的签名短路会让界面永久停在提示上
         if (lastModel.projects.isEmpty()) {
@@ -709,6 +741,7 @@ class LuckyNavigatorPanel(
                     return@invokeLater
                 }
                 render(model)
+                updateDebugCards()
                 flushPendingRefresh()
             }
         }
@@ -744,6 +777,8 @@ class LuckyNavigatorPanel(
             return
         }
         disposed = true
+        // 提前释放时面板仍挂在工具窗口上：先摘下内容组件，再释放各子面板里的编辑器
+        detachComponentFromToolWindow()
         refreshIcon.stop()
         if (closeIconTrackingInstalled) {
             Toolkit.getDefaultToolkit().removeAWTEventListener(closeIconHoverTracker)
@@ -756,12 +791,30 @@ class LuckyNavigatorPanel(
         containerChips.clear()
         logPanel?.let { Disposer.dispose(it) }
         logPanel = null
-        Disposer.dispose(historyPanel)
+        historyPanel?.let { Disposer.dispose(it) }
+        historyPanel = null
         Disposer.dispose(favoritesPanel)
         structureTracker.removeStructureListener(structureListener)
         navigatorRefreshAlarm.cancelAllRequests()
         alarm.cancelAllRequests()
         Disposer.dispose(alarmDisposable)
+    }
+
+    /**
+     * 把面板根组件从工具窗口内容中摘下，换成空白占位。
+     *
+     * 关闭项目时面板早于内容释放，Logs 控制台与 Script/Result 编辑器会先被释放，
+     * 但组件仍留在 Swing 树上参与重绘；已释放的编辑器组件在 macOS 上会整块
+     * 渲染成绿色。释放前先摘掉组件，后续重绘只落在空白占位上。
+     */
+    private fun detachComponentFromToolWindow() {
+        val content = runCatching { toolWindow.contentManager }
+            .getOrNull()
+            ?.takeUnless { it.isDisposed }
+            ?.contents
+            ?.firstOrNull { it.component === component }
+            ?: return
+        runCatching { content.setComponent(JBUI.Panels.simplePanel()) }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1605,6 +1658,7 @@ class LuckyNavigatorPanel(
             return
         }
         val model = lastModel
+        beginDebugOpen()
         ReadAction.nonBlocking<DebugPanelRequest?> {
             val module = ModuleManager.getInstance(project).findModuleByName(moduleName)
                 ?: return@nonBlocking null
@@ -1614,8 +1668,12 @@ class LuckyNavigatorPanel(
                 buildPanelRequest(module, method, ownerClass, model, prefill)
             }
         }.finishOnUiThread(ModalityState.nonModal()) { panelRequest ->
-            if (panelRequest != null && !disposed && !project.isDisposed) {
-                showDebugPanel(panelRequest.target, panelRequest.siblings, panelRequest.prefill)
+            try {
+                if (panelRequest != null && !disposed && !project.isDisposed) {
+                    showDebugPanel(panelRequest.target, panelRequest.siblings, panelRequest.prefill)
+                }
+            } finally {
+                endDebugOpen()
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -2474,6 +2532,7 @@ class LuckyNavigatorPanel(
             return
         }
         val model = lastModel
+        beginDebugOpen()
         ReadAction.nonBlocking<DebugOpenRequest?> {
             val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass
             // 找模块要读 workspace 文件索引，同样不能放在 EDT 上
@@ -2504,26 +2563,30 @@ class LuckyNavigatorPanel(
                 }
             }
         }.finishOnUiThread(ModalityState.nonModal()) { request ->
-            when (request) {
-                is DebugOpenRequest.Ready -> {
-                    if (!disposed && !project.isDisposed) {
-                        showDebugPanel(request.panel.target, request.panel.siblings, request.panel.prefill)
+            try {
+                when (request) {
+                    is DebugOpenRequest.Ready -> {
+                        if (!disposed && !project.isDisposed) {
+                            showDebugPanel(request.panel.target, request.panel.siblings, request.panel.prefill)
+                        }
                     }
-                }
 
-                is DebugOpenRequest.ModuleChoice -> showModuleMenu(request)
-                is DebugOpenRequest.Unavailable -> {
-                    if (!disposed && !project.isDisposed) {
-                        Messages.showWarningDialog(
-                            project,
-                            "No module's production classpath contains ${request.className}#${request.methodName}. " +
-                                "Add the jar to a module dependency before debugging it.",
-                            "Cannot Debug Method"
-                        )
+                    is DebugOpenRequest.ModuleChoice -> showModuleMenu(request)
+                    is DebugOpenRequest.Unavailable -> {
+                        if (!disposed && !project.isDisposed) {
+                            Messages.showWarningDialog(
+                                project,
+                                "No module's production classpath contains ${request.className}#${request.methodName}. " +
+                                    "Add the jar to a module dependency before debugging it.",
+                                "Cannot Debug Method"
+                            )
+                        }
                     }
-                }
 
-                null -> Unit
+                    null -> Unit
+                }
+            } finally {
+                endDebugOpen()
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -2560,6 +2623,7 @@ class LuckyNavigatorPanel(
         if (disposed || project.isDisposed) {
             return
         }
+        beginDebugOpen()
         ReadAction.nonBlocking<Pair<PsiMethod, PsiClass>?> {
             val psiClass = JavaPsiFacade.getInstance(project)
                 .findClass(record.className, GlobalSearchScope.allScope(project))
@@ -2572,10 +2636,14 @@ class LuckyNavigatorPanel(
             ) ?: return@nonBlocking null
             method to psiClass
         }.finishOnUiThread(ModalityState.nonModal()) { resolved ->
-            val method = resolved?.first
-            if (method != null && method.isValid && !disposed && !project.isDisposed) {
-                // 带历史记录打开：调试页会把参数、Script 一起回填
-                openDebugMethod(method, record, resolved.second)
+            try {
+                val method = resolved?.first
+                if (method != null && method.isValid && !disposed && !project.isDisposed) {
+                    // 带历史记录打开：调试页会把参数、Script 一起回填
+                    openDebugMethod(method, record, resolved.second)
+                }
+            } finally {
+                endDebugOpen()
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -2698,16 +2766,32 @@ class LuckyNavigatorPanel(
     }
 
     /**
+     * 按标签栏当前顺序返回调试页；容器日志页不纳入调试页列表。
+     *
+     * 拖动标签只改变 [debugPageTabs] 内部顺序，这里以标签栏为顺序来源，
+     * 保证持久化与会话恢复都使用用户看到的顺序。
+     */
+    private fun orderedDebugTabs(): List<DebugTab> =
+        orderDebugTabsByInfos(debugTabs, debugPageTabs.tabs) { it.info } ?: debugTabs
+
+    /** 把 [debugTabs] 的顺序同步为标签栏当前顺序。 */
+    private fun syncDebugTabOrder() {
+        val ordered = orderDebugTabsByInfos(debugTabs, debugPageTabs.tabs) { it.info } ?: return
+        debugTabs.clear()
+        debugTabs.addAll(ordered)
+    }
+
+    /**
      * 把打开的调试标签与选中项写入项目存储。
      *
-     * 每次标签打开/关闭/切换以及选中变化后调用；恢复期间跳过，避免把
-     * 逐个重建的中间状态写入存储。
+     * 每次标签打开/关闭/切换、拖动排序以及选中变化后调用；恢复期间跳过，
+     * 避免把逐个重建的中间状态写入存储。
      */
     private fun persistDebugSession() {
         if (disposed || restoringDebugSession) {
             return
         }
-        val tabs = debugTabs.map { tab ->
+        val tabs = orderedDebugTabs().map { tab ->
             val target = tab.panel.target
             DebugSessionStore.PersistedDebugTab().apply {
                 moduleName = target.moduleName
@@ -2744,6 +2828,7 @@ class LuckyNavigatorPanel(
             return
         }
         restoringDebugSession = true
+        refreshDebugCards()
         val model = lastModel
         ReadAction.nonBlocking<List<DebugPanelRequest>> {
             saved.mapNotNull { persisted -> resolveSessionRequest(persisted, model) }
@@ -2760,6 +2845,7 @@ class LuckyNavigatorPanel(
                 }
             }
             restoringDebugSession = false
+            refreshDebugCards()
             persistDebugSession()
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -2807,11 +2893,17 @@ class LuckyNavigatorPanel(
             closeDebugTab(created)
         }
         created.info = info
+        val debugIndex = debugTabs.indexOf(tab)
         debugTabs.remove(tab)
-        debugTabs.add(created)
+        if (debugIndex >= 0) {
+            debugTabs.add(debugIndex.coerceAtMost(debugTabs.size), created)
+        } else {
+            debugTabs.add(created)
+        }
         debugPageTabs.removeTab(oldInfo)
         debugPageTabs.addTab(info, index.coerceAtMost(debugPageTabs.tabCount))
         debugPageTabs.select(info, true)
+        syncDebugTabOrder()
         selectTopPage(TopPage.DEBUG)
         scheduleTabLayoutUpdate()
         refreshTabActions()
@@ -2883,14 +2975,72 @@ class LuckyNavigatorPanel(
         scheduleTabLayoutUpdate()
     }
 
-    /** 有调试页时切到子标签栏卡片，全部关闭后显示占位提示。 */
+    /** 有调试页时切到子标签栏卡片；没有时按加载状态展示提示，否则显示占位提示。 */
     private fun updateDebugCards() {
-        val card = if (debugPageTabs.tabCount == 0) DEBUG_EMPTY_CARD else DEBUG_TABS_CARD
+        val loadingText = debugLoadingText()
+        val card = when {
+            debugPageTabs.tabCount > 0 -> DEBUG_TABS_CARD
+            loadingText != null -> {
+                debugLoadingHint.text = loadingText
+                DEBUG_LOADING_CARD
+            }
+
+            else -> DEBUG_EMPTY_CARD
+        }
         (debugCards.layout as CardLayout).show(debugCards, card)
         debugCards.revalidate()
         debugCards.repaint()
         // 标签增删的统一出口：最后一个调试页关闭后清掉容器条目的残留选中
         updateContainerSelection()
+    }
+
+    /** 调试页无标签时展示的加载提示文案；没有加载中的事项时返回 null。 */
+    private fun debugLoadingText(): String? = when {
+        pendingDebugOpens.get() > 0 -> "Opening the debug page…"
+        restoringDebugSession -> "Restoring debug session…"
+        DumbService.isDumb(project) ->
+            "Indexing in progress. The view will refresh automatically…"
+
+        refreshing && lastModel.projects.isEmpty() -> "Scanning Lucky components…"
+        else -> null
+    }
+
+    /** 在 EDT 上刷新调试页加载状态；后台线程调用时切回 EDT。 */
+    private fun refreshDebugCards() {
+        if (disposed) {
+            return
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            applyDebugLoadingState()
+        } else {
+            ApplicationManager.getApplication().invokeLater {
+                if (!disposed) {
+                    applyDebugLoadingState()
+                }
+            }
+        }
+    }
+
+    /** 同步调试页卡片与历史页加载提示条；必须在 EDT 上调用。 */
+    private fun applyDebugLoadingState() {
+        updateDebugCards()
+        historyPanel?.setLoadingHint(
+            if (pendingDebugOpens.get() > 0) "Opening the debug page…" else null
+        )
+    }
+
+    /** 后台解析调试目标开始：在调试页（或历史页）展示打开提示。 */
+    private fun beginDebugOpen() {
+        pendingDebugOpens.incrementAndGet()
+        refreshDebugCards()
+    }
+
+    /** 后台解析调试目标结束：计数归零后恢复调试页原有卡片。 */
+    private fun endDebugOpen() {
+        if (pendingDebugOpens.decrementAndGet() < 0) {
+            pendingDebugOpens.set(0)
+        }
+        refreshDebugCards()
     }
 
     /** 切换顶层页签：更新内容卡片、按钮选中态，并把焦点交给新页内容。 */
@@ -2905,18 +3055,58 @@ class LuckyNavigatorPanel(
         when (page) {
             TopPage.NAVIGATOR -> searchField.requestFocusInWindow()
             TopPage.DEBUG -> {
+                updateDebugCards()
                 debugPageTabs.selectedInfo?.component?.requestFocusInWindow()
                 // 调试页刚显示时子标签栏才有真实宽度，布局后重新应用左缩进
                 scheduleTabLayoutUpdate()
             }
 
             TopPage.FAVORITES -> favoritesPanel.onShown()
-            TopPage.HISTORY -> historyPanel.onShown()
+            TopPage.HISTORY -> showHistoryPage()
         }
         // 展开/折叠只属于导航页：切页后立即重建标题栏动作，不等 toolbar 周期刷新
         if (changed) {
             refreshTitleActions()
         }
+    }
+
+    /**
+     * 显示 History 页：面板尚未创建时先展示加载提示，并在当前事件结束后再创建。
+     *
+     * 历史存储与详情面板都在 EDT 上同步构建；先让加载提示完成绘制，避免
+     * 首次切换页面时出现空白等待。
+     */
+    private fun showHistoryPage() {
+        val panel = historyPanel
+        if (panel != null) {
+            panel.onShown()
+            return
+        }
+        (historyHost.layout as CardLayout).show(historyHost, HISTORY_LOADING_CARD)
+        historyHost.revalidate()
+        historyHost.repaint()
+        SwingUtilities.invokeLater {
+            if (disposed || currentTopPage != TopPage.HISTORY) {
+                return@invokeLater
+            }
+            ensureHistoryPanel()?.onShown()
+            refreshTitleActions()
+        }
+    }
+
+    /** 延迟创建调用记录页；已创建时直接返回现有实例。 */
+    private fun ensureHistoryPanel(): DebugCallHistoryPanel? {
+        if (disposed || project.isDisposed) {
+            return null
+        }
+        historyPanel?.let { return it }
+        val created = DebugCallHistoryPanel(project, ::openHistoryRecord)
+        historyPanel = created
+        historyHost.add(created.component, HISTORY_PANEL_CARD)
+        (historyHost.layout as CardLayout).show(historyHost, HISTORY_PANEL_CARD)
+        historyHost.revalidate()
+        historyHost.repaint()
+        return created
     }
 
     /** 标题栏动作：刷新与展开/折叠只对导航/调试数据有意义，记录页保留跳转与设置。 */
@@ -3200,7 +3390,7 @@ class LuckyNavigatorPanel(
         if (disposed || project.isDisposed) {
             return
         }
-        historyPanel.showMethodHistory(target)
+        ensureHistoryPanel()?.showMethodHistory(target)
         selectTopPage(TopPage.HISTORY)
     }
 
@@ -3225,7 +3415,7 @@ class LuckyNavigatorPanel(
             if (disposed || project.isDisposed || filter == null) {
                 return@finishOnUiThread
             }
-            historyPanel.showMethodHistory(filter.className, filter.methodName, filter.parameterTypes)
+            ensureHistoryPanel()?.showMethodHistory(filter.className, filter.methodName, filter.parameterTypes)
             selectTopPage(TopPage.HISTORY)
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
@@ -3874,7 +4064,7 @@ class LuckyNavigatorPanel(
                 TopPage.NAVIGATOR -> data is NodeData.Component || data is NodeData.Item
                 TopPage.DEBUG -> selectedDebugTarget() != null
                 TopPage.FAVORITES -> favoritesPanel.selectedFavorite() != null
-                TopPage.HISTORY -> historyPanel.selectedRecord() != null
+                TopPage.HISTORY -> historyPanel?.selectedRecord() != null
             }
         }
 
@@ -3883,7 +4073,7 @@ class LuckyNavigatorPanel(
                 TopPage.NAVIGATOR -> activate(selectedNodeData())
                 TopPage.DEBUG -> selectedDebugTarget()?.let { jumpToSource(it) }
                 TopPage.FAVORITES -> favoritesPanel.jumpToSourceSelected()
-                TopPage.HISTORY -> historyPanel.selectedRecord()?.let { openHistoryRecord(it) }
+                TopPage.HISTORY -> historyPanel?.selectedRecord()?.let { openHistoryRecord(it) }
             }
         }
     }
@@ -4378,9 +4568,14 @@ class LuckyNavigatorPanel(
         /** 顶层页签悬停底色；选中态统一由 [SelectedTabStyle] 提供。 */
         private val TOP_PAGE_HOVER_BACKGROUND = JBColor(Color(0xE9EBEE), Color(0x3F4248))
 
-        /** Debug 页在占位提示与调试子标签栏之间切换的卡片名。 */
+        /** Debug 页在占位提示、加载提示与调试子标签栏之间切换的卡片名。 */
         private const val DEBUG_EMPTY_CARD = "empty"
+        private const val DEBUG_LOADING_CARD = "loading"
         private const val DEBUG_TABS_CARD = "tabs"
+
+        /** History 页首次创建前的加载提示卡片与真实面板卡片名。 */
+        private const val HISTORY_LOADING_CARD = "historyLoading"
+        private const val HISTORY_PANEL_CARD = "historyPanel"
 
         /** 调试标签页动作（关闭）的 place；只影响标签内动作按钮。 */
         private const val TAB_ACTIONS_PLACE = "LuckyNavigatorTabs"
@@ -4488,11 +4683,33 @@ private class SingleTabPainterAdapter(
  * [JBTabsImpl.createTabPainterAdapter] 是平台为标签绘制预留的扩展点，
  * 子类在这里换成自定义 painter，标题、关闭按钮等其余行为保持不变。
  */
-private class ResultStyleTabs(project: Project, parentDisposable: Disposable) :
+internal class ResultStyleTabs(project: Project, parentDisposable: Disposable) :
     JBTabsImpl(project, parentDisposable) {
+
+    init {
+        // 与 IDEA 编辑器标签一致：按住标签拖动即可调整调试页顺序
+        setTabDraggingEnabled(true)
+    }
 
     override fun createTabPainterAdapter(): TabPainterAdapter =
         SingleTabPainterAdapter(ResultStyleTabPainter)
+}
+
+/**
+ * 按标签栏当前顺序重排调试页列表。
+ *
+ * 标签栏里还可能有容器日志页等非调试标签，按 [infoOf] 匹配不到时跳过；
+ * 调试页数量与标签栏不一致（例如正处在增删中途）时返回 null，由调用方
+ * 保留原顺序，避免异常状态下丢页。
+ */
+internal fun <T> orderDebugTabsByInfos(
+    tabs: List<T>,
+    infos: List<TabInfo>,
+    infoOf: (T) -> TabInfo?
+): List<T>? {
+    val byInfo = tabs.mapNotNull { tab -> infoOf(tab)?.let { it to tab } }.toMap()
+    val ordered = infos.mapNotNull { byInfo[it] }
+    return if (ordered.size == tabs.size) ordered else null
 }
 
 /** 标签页关闭图标：自绘 ×，不依赖 SVG 图标绘制链路。 */

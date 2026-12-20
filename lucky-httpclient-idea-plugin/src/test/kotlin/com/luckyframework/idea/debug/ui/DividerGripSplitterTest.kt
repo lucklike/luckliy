@@ -102,6 +102,55 @@ class DividerGripSplitterTest : BasePlatformTestCase() {
         }
     }
 
+    fun testGripHiddenWhenSecondComponentHidden() {
+        ApplicationManager.getApplication().invokeAndWait {
+            val splitter = splitter()
+            val second = splitter.secondComponent!!
+            val grip = splitter.gripForTest()
+            assertTrue(grip.isVisible)
+
+            // 下方结果区收起时平台隐藏分割器，抓手也必须隐藏
+            second.isVisible = false
+            splitter.doLayout()
+            assertFalse(splitter.divider.isVisible)
+            assertFalse(grip.isVisible)
+
+            // 重新展开后抓手恢复并继续贴合分割线
+            second.isVisible = true
+            splitter.doLayout()
+            assertTrue(splitter.divider.isVisible)
+            assertTrue(grip.isVisible)
+            assertGripCenteredOnDivider(splitter)
+        }
+    }
+
+    fun testHorizontalSplitterGripIsRotatedAndCenteredOnDivider() {
+        ApplicationManager.getApplication().invokeAndWait {
+            val splitter = horizontalSplitter()
+            val grip = splitter.gripForTest()
+            val bar = splitter.divider
+
+            assertEquals(JBUI.scale(16), grip.width)
+            assertEquals(JBUI.scale(24), grip.height)
+            // 左右分割时抓手中线贴合竖直分割线，垂直方向居中
+            val gripCenter = grip.x * 2 + grip.width
+            val barCenter = bar.x * 2 + bar.width
+            assertTrue(Math.abs(gripCenter - barCenter) <= 1)
+            assertEquals((splitter.height - grip.height) / 2, grip.y)
+
+            // 向右拖动抓手增大左侧区域占比
+            val before = splitter.proportion
+            val pressedX = grip.width / 2
+            val pressedY = grip.height / 2
+            grip.dispatchEvent(pressedMouseEventAt(grip, pressedX, pressedY))
+            grip.dispatchEvent(
+                mouseEventAt(grip, MouseEvent.MOUSE_DRAGGED, pressedX + SPLITTER_WIDTH / 10, pressedY)
+            )
+            assertTrue(splitter.proportion > before)
+            assertTrue(splitter.proportion <= splitter.maximumProportion)
+        }
+    }
+
     /** 抓手中线与分界线中心重合，允许半像素的整数取整误差。 */
     private fun assertGripCenteredOnDivider(splitter: DividerGripSplitter) {
         val grip = splitter.gripForTest()
@@ -122,16 +171,30 @@ class DividerGripSplitterTest : BasePlatformTestCase() {
         doLayout()
     }
 
+    /** 固定尺寸的左右分割器。 */
+    private fun horizontalSplitter(): DividerGripSplitter = DividerGripSplitter(false, 0.5f).apply {
+        firstComponent = JPanel()
+        secondComponent = JPanel()
+        setSize(SPLITTER_WIDTH, SPLITTER_HEIGHT)
+        doLayout()
+    }
+
     private fun mouseEvent(component: java.awt.Component, id: Int, y: Int): MouseEvent =
         MouseEvent(component, id, 0L, 0, component.width / 2, y, 0, false)
 
+    private fun mouseEventAt(component: java.awt.Component, id: Int, x: Int, y: Int): MouseEvent =
+        MouseEvent(component, id, 0L, 0, x, y, 0, false)
+
     private fun pressedMouseEvent(component: java.awt.Component, y: Int): MouseEvent =
+        pressedMouseEventAt(component, component.width / 2, y)
+
+    private fun pressedMouseEventAt(component: java.awt.Component, x: Int, y: Int): MouseEvent =
         MouseEvent(
             component,
             MouseEvent.MOUSE_PRESSED,
             0L,
             0,
-            component.width / 2,
+            x,
             y,
             1,
             false,

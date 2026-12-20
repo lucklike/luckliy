@@ -26,6 +26,9 @@ internal object SelectedTabStyle {
         JBColor(Color(0x7F9FC3), Color(0x7F9FC3))
     )
 
+    /** 悬停底色：与顶层页签、图标按钮的悬停底色一致；选中态优先于悬停态。 */
+    val hoverBackground: Color = JBColor(Color(0xE9EBEE), Color(0x3F4248))
+
     /** 选中块圆角半径：跟随平台工具栏按钮圆角（默认 12，compact 模式 8）。 */
     val arc: Int = JBUI.CurrentTheme.MainToolbar.Button.hoverArc().get()
 }
