@@ -724,7 +724,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
     }
 
     fun `test web server checkbox reflects persisted setting`() {
-        LuckyHttpClientSettings.getInstance().isDebugWebServerEnabled = true
+        val moduleName = ModuleManager.getInstance(project).modules.first().name
+        com.luckyframework.idea.debug.container.DebugWebServerStore.getInstance(project)
+            .setEnabled(moduleName, true)
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
             assertTrue(panel.isWebServerEnabledForTest())
@@ -2346,9 +2348,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
     fun `test more menu hosts header switches only`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
-            // 参数模式已移到 Args 行右侧的下拉框，不再进入「更多」菜单
+            // 参数模式已移到 Args 行右侧的下拉框，Web server 已移到容器右键菜单
             assertEquals(
-                listOf("Show method path", "Web server"),
+                listOf("Show method path"),
                 panel.moreOptionsForTest()
             )
         } finally {

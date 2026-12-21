@@ -1431,6 +1431,36 @@ internal class DebugResultView(
         add(attachmentPanel, BorderLayout.SOUTH)
     }
 
+    /** 当前顶栏上边距（设备像素）；用于与左侧竖排入口条的分隔线对齐。 */
+    private var headerTopGap = 0
+
+    /** 元信息行组件；导航面板用它实测布局后的位置，把分隔线对齐到其底边。 */
+    internal fun metaPanelComponent(): JComponent = metaPanel
+
+    /** 当前顶栏上边距；导航面板回推新偏移时用于增量对齐。 */
+    internal fun currentHeaderTopGap(): Int = headerTopGap
+
+    /**
+     * 元信息行布局完成（首次可见、尺寸稳定）时的回调；导航面板在此
+     * 重新同步顶栏上边距，确保分隔线对齐时能读到真实的 metaPanel 高度。
+     */
+    internal var onHeaderAlignRequested: (() -> Unit)? = null
+
+    /**
+     * 下移结果区顶栏 [gap] 设备像素，让元信息上边框与左侧竖排入口条里
+     * 「参数模式下拉」与「Result 图标」之间的分隔线处于同一水平线。
+     * 值未变化时直接返回，避免无谓的重排。
+     */
+    internal fun setHeaderTopGap(gap: Int) {
+        if (headerTopGap == gap) {
+            return
+        }
+        headerTopGap = gap
+        headerPanel.border = if (gap > 0) JBUI.Borders.emptyTop(gap) else null
+        rootPanel.revalidate()
+        rootPanel.repaint()
+    }
+
     /** 正文容器：编辑器居中，工具栏竖排在右侧（与 Logs 一致）。 */
     private val bodyPanel = JPanel(BorderLayout()).apply {
         add(cards, BorderLayout.CENTER)
@@ -1446,6 +1476,20 @@ internal class DebugResultView(
     val component: JPanel get() = rootPanel
 
     init {
+        // 元信息行首次布局完成（高度从 0 变实值）后通知导航面板重新对齐分隔线
+        metaPanel.addComponentListener(object : ComponentAdapter() {
+            override fun componentResized(e: ComponentEvent) {
+                if (metaPanel.height > 0) {
+                    onHeaderAlignRequested?.invoke()
+                }
+            }
+
+            override fun componentShown(e: ComponentEvent) {
+                if (metaPanel.height > 0) {
+                    onHeaderAlignRequested?.invoke()
+                }
+            }
+        })
         jsonField.setDisposedWith(disposable)
         xmlField.setDisposedWith(disposable)
         htmlField.setDisposedWith(disposable)

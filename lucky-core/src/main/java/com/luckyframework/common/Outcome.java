@@ -215,6 +215,38 @@ public final class Outcome<T> {
     }
 
     /**
+     * 获取业务结果值，失败时返回null,同{@link #getResult()}
+     */
+    public T getValue() {
+        return getResult();
+    }
+
+    /**
+     * 获取业务结果值，结果值为null时返回默认值,同{@link #getResultOrDefault(Object)}
+     * <p>
+     * 判定依据是<b>值本身是否为null</b>而非操作是否成功：失败、以及成功但无值，都会返回defaultValue。
+     * 需要区分「成功但值就是null」与「失败」时，请改用{@link #isSuccess()}自行判断。
+     *
+     * @param defaultValue 结果值为null时的默认值
+     */
+    public T getValueOrDefault(T defaultValue) {
+        return getResultOrDefault(defaultValue);
+
+    }
+
+    /**
+     * 获取业务结果值，结果值为null时返回默认值,同{@link #getValueOrCalculate(Supplier)}
+     * <p>
+     * 判定依据是<b>值本身是否为null</b>而非操作是否成功：失败、以及成功但无值，都会返回defaultValue。
+     * 需要区分「成功但值就是null」与「失败」时，请改用{@link #isSuccess()}自行判断。
+     *
+     * @param calculateSupplier 结果值为null时的默认值
+     */
+    public T getValueOrCalculate(Supplier<T> calculateSupplier) {
+        return getResultOrCalculate(calculateSupplier);
+    }
+
+    /**
      * 获取业务结果值，失败时返回null
      */
     public T getResult() {
@@ -231,6 +263,19 @@ public final class Outcome<T> {
      */
     public T getResultOrDefault(T defaultValue) {
         return result != null ? result : defaultValue;
+    }
+
+
+    /**
+     * 获取业务结果值，结果值为null时返回默认值
+     * <p>
+     * 判定依据是<b>值本身是否为null</b>而非操作是否成功：失败、以及成功但无值，都会返回defaultValue。
+     * 需要区分「成功但值就是null」与「失败」时，请改用{@link #isSuccess()}自行判断。
+     *
+     * @param calculateSupplier 结果值为null时的默认值
+     */
+    public T getResultOrCalculate(Supplier<T> calculateSupplier) {
+        return result != null ? result : calculateSupplier.get();
     }
 
     /**

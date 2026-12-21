@@ -65,7 +65,9 @@ import com.luckyframework.idea.LuckyApiMethods
 import com.luckyframework.idea.LuckyModificationTrackers
 import com.luckyframework.idea.LuckyStructureTracker
 import com.luckyframework.idea.debug.container.DebugContainerDiscovery
+import com.luckyframework.idea.debug.container.ContainerSettingsDialog
 import com.luckyframework.idea.debug.container.DebugContainerService
+import com.luckyframework.idea.debug.container.DebugWebServerStore
 import com.luckyframework.idea.debug.container.DiscoveredContainer
 import com.luckyframework.idea.debug.history.DebugCallHistoryPanel
 import com.luckyframework.idea.debug.history.DebugCallMethodFilter
@@ -173,6 +175,11 @@ private const val ADD_TO_FAVORITES_POPUP_PLACE = "LuckyAddToFavoritesPopup"
 
 /** 容器栏电源按钮右键菜单的动作位置。 */
 private const val CONTAINER_POPUP_PLACE = "LuckyContainerPopup"
+
+/** 容器右键菜单里的「Container Settings...」入口：每个模块独立配置，随下一次启动生效。 */
+private const val CONTAINER_SETTINGS_MENU_TEXT = "Container Settings..."
+private const val CONTAINER_SETTINGS_MENU_HINT =
+    "Configure web server, port, context path, JVM args, and environment variables"
 
 /** 导航树节点右键菜单的动作位置。 */
 private const val NAVIGATOR_POPUP_PLACE = "LuckyNavigatorNodePopup"
@@ -2122,12 +2129,18 @@ class LuckyNavigatorPanel(
      */
     private fun startContainerWithDebug(module: Module) {
         AppExecutorUtil.getAppExecutorService().execute {
+            val store = DebugWebServerStore.getInstance(project)
+            val webConfig = store.configOf(module.name)
             val result = runCatching {
                 containerService.start(
                     module,
                     programArgs = DebugContainerService.programArgsFor(
-                        LuckyHttpClientSettings.getInstance().isDebugWebServerEnabled
-                    )
+                        enabled = webConfig?.enabled == true,
+                        port = webConfig?.port ?: 0,
+                        contextPath = webConfig?.contextPath ?: ""
+                    ),
+                    extraJvmArgs = store.parseJvmArgs(webConfig),
+                    extraEnvironment = store.parseEnvVars(webConfig)
                 )
             }.getOrNull()
             if (result !is DebugContainerService.StartResult.Ready) {
@@ -2170,11 +2183,17 @@ class LuckyNavigatorPanel(
             when (action) {
                 ContainerAction.START,
                 ContainerAction.RESTART -> runCatching {
+                    val store = DebugWebServerStore.getInstance(project)
+                    val webConfig = store.configOf(moduleName)
                     containerService.start(
                         module,
                         programArgs = DebugContainerService.programArgsFor(
-                            LuckyHttpClientSettings.getInstance().isDebugWebServerEnabled
-                        )
+                            enabled = webConfig?.enabled == true,
+                            port = webConfig?.port ?: 0,
+                            contextPath = webConfig?.contextPath ?: ""
+                        ),
+                        extraJvmArgs = store.parseJvmArgs(webConfig),
+                        extraEnvironment = store.parseEnvVars(webConfig)
                     )
                 }
 
@@ -2316,6 +2335,7 @@ class LuckyNavigatorPanel(
      * 菜单由平台 [ActionManager] 生成（与齿轮菜单同一套实现），项间距、图标列
      * 与悬停样式跟 IDE 原生菜单一致；数据上下文用面板根组件，避免容器栏条目
      * 重建后菜单动作被平台以“target component is not showing”跳过。
+     * 动作项之后末尾固定追加「Web server」启动配置勾选项。
      */
     private fun showContainerContextMenu(
         moduleName: String,
@@ -2344,12 +2364,50 @@ class LuckyNavigatorPanel(
                 }
             )
         }
+        // Container Settings 入口置于末尾：每个模块独立配置
+        group.add(Separator.getInstance())
+        group.add(containerSettingsAction(moduleName, !containerBusy(state)))
         val popup = ActionManager.getInstance()
             .createActionPopupMenu(CONTAINER_POPUP_PLACE, group)
         popup.setTargetComponent(component)
         popup.component.show(event.component, event.x, event.y)
         return true
     }
+
+    /**
+     * 容器右键菜单的「Container Settings...」入口。
+     *
+     * 打开容器设置对话框，配置 Web 开关、端口、上下文路径、JVM 参数和环境变量。
+     */
+    private fun containerSettingsAction(moduleName: String, enabled: Boolean): AnAction =
+        platformAction(
+            CONTAINER_SETTINGS_MENU_TEXT,
+            AllIcons.General.GearPlain,
+            enabled = enabled,
+            description = CONTAINER_SETTINGS_MENU_HINT
+        ) {
+            val store = DebugWebServerStore.getInstance(project)
+            val config = store.configOf(moduleName)
+            val dialog = ContainerSettingsDialog(
+                project,
+                moduleName,
+                initialEnabled = config?.enabled ?: false,
+                initialPort = config?.port ?: 0,
+                initialContextPath = config?.contextPath ?: "",
+                initialJvmArgs = config?.jvmArgs ?: "",
+                initialEnvVars = store.parseEnvVars(config)
+            )
+            if (dialog.showAndGet()) {
+                store.updateConfig(
+                    moduleName,
+                    enabled = dialog.enabled,
+                    port = dialog.port,
+                    contextPath = dialog.contextPath,
+                    jvmArgs = dialog.jvmArgs,
+                    envVars = dialog.envVars
+                )
+            }
+        }
 
     /**
      * 容器栏中的单个容器：电源按钮 + 模块名。

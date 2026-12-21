@@ -14,6 +14,8 @@ import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.roots.LanguageLevelModuleExtension
+import com.intellij.openapi.roots.LanguageLevelProjectExtension
 import com.intellij.openapi.roots.ModuleRootManager
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.Disposer
@@ -117,6 +119,10 @@ class DebugContainerService(private val project: Project) : Disposable {
         @Volatile
         var programArgs: List<String> = DEFAULT_PROGRAM_ARGS
         @Volatile
+        var extraJvmArgs: List<String> = emptyList()
+        @Volatile
+        var extraEnvironment: Map<String, String> = emptyMap()
+        @Volatile
         var autoRestartEnabled = true
         @Volatile
         var handle: ContainerLauncher.Started? = null
@@ -155,7 +161,9 @@ class DebugContainerService(private val project: Project) : Disposable {
         mainClass: String? = null,
         programArgs: List<String> = DEFAULT_PROGRAM_ARGS,
         autoRestart: Boolean = true,
-        compile: Boolean = true
+        compile: Boolean = true,
+        extraJvmArgs: List<String> = emptyList(),
+        extraEnvironment: Map<String, String> = emptyMap()
     ): StartResult {
         val holder = holderOf(module)
         holder.lock.withLock {
@@ -164,6 +172,8 @@ class DebugContainerService(private val project: Project) : Disposable {
             CompilationWatcher.getInstance(project).watch(module)
             holder.guard.reset()
             holder.programArgs = programArgs
+            holder.extraJvmArgs = extraJvmArgs
+            holder.extraEnvironment = extraEnvironment
             holder.autoRestartEnabled = autoRestart
             holder.debugActive = false
             holder.debugPort = null
@@ -211,7 +221,9 @@ class DebugContainerService(private val project: Project) : Disposable {
             module,
             holder.mainClass,
             holder.programArgs,
-            holder.autoRestartEnabled
+            holder.autoRestartEnabled,
+            extraJvmArgs = holder.extraJvmArgs,
+            extraEnvironment = holder.extraEnvironment
         )
     }
 
@@ -348,6 +360,7 @@ class DebugContainerService(private val project: Project) : Disposable {
         if (compile) {
             // 自动重启由编译完成事件驱动，不需要再次编译；只有手动启动/重启
             // 才需要在这里先把改动编译落盘。
+            checkSdkCompatibility(module)?.let { message -> return failure(holder, message) }
             compileModule(module)?.let { message -> return failure(holder, message) }
         }
         val launcherJar = try {
@@ -395,7 +408,11 @@ class DebugContainerService(private val project: Project) : Disposable {
             mainClass = mainClass,
             launcherJar = launcherJar,
             programArgs = holder.programArgs,
-            jvmArgs = listOf("-D${DebugProtocol.BUNDLE_MAX_BYTES_PROPERTY}=$bundleMaxBytes"),
+            jvmArgs = buildList {
+                add("-D${DebugProtocol.BUNDLE_MAX_BYTES_PROPERTY}=$bundleMaxBytes")
+                addAll(holder.extraJvmArgs)
+            },
+            environment = holder.extraEnvironment,
             jdwpArgument = DebugJdwpSupport.jdwpArgument(debugPort, javaMajorVersion(module)),
             workingDirectory = File(project.basePath ?: moduleContentRoot(module) ?: ".")
         )
@@ -568,6 +585,36 @@ class DebugContainerService(private val project: Project) : Disposable {
         }
     }
 
+    /**
+     * 检测模块的 SDK 版本是否支持其配置的 JVM target（语言级别）。
+     *
+     * 返回 null 表示兼容或无法判定，否则返回英文提示告知用户如何修正。
+     */
+    private fun checkSdkCompatibility(module: Module): String? {
+        val rootManager = ModuleRootManager.getInstance(module)
+        val moduleSdk = rootManager.sdk
+        val projectSdk = ProjectRootManager.getInstance(project).projectSdk
+        val sdk = moduleSdk ?: projectSdk ?: return null
+
+        val sdkMajor = DebugJdwpSupport.parseJavaMajorVersion(sdk.versionString)
+        if (sdkMajor <= 0) return null
+
+        val moduleLevel = rootManager.getModuleExtension(LanguageLevelModuleExtension::class.java)?.languageLevel
+        val projectLevel = LanguageLevelProjectExtension.getInstance(project).languageLevel
+        val effectiveLevel = moduleLevel ?: projectLevel ?: return null
+
+        val targetMajor = effectiveLevel.feature()
+        if (targetMajor <= 0 || targetMajor <= sdkMajor) return null
+
+        val sdkLabel = if (moduleSdk != null) "Module SDK" else "Project SDK (fallback)"
+        val sdkName = sdk.name ?: "unknown"
+        return buildString {
+            append("Module '${module.name}' targets JVM $targetMajor but the $sdkLabel ($sdkName) is version $sdkMajor.\n")
+            append("JDK $sdkMajor cannot produce bytecode for target $targetMajor.\n\n")
+            append("Fix: Project Structure (Ctrl+Alt+Shift+S) > Modules > ${module.name} > Dependencies > Module SDK > select JDK $targetMajor or later.")
+        }
+    }
+
     private fun javaExecutable(module: Module): String? {
         val sdkHome = ModuleRootManager.getInstance(module).sdk?.homePath
             ?: ProjectRootManager.getInstance(project).projectSdk?.homePath
@@ -700,19 +747,30 @@ class DebugContainerService(private val project: Project) : Disposable {
          * 默认不启动内嵌 Web 容器：通过 `spring.main.web-application-type=none`
          * 让 Spring Boot 以非 Web 方式启动，避免调试期间占用端口、启动 Tomcat。
          */
-        val DEFAULT_PROGRAM_ARGS: List<String> = programArgsFor(webServer = false)
+        val DEFAULT_PROGRAM_ARGS: List<String> = programArgsFor(enabled = false)
 
         /**
-         * 调试容器的启动参数。
+         * 调试容器的 Web 启动参数。
          *
-         * 需要 Servlet 上下文（`HttpServletRequest` 参数、`@RequestScope` bean 等）时
-         * 传 `true` 启动内嵌 Web 服务器，端口固定为 0（随机端口）。
+         * [enabled] 为 false 时以非 Web 方式启动；为 true 时不注入
+         * `web-application-type=none`，让项目自身的 Servlet 配置生效。
+         * [port] > 0 时覆盖 `server.port`；[contextPath] 非空时覆盖
+         * `server.servlet.context-path`；留空/0 则使用项目 application.yml 的配置。
          */
-        fun programArgsFor(webServer: Boolean): List<String> = if (webServer) {
-            listOf("--server.port=0")
-        } else {
-            listOf("--spring.main.web-application-type=none")
-        }
+        fun programArgsFor(enabled: Boolean, port: Int = 0, contextPath: String = ""): List<String> =
+            if (!enabled) {
+                listOf("--spring.main.web-application-type=none")
+            } else {
+                buildList {
+                    if (port > 0) add("--server.port=$port")
+                    if (contextPath.isNotBlank()) add("--server.servlet.context-path=$contextPath")
+                }
+            }
+
+        /** 旧接口兼容：仅传布尔开关，端口使用随机 0。 */
+        @Deprecated("Use programArgsFor(enabled, port, contextPath) instead")
+        fun programArgsFor(webServer: Boolean): List<String> =
+            if (webServer) listOf("--server.port=0") else listOf("--spring.main.web-application-type=none")
 
         /** 手动启动前等待增量编译的上限；大型项目首次构建可能较慢。 */
         private const val COMPILE_TIMEOUT_MILLIS = 300_000L

@@ -25,7 +25,8 @@ import com.luckyframework.idea.debug.protocol.DebugProtocol
  * 不显示文字，不受窗口宽度影响。
  *
  * 接口调试容器默认以非 Web 方式启动，不占用端口；需要 Servlet 上下文时
- * 可打开 [isDebugWebServerEnabled] 让容器启动内嵌 Web 服务器。
+ * 可在导航栏容器右键菜单勾选 `Web server` 让容器启动内嵌 Web 服务器（每个模块独立配置）。
+ * 旧字段 [isDebugWebServerEnabled] 已废弃，保留仅用于反序列化兼容。
  *
  * 调试面板头部支持两种展示维度：默认方法维度（方法图标 + 方法全路径），
  * 可切换为 URL 维度（HTTP 方法徽标 + 完整地址），由 [isDebugHeaderShowsMethodPath] 控制。
@@ -112,7 +113,13 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
             state.topPageCompactMode = value
         }
 
-    /** 调试容器是否启动内嵌 Web 服务器；默认关闭，以非 Web 方式运行 Spring。 */
+    /**
+     * 调试容器是否启动内嵌 Web 服务器。
+     *
+     * @deprecated 已迁移到项目级 [com.luckyframework.idea.debug.container.DebugWebServerStore]，
+     * 每个模块独立配置。本字段仅保留用于旧版 XML 反序列化兼容，不再被任何逻辑读取。
+     */
+    @Deprecated("Use DebugWebServerStore per-module config instead")
     var isDebugWebServerEnabled: Boolean
         get() = state.debugWebServerEnabled
         set(value) {

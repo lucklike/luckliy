@@ -66,6 +66,7 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.breakpoint.DebugCodeSourceRegistry
 import com.luckyframework.idea.debug.container.DebugContainerService
+import com.luckyframework.idea.debug.container.DebugWebServerStore
 import com.luckyframework.idea.debug.history.DebugCallArgumentMode
 import com.luckyframework.idea.debug.history.DebugCallHistoryService
 import com.luckyframework.idea.debug.history.DebugCallRecord
@@ -500,17 +501,15 @@ class DebugNavigatorPanel(
     /** 当前参数编辑模式；由 Args 行右侧的模式下拉框切换。 */
     private var argumentMode = ArgumentMode.FORM
 
-    /** Web 开关同样收进「更多」菜单，复选框仅承载状态。 */
-    private val webServerCheckBox = JCheckBox("Web server", settings.isDebugWebServerEnabled).apply {
+    /** Web 开关已移到导航栏容器右键菜单，复选框仅从每模块存储初始化并承载状态。 */
+    private val webServerCheckBox = JCheckBox(
+        "Container Settings",
+        DebugWebServerStore.getInstance(project).isEnabled(target.moduleName)
+    ).apply {
         toolTipText = "Start the embedded web server for this container. " +
             "Disabled by default: the container runs as a non-web Spring application. " +
             "Takes effect on the next container start."
-        addActionListener { onWebServerToggled() }
     }
-
-    /** 已就绪容器切换 Web 开关后的提示；下一次显式启动时清除。 */
-    @Volatile
-    private var webServerHint: String? = null
 
     /**
      * 参数表单：背景跟随 IDE 主题的面板色。
@@ -2416,6 +2415,10 @@ class DebugNavigatorPanel(
     init {
         // 参数模式下拉放到左侧竖排入口条顶部，与 Result/Script/Logs 图标之间用横线分隔
         tabs.setLeadingControl(argumentModeArea)
+        // 结果区顶栏下移与左侧分隔线对齐；等布局完成后再取一次前置控件实际高度
+        SwingUtilities.invokeLater { if (!disposed) syncResultHeaderTopGap() }
+        // metaPanel 布局完成（首次可见/尺寸稳定）后重新对齐，此时才能读到真实高度
+        resultView.onHeaderAlignRequested = { syncResultHeaderTopGap() }
         // Args 行里的 Args 胶囊与结果标签页接入拖动排序；参数标签在重建时逐个接入
         argsTab.dragHandler = headerTabReorder
         tabs.headerTabs.forEach { (it as? ParameterTab)?.dragHandler = headerTabReorder }
@@ -3438,7 +3441,8 @@ class DebugNavigatorPanel(
         return resultView.foldRegionCountForTest()
     }
 
-    internal fun isWebServerEnabledForTest(): Boolean = webServerCheckBox.isSelected
+    internal fun isWebServerEnabledForTest(): Boolean =
+        DebugWebServerStore.getInstance(project).isEnabled(target.moduleName)
 
     internal fun switchJsonModeForTest(selected: Boolean) {
         val carried = captureArgumentValues()
@@ -4203,6 +4207,7 @@ class DebugNavigatorPanel(
         }
         refreshBodyContent()
         refreshArgsTabSelection()
+        syncResultHeaderTopGap()
     }
 
     /** 是否已进入统一分屏分组模式：Args 页面与结果页共享 IDEA 风格分组树。 */
@@ -4488,8 +4493,38 @@ class DebugNavigatorPanel(
         // Args 行右侧不留白，仍占据整个内容区宽度
         argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), 0)
         tabs.setLeftInset(assignedLeftInset())
+        syncResultHeaderTopGap()
         rootPanel.revalidate()
         rootPanel.repaint()
+    }
+
+    /**
+     * 下移结果区顶栏，使元信息行（SUCCESS 徽章那一行）的底部边框与左侧竖排
+     * 入口条里参数模式下拉与 Result 图标之间的分隔线处于同一水平线。
+     *
+     * 用布局完成后的真实坐标测量（两者都换算到面板 rootPanel 坐标系），
+     * 避免依赖 preferredSize 在未布局时返回 0；metaPanel 尺寸稳定后会通过
+     * [DebugResultView.onHeaderAlignRequested] 再次触发本方法。
+     */
+    private fun syncResultHeaderTopGap() {
+        if (disposed) {
+            return
+        }
+        val separator = tabs.leadingSeparatorComponent() ?: return
+        val meta = resultView.metaPanelComponent()
+        // 尚未布局完成（未显示或高度为 0）时跳过，等布局回调后再对齐
+        if (!separator.isShowing || !meta.isShowing || separator.height == 0 || meta.height == 0) {
+            return
+        }
+        // 分隔线画在组件垂直中心；换算到 rootPanel 坐标
+        val sepY = SwingUtilities.convertPoint(separator, 0, separator.height / 2, rootPanel).y
+        // metaPanel 底边当前位置（已含现有顶栏上边距）
+        val metaTopY = SwingUtilities.convertPoint(meta, 0, 0, rootPanel).y
+        val delta = sepY - (metaTopY + meta.height)
+        if (delta == 0) {
+            return
+        }
+        resultView.setHeaderTopGap((resultView.currentHeaderTopGap() + delta).coerceAtLeast(0))
     }
 
     /** 已对齐时取实测缩进，否则沿用原来的固定缩进（设备像素）。 */
@@ -4565,10 +4600,7 @@ class DebugNavigatorPanel(
      * 参数编辑模式已改到 Args 行右侧的下拉框，不再进入本菜单。
      */
     private fun showMorePopup() {
-        val hints = mapOf(
-            METHOD_PATH_OPTION to METHOD_PATH_OPTION_HINT,
-            WEB_SERVER_OPTION to (webServerHint ?: WEB_SERVER_OPTION_HINT)
-        )
+        val hints = mapOf(METHOD_PATH_OPTION to METHOD_PATH_OPTION_HINT)
         val group = DefaultActionGroup().apply {
             add(
                 toggleAction(
@@ -4578,17 +4610,6 @@ class DebugNavigatorPanel(
                     enabledState = { true }
                 ) { selected ->
                     setHeaderShowsMethodPath(selected)
-                }
-            )
-            add(
-                toggleAction(
-                    text = WEB_SERVER_OPTION,
-                    description = hints.getValue(WEB_SERVER_OPTION),
-                    selectedState = { webServerCheckBox.isSelected },
-                    enabledState = { webServerCheckBox.isEnabled }
-                ) { selected ->
-                    webServerCheckBox.isSelected = selected
-                    onWebServerToggled()
                 }
             )
         }
@@ -5453,8 +5474,12 @@ class DebugNavigatorPanel(
 
     /** 启动或重启容器，成功后自动执行当前方法；失败时在 Result 页展示原因。 */
     private fun startContainer(current: Module, message: String) {
-        val webServer = webServerCheckBox.isSelected
-        webServerHint = null
+        // 从项目级每模块存储读取容器配置（容器右键菜单设置）
+        val store = DebugWebServerStore.getInstance(project)
+        val webConfig = store.configOf(current.name)
+        val webEnabled = webConfig?.enabled == true
+        val webPort = webConfig?.port ?: 0
+        val webContextPath = webConfig?.contextPath ?: ""
         openResultPage(DebugResultTabs.RESULT)
         setBusy(true, message)
         resultView.showLoading(message, current.name)
@@ -5464,7 +5489,13 @@ class DebugNavigatorPanel(
             val result = try {
                 service.start(
                     current,
-                    programArgs = DebugContainerService.programArgsFor(webServer)
+                    programArgs = DebugContainerService.programArgsFor(
+                        enabled = webEnabled,
+                        port = webPort,
+                        contextPath = webContextPath
+                    ),
+                    extraJvmArgs = store.parseJvmArgs(webConfig),
+                    extraEnvironment = store.parseEnvVars(webConfig)
                 )
             } catch (e: Throwable) {
                 DebugContainerService.StartResult.Failed(e.message ?: e.javaClass.name, emptyList())
@@ -5756,8 +5787,7 @@ class DebugNavigatorPanel(
     /**
      * 头部固定展示请求路径；状态提示只写进路径的 tooltip。
      *
-     * 三个点按钮只描述自身功能，Web server 的「重启后生效」提示
-     * 只出现在菜单项悬停上，避免悬停按钮时弹出无关文档。
+     * 三个点按钮只描述自身功能，避免悬停按钮时弹出无关文档。
      */
     private fun setStatusHint(text: String) {
         val hint = text.ifBlank { null }
@@ -6585,18 +6615,6 @@ class DebugNavigatorPanel(
         argumentModeCombo.repaint()
     }
 
-    /** 保存 Web 开关；已就绪容器不会自动重启，提示下次启动生效。 */
-    private fun onWebServerToggled() {
-        settings.isDebugWebServerEnabled = webServerCheckBox.isSelected
-        val state = module?.let { service.snapshot(it)?.state }
-        webServerHint = if (state == DebugContainerService.State.READY) {
-            "Web server setting applies after restarting the container"
-        } else {
-            null
-        }
-        refreshSnapshot()
-    }
-
     private fun scheduleRefresh() {
         alarm.addRequest({
             if (!disposed) {
@@ -6915,14 +6933,11 @@ class DebugNavigatorPanel(
         private const val CARD_FORM = "form"
         private const val CARD_JSON = "json"
         private const val CARD_LABEL = "label"
-        // 「更多」菜单项及其悬停提示
+        // 「更多」菜单项及其悬停提示；Web server 开关已移到导航栏容器右键菜单
         private const val METHOD_PATH_OPTION = "Show method path"
-        private const val WEB_SERVER_OPTION = "Web server"
         private const val METHOD_PATH_OPTION_HINT =
             "Show the method icon and the fully qualified method path instead of the HTTP method and URL"
-        private const val WEB_SERVER_OPTION_HINT =
-            "Run the embedded web server; takes effect on the next container start"
-        private val MORE_OPTIONS = listOf(METHOD_PATH_OPTION, WEB_SERVER_OPTION)
+        private val MORE_OPTIONS = listOf(METHOD_PATH_OPTION)
         // 参数模式下拉：Json 沿用 Result 的类型色，Label 用蓝色区分，Form 用中性灰弱化
         private val FORM_MODE_COLOR = JBColor(Color(0x6C707E), Color(0xCED0D6))
         private val JSON_MODE_COLOR = JBColor(Color(0x834DF0), Color(0xB589EC))

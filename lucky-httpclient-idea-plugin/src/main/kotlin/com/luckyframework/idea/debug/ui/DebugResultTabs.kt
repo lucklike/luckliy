@@ -184,6 +184,9 @@ internal class DebugResultTabs(
         leadingSeparator = separator
     }
 
+    /** 竖排入口条里的横向分隔线组件；未设置前置控件时为 null。 */
+    internal fun leadingSeparatorComponent(): JComponent? = leadingSeparator
+
     /** 点击左侧竖排标签：打开该页（已打开则切过去）并展示。 */
     fun click(index: Int) {
         if (index in pages.indices) {
