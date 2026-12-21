@@ -102,6 +102,9 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             getState().entries.clear()
             putGlobalTimeoutSeconds(DebugProtocol.DEFAULT_TIMEOUT_SECONDS)
         }
+        // Web 服务开关按项目持久化，避免设置用例泄漏到默认状态用例
+        com.luckyframework.idea.debug.container.DebugWebServerStore.getInstance(project)
+            .getState().modules.clear()
     }
 
     override fun tearDown() {
@@ -2640,42 +2643,45 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertTrue(panel.resultSplitActiveForTest())
 
             val firstPaneHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
-            assertTrue("args row stays fixed at the top", panel.argsHeaderVisibleForTest())
             assertFalse(
-                "pane header should be hosted next to the args row",
+                "left-right split lets the fixed args row yield to in-pane header bars",
+                panel.argsHeaderVisibleForTest()
+            )
+            assertFalse(
+                "pane header should be hosted in its own pane",
                 panel.headerTabBarComponentForTest().parent === firstPaneHeader.parent
             )
 
-            // 切到 JSON 模式：仍是分屏结果页，Args 行位置保持不变
+            // 切到 JSON 模式：仍是分屏结果页，左右窗格各自带便签栏
             panel.selectArgumentModeForTest(1)
             layoutPanel(panel)
             assertTrue(panel.resultSplitActiveForTest())
-            assertTrue(panel.argsHeaderVisibleForTest())
+            assertFalse(panel.argsHeaderVisibleForTest())
             val resultHeaderAfterJson = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterJson.parent)
 
-            // 切到 Label 模式：参数便签条仍留在 Args 行，窗口结果便签保持在 Args 行右侧
+            // 切到 Label 模式：参数便签与窗格结果便签同处左窗格便签栏
             panel.selectArgumentModeForTest(2)
             layoutPanel(panel)
             assertTrue(panel.resultSplitActiveForTest())
-            assertTrue(panel.argsHeaderVisibleForTest())
+            assertFalse(panel.argsHeaderVisibleForTest())
             val resultHeaderAfterLabel = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterLabel.parent)
-            assertNotNull("parameter tab should stay in the args row", panel.headerTabComponentForTest("token"))
+            assertNotNull("parameter tab should stay in the left pane header", panel.headerTabComponentForTest("token"))
 
-            // 切回 Form 模式：Args 便签条继续与首个窗格便签同排
+            // 切回 Form 模式：Args 便签与首个窗格结果便签继续同排
             panel.selectArgumentModeForTest(0)
             layoutPanel(panel)
             assertTrue(panel.resultSplitActiveForTest())
-            assertTrue(panel.argsHeaderVisibleForTest())
+            assertFalse(panel.argsHeaderVisibleForTest())
             val resultHeaderAfterForm = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             assertFalse(panel.headerTabBarComponentForTest().parent === resultHeaderAfterForm.parent)
             val argsTab = requireNotNull(panel.headerTabComponentForTest("Args"))
             val root = panel.component
             val argsBounds = SwingUtilities.convertRectangle(argsTab.parent, argsTab.bounds, root)
             val resultBounds = SwingUtilities.convertRectangle(resultHeaderAfterForm.parent, resultHeaderAfterForm.bounds, root)
-            assertEquals("Args tab and Result share the hosted first pane row", argsBounds.y, resultBounds.y)
-            assertTrue("Args tab sits before Result in the hosted row", argsBounds.x < resultBounds.x)
+            assertEquals("Args tab and Result share the left pane header row", argsBounds.y, resultBounds.y)
+            assertTrue("Args tab sits before Result in the pane row", argsBounds.x < resultBounds.x)
         } finally {
             Disposer.dispose(panel)
         }
@@ -3179,7 +3185,11 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val handlerBounds = SwingUtilities.convertRectangle(handlerHeader.parent, handlerHeader.bounds, root)
             val userHeader = requireNotNull(panel.headerTabComponentForTest("user"))
             val userBounds = SwingUtilities.convertRectangle(userHeader.parent, userHeader.bounds, root)
-            assertTrue("handler pane header is inside the right pane", handlerBounds.y > userBounds.y)
+            assertEquals(
+                "side-by-side pane header rows should sit on the same line",
+                userBounds.y,
+                handlerBounds.y
+            )
             val handlerPageBounds = requireNotNull(panel.resultPageBoundsForTest(handlerPageId))
             assertTrue("handler Args page should be laid out in its own pane", handlerPageBounds.width > 0 && handlerPageBounds.height > 0)
             val leftActive = groups[0].firstOrNull { it == panel.unifiedVisiblePagesForTest()[0] }
@@ -3229,7 +3239,34 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             val argsHeaderBounds = SwingUtilities.convertRectangle(argsHeader.parent, argsHeader.bounds, root)
             val resultHeaderBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
-            assertTrue("Args header sits in the right pane header row", argsHeaderBounds.y > resultHeaderBounds.y)
+            assertEquals(
+                "left and right pane header rows share one horizontal line",
+                resultHeaderBounds.y,
+                argsHeaderBounds.y
+            )
+            // 竖排工具栏收在左窗格便签栏下方的内容区，不再把便签栏右推、自身上顶
+            val strip = panel.resultTabsTabStripForTest()
+            val stripBounds = SwingUtilities.convertRectangle(strip, strip.bounds, root)
+            val resultPageBoundsInRoot = SwingUtilities.convertRectangle(content, resultPageBounds, root)
+            assertTrue(
+                "vertical strip should stay below the pane header row after splitting",
+                stripBounds.y >= resultHeaderBounds.y + resultHeaderBounds.height
+            )
+            assertTrue(
+                "pane header row should start at the pane left edge before the strip-indented content",
+                resultHeaderBounds.x < resultPageBoundsInRoot.x
+            )
+            // 导航栏下发统一左缩进后，左窗格首枚便签的左缘与竖排工具栏缩进对齐（同分屏前 Args 行）
+            panel.alignContentLeftTo(JBUI.scale(12))
+            layoutPanel(panel)
+            val alignedHeaderBounds =
+                SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
+            val alignedStripBounds = SwingUtilities.convertRectangle(strip, strip.bounds, root)
+            assertEquals(
+                "first pane header tab should share the vertical strip's left inset",
+                alignedStripBounds.x + strip.insets.left,
+                alignedHeaderBounds.x
+            )
         } finally {
             Disposer.dispose(panel)
         }
@@ -3340,25 +3377,27 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             layoutPanel(panel)
 
             assertTrue(panel.resultSplitActiveForTest())
-            assertTrue("args row stays fixed at the top", panel.argsHeaderVisibleForTest())
-            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             assertFalse(
-                "pane header should be hosted next to the args row",
-                panel.headerTabBarComponentForTest().parent === resultHeader.parent
+                "left-right split lets the fixed args row yield to in-pane header bars",
+                panel.argsHeaderVisibleForTest()
             )
+            val resultHeader = requireNotNull(panel.resultPaneHeaderForTest(DebugResultTabs.RESULT))
             val root = panel.component
             val resultBounds = SwingUtilities.convertRectangle(resultHeader.parent, resultHeader.bounds, root)
             val tabTops = (0 until 8).map { index ->
                 val tab = requireNotNull(panel.headerTabComponentForTest("veryLongParameterName$index"))
                 assertTrue("parameter tab should have real size", tab.width > 0 && tab.height > 0)
+                assertTrue(
+                    "parameter tab should live in the left pane header bar",
+                    tab.parent === resultHeader.parent
+                )
                 SwingUtilities.convertRectangle(tab.parent, tab.bounds, root).y
             }
             assertEquals("all parameter tabs should be on one row", 1, tabTops.distinct().size)
-            assertEquals("Args parameter tabs and hosted first pane header share one row", resultBounds.y, tabTops.first())
+            assertEquals("Args parameter tabs and the left pane header share one row", resultBounds.y, tabTops.first())
             assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
 
-            val headerHost = panel.unifiedHeaderHostForTest()
-            var ancestor: Container? = headerHost.parent
+            var ancestor: Container? = resultHeader.parent
             var scrollPane: javax.swing.JScrollPane? = null
             while (ancestor != null) {
                 if (ancestor is javax.swing.JScrollPane) {
@@ -3367,7 +3406,7 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
                 }
                 ancestor = ancestor.parent
             }
-            assertNotNull("first pane header should be wrapped in a scroll pane", scrollPane)
+            assertNotNull("left pane header bar should be wrapped in a scroll pane", scrollPane)
             assertTrue(
                 "many Args parameter tabs should scroll horizontally instead of wrapping",
                 scrollPane!!.horizontalScrollBar.isVisible
@@ -3822,7 +3861,10 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             layoutPanel(panel)
             assertNotNull(panel.resultPaneHeaderBoundsForTest(DebugResultTabs.SCRIPT))
             assertTrue(panel.resultPaneHeaderSelectedForTest(DebugResultTabs.SCRIPT))
-            assertTrue("Args page keeps its own pane group", panel.argsHeaderVisibleForTest())
+            assertFalse(
+                "left-right split keeps hiding the fixed args row while both panes remain",
+                panel.argsHeaderVisibleForTest()
+            )
         } finally {
             Disposer.dispose(panel)
         }

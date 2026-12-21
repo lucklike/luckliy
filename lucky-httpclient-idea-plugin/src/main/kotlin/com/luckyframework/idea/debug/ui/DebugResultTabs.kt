@@ -201,7 +201,18 @@ internal class DebugResultTabs(
         }
         opened.add(index)
         headerTabButtons[index].isVisible = true
-        showPage(index)
+        val root = splitRoot
+        if (root != null && !root.contains(index)) {
+            // 左侧图标打开新页时，始终加入第一个（主）窗格，避免落入最后聚焦的分组
+            val firstLeaf = root.firstLeaf()
+            val newLeaf = ResultSplitNode.Leaf(firstLeaf.pages + index, index)
+            splitRoot = normalizeRoot(updateLeaf(root, firstLeaf.activePage) { newLeaf })
+            selectedPage = index
+            syncVisuals()
+            onStateChanged()
+        } else {
+            showPage(index)
+        }
     }
 
     /** 点击 Args 行里的结果标签页：在已打开的页之间切换。 */
@@ -639,9 +650,19 @@ internal class DebugResultTabs(
         contentPanel.setFirstPaneSidebar(component)
     }
 
-    /** 当前是否由 Args 行外部宿主承载首个窗格便签栏（上下分屏时）。 */
+    /** 首个窗格便签栏的左缩进：与分屏前 Args 行的统一缩进对齐（面板 alignContentLeftTo 下发）。 */
+    fun setPaneHeaderLeftInset(inset: Int) {
+        contentPanel.setPaneHeaderLeftInset(inset)
+    }
+
+    /**
+     * 当前是否由外部 Args 行承载首个窗格便签栏。
+     *
+     * 与 [ResultSplitContent.showSplit] 的托管规则一致：左右分屏时每个窗格各自
+     * 渲染便签栏（两条便签栏同高），固定的 Args 行整行让位给内容区。
+     */
     internal fun hostsFirstPaneHeaderExternally(): Boolean =
-        contentPanel.hostsFirstPaneHeaderExternally()
+        extraPages.isNotEmpty() && splitRoot.hostsFirstPaneHeaderExternally()
 
     /** 窗格便签组：每块窗格包含的页面下标与当前活动页（按界面顺序）；单页模式为空。 */
     internal data class PaneGroup(val pages: List<Int>, val activePage: Int)
@@ -776,7 +797,8 @@ internal class DebugResultTabs(
             argsStandalone = false
         }
         if (root != null && isKnownPage(selectedPage) && root.contains(selectedPage)) {
-            // 统一分组模式：首个窗格便签栏固定托管在 Args 行，其余窗格各自显示便签栏
+            // 统一分组模式：上下分屏/单窗格组时首个窗格便签栏托管在 Args 行，
+            // 左右分屏时改由各窗格自绘便签栏，两条便签栏才能处于同一水平线
             contentPanel.showSplit(root, hostFirstPaneHeader = extraPages.isNotEmpty())
         } else if (selectedPage in pages.indices) {
             contentPanel.showSingle(selectedPage)

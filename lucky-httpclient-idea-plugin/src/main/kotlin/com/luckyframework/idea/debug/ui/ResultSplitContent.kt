@@ -113,6 +113,15 @@ internal sealed class ResultSplitNode {
     }
 }
 
+/**
+ * 分屏树是否允许把首个窗格的便签栏托管到外部固定的 Args 行。
+ *
+ * 左右分屏时两块窗格并排，各自在窗格顶部渲染便签栏，两条便签栏才会落在
+ * 同一水平线上；此时外部 Args 行让位给内容区。上下分屏与单窗格便签组仍沿用 Args 行。
+ */
+internal fun ResultSplitNode?.hostsFirstPaneHeaderExternally(): Boolean =
+    this !is ResultSplitNode.Branch || orientation != ResultSplitOrientation.LEFT_RIGHT
+
 /** 结果页分屏落点判定与分屏预览区域计算。 */
 internal object ResultSplitGeometry {
 
@@ -257,6 +266,9 @@ internal class ResultSplitContent(
     /** 统一分屏模式下挂在首个窗格左侧的竖排工具栏，避免下方窗格留白。 */
     private var firstPaneSidebar: JComponent? = null
 
+    /** 首个窗格便签栏的左缩进（设备像素），与分屏前 Args 行的统一缩进对齐；0 用默认留白。 */
+    private var paneHeaderLeftInset = 0
+
     init {
         isOpaque = false
     }
@@ -311,10 +323,13 @@ internal class ResultSplitContent(
      * 按分屏树展示多个页面；树引用与便签宿主方式都不变时不重建分割器。
      *
      * [hostFirstPaneHeader] 为 true 时把首个（或唯一）窗格的便签栏托管到固定的 Args 行，
-     * 窗格内容区不再重复显示这行便签；其余窗格的便签栏仍保留在各自窗格内。
+     * 窗格内容区不再重复显示这行便签；左右分屏除外，见 [hostsFirstPaneHeaderExternally]。
+     * 其余窗格的便签栏始终保留在各自窗格内。
      */
     fun showSplit(root: ResultSplitNode, hostFirstPaneHeader: Boolean = false) {
-        if (showingSplit && displayedRoot === root && this.hostFirstPaneHeader == hostFirstPaneHeader) {
+        // 左右分屏下强制窗格自绘便签栏，保证相邻窗格的便签栏同高
+        val hostFirst = hostFirstPaneHeader && root.hostsFirstPaneHeaderExternally()
+        if (showingSplit && displayedRoot === root && this.hostFirstPaneHeader == hostFirst) {
             return
         }
         clearPaneHeaderDropPlaceholder()
@@ -324,9 +339,9 @@ internal class ResultSplitContent(
         showingSplit = true
         displayedRoot = root
         displayedSingle = -1
-        this.hostFirstPaneHeader = hostFirstPaneHeader
+        this.hostFirstPaneHeader = hostFirst
         val host = externalHeaderHost
-        if (hostFirstPaneHeader && host != null) {
+        if (hostFirst && host != null) {
             // 首个（或唯一）窗格的便签栏托管到固定的 Args 行，避免 Args 行/工具栏移动
             host.removeAll()
             val firstLeaf = root.firstLeaf()
@@ -344,32 +359,13 @@ internal class ResultSplitContent(
             }
             host.revalidate()
             host.repaint()
-            val spacerHeight = if (root is ResultSplitNode.Branch &&
-                root.orientation == ResultSplitOrientation.LEFT_RIGHT
-            ) {
-                val headersHeight = firstLeaf.pages.mapNotNull { paneHeaderForPage(it) }
-                    .maxOfOrNull { it.preferredSize.height } ?: 0
-                headersHeight + JBUI.scale(7)
-            } else {
-                0
-            }
             add(
-                buildView(
-                    root,
-                    firstLeaf = firstLeaf,
-                    skipFirstLeafHeader = true,
-                    firstLeafTopSpacer = spacerHeight
-                ),
+                buildView(root, firstLeaf = firstLeaf, skipFirstLeafHeader = true),
                 BorderLayout.CENTER
             )
         } else {
             add(
-                buildView(
-                    root,
-                    firstLeaf = root.firstLeaf(),
-                    skipFirstLeafHeader = false,
-                    firstLeafTopSpacer = 0
-                ),
+                buildView(root, firstLeaf = root.firstLeaf(), skipFirstLeafHeader = false),
                 BorderLayout.CENTER
             )
         }
@@ -389,9 +385,17 @@ internal class ResultSplitContent(
         }
     }
 
-    /** 当前视图是否由 Args 行外部宿主承载首个窗格便签栏。 */
-    internal fun hostsFirstPaneHeaderExternally(): Boolean =
-        showingSplit && hostFirstPaneHeader && externalHeaderHost != null
+    /** 设置首个窗格便签栏的左缩进，使分屏后 Args 便签与分屏前距面板左边缘的间距一致。 */
+    fun setPaneHeaderLeftInset(inset: Int) {
+        if (paneHeaderLeftInset == inset) return
+        paneHeaderLeftInset = inset
+        val root = displayedRoot
+        if (showingSplit && root != null) {
+            val keepHostFirst = hostFirstPaneHeader
+            displayedRoot = null
+            showSplit(root, keepHostFirst)
+        }
+    }
 
     /** 设置分屏时承载首个窗格便签栏的外部宿主（Args 行内参数便签右侧）。 */
     fun setExternalHeaderHost(host: JComponent?) {
@@ -434,13 +438,11 @@ internal class ResultSplitContent(
     private fun buildView(
         node: ResultSplitNode,
         firstLeaf: ResultSplitNode.Leaf,
-        skipFirstLeafHeader: Boolean,
-        firstLeafTopSpacer: Int
+        skipFirstLeafHeader: Boolean
     ): JComponent = when (node) {
         is ResultSplitNode.Leaf -> buildLeafView(
             node,
             includeHeaders = !(skipFirstLeafHeader && node === firstLeaf),
-            topSpacerHeight = if (node === firstLeaf) firstLeafTopSpacer else 0,
             isFirstLeaf = node === firstLeaf
         )
 
@@ -451,8 +453,8 @@ internal class ResultSplitContent(
                 showGrip = false
             ).apply {
                 border = JBUI.Borders.empty()
-                firstComponent = buildView(node.first, firstLeaf, skipFirstLeafHeader, firstLeafTopSpacer)
-                secondComponent = buildView(node.second, firstLeaf, skipFirstLeafHeader, firstLeafTopSpacer)
+                firstComponent = buildView(node.first, firstLeaf, skipFirstLeafHeader)
+                secondComponent = buildView(node.second, firstLeaf, skipFirstLeafHeader)
             }
             node.splitter = splitter
             splitter
@@ -462,54 +464,59 @@ internal class ResultSplitContent(
     /**
      * 分屏或标签组窗格顶部带自己的结果标签便签，像 IDEA 编辑器分屏一样
      * 让被拖页面连同便签一起落到新窗格里；单页模式不重复显示便签。
-     * 多窗格分屏时便签栏已统一挂到 Args 行，窗格内不再重复渲染标题行。
+     * 上下分屏/单窗格组时首个窗格便签栏托管到 Args 行，窗格内不再渲染；
+     * 左右分屏时每个窗格各自渲染便签栏，两条便签栏才能同高。
+     * 首个窗格的竖排工具栏只占便签栏下方的内容区，不挤压便签栏起始位置。
      */
     private fun buildLeafView(
         leaf: ResultSplitNode.Leaf,
         includeHeaders: Boolean,
-        topSpacerHeight: Int = 0,
         isFirstLeaf: Boolean = false
     ): JComponent {
         val host = hosts[leaf.activePage] ?: JPanel(BorderLayout()).apply { isOpaque = false }
-        val bodyView: JComponent = if (!includeHeaders) {
-            if (topSpacerHeight <= 0) {
-                host
-            } else {
-                JPanel(BorderLayout()).apply {
-                    isOpaque = false
-                    add(JPanel().apply {
-                        isOpaque = false
-                        preferredSize = Dimension(0, topSpacerHeight)
-                    }, BorderLayout.NORTH)
-                    add(host, BorderLayout.CENTER)
-                }
-            }
+        val sidebar = if (isFirstLeaf) firstPaneSidebar else null
+        val headerView: JComponent? = if (!includeHeaders) {
+            null
         } else {
             val headers = leaf.pages.mapNotNull { paneHeaderForPage(it) }
             if (headers.isEmpty()) {
-                host
+                null
             } else {
-                val headerBar = PaneHeaderBar().apply {
+                // 首个窗格（左窗格）沿用分屏前 Args 行的统一左缩进，其余窗格贴齐自身左缘
+                val headerBar = PaneHeaderBar(
+                    leftInset = if (isFirstLeaf) paneHeaderLeftInset else 0
+                ).apply {
                     headers.forEach { header ->
                         (header as? ParameterTab)?.clearHoverState()
                         (header.parent as? java.awt.Container)?.remove(header)
                         add(header)
                     }
                 }
-                JPanel(BorderLayout()).apply {
-                    isOpaque = false
-                    add(PaneHeaderScroll(headerBar), BorderLayout.NORTH)
-                    add(host, BorderLayout.CENTER)
-                }
+                PaneHeaderScroll(headerBar)
             }
         }
-        val sidebar = if (isFirstLeaf) firstPaneSidebar else null
-        if (sidebar == null) return bodyView
-        (sidebar.parent as? java.awt.Container)?.remove(sidebar)
-        return JPanel(BorderLayout()).apply {
+        if (headerView == null) {
+            // 无窗格内便签栏（单页/托管模式）：竖排工具栏占满窗格左侧
+            if (sidebar == null) return host
+            (sidebar.parent as? java.awt.Container)?.remove(sidebar)
+            return JPanel(BorderLayout()).apply {
+                isOpaque = false
+                add(sidebar, BorderLayout.WEST)
+                add(host, BorderLayout.CENTER)
+            }
+        }
+        (sidebar?.parent as? java.awt.Container)?.remove(sidebar)
+        // 便签栏横跨窗格整行，从窗格左边缘起算；竖排工具栏只占内容区左侧，
+        // 避免分屏后首个窗格的便签栏被工具栏右推、工具栏上顶到标题行
+        val center: JComponent = if (sidebar == null) host else JPanel(BorderLayout()).apply {
             isOpaque = false
             add(sidebar, BorderLayout.WEST)
-            add(bodyView, BorderLayout.CENTER)
+            add(host, BorderLayout.CENTER)
+        }
+        return JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(headerView, BorderLayout.NORTH)
+            add(center, BorderLayout.CENTER)
         }
     }
 
@@ -696,8 +703,10 @@ internal class ResultSplitContent(
      * 底部用 1px 边框与内容分隔；复用 [ReorderableTabBar] 的让位动画，
      * 拖入其他窗格便签时通过插入占位条平滑腾出槽位。
      */
-    private class PaneHeaderBar(private val compact: Boolean = false) :
-        ReorderableTabBar(JBUI.scale(PANE_TAB_GAP)) {
+    private class PaneHeaderBar(
+        private val compact: Boolean = false,
+        leftInset: Int = 0
+    ) : ReorderableTabBar(JBUI.scale(PANE_TAB_GAP)) {
 
         private var placeholder: JComponent? = null
 
@@ -706,8 +715,19 @@ internal class ResultSplitContent(
             border = if (compact) {
                 // 与 Args 行原 labelTabBar 的左对齐一致：FlowLayout 的 hgap 用负左内边距抵消
                 JBUI.Borders.empty(0, -JBUI.scale(PANE_TAB_GAP), 0, PANE_HEADER_RIGHT)
+            } else if (leftInset > 0) {
+                // 左侧用面板统一的设备像素缩进（与竖排工具栏、分屏前 Args 行对齐），
+                // 负左内边距抵消 FlowLayout 的 hgap，首枚便签左缘与分屏前完全一致
+                javax.swing.border.EmptyBorder(
+                    JBUI.scale(PANE_HEADER_TOP), leftInset - JBUI.scale(PANE_TAB_GAP),
+                    JBUI.scale(PANE_HEADER_BOTTOM), JBUI.scale(PANE_HEADER_RIGHT)
+                )
             } else {
-                JBUI.Borders.empty(PANE_HEADER_TOP, PANE_HEADER_LEFT, PANE_HEADER_BOTTOM, PANE_HEADER_RIGHT)
+                // 其余窗格首枚便签贴齐窗格自身左缘：负左内边距抵消 FlowLayout 的 hgap，不留多余空白
+                javax.swing.border.EmptyBorder(
+                    JBUI.scale(PANE_HEADER_TOP), -JBUI.scale(PANE_TAB_GAP),
+                    JBUI.scale(PANE_HEADER_BOTTOM), JBUI.scale(PANE_HEADER_RIGHT)
+                )
             }
         }
 
@@ -731,7 +751,8 @@ internal class ResultSplitContent(
             val slotWidth = width.coerceAtLeast(JBUI.scale(24))
             val gap = JBUI.scale(PANE_TAB_GAP)
             val barInsets = getInsets()
-            var slotX = barInsets.left
+            // FlowLayout 在首组件前也留一个 hgap，占位条起点需同步加上，避免负左内边距下画到可视区外
+            var slotX = barInsets.left + gap
             for (component in visible) {
                 if (component is ParameterTab) break
                 slotX += component.width + gap
@@ -783,7 +804,6 @@ internal class ResultSplitContent(
 
         private companion object {
             private const val PANE_HEADER_TOP = 4
-            private const val PANE_HEADER_LEFT = 6
             private const val PANE_HEADER_BOTTOM = 3
             private const val PANE_HEADER_RIGHT = 6
             private const val PANE_TAB_GAP = 4

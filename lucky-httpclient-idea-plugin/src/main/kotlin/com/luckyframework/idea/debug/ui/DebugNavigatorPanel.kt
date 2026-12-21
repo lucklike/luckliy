@@ -2773,9 +2773,9 @@ class DebugNavigatorPanel(
         if (!content.isVisible || content.width <= 0 || content.height <= 0) return null
         if (!tabs.hasPaneLayout()) return null
         val contentPoint = SwingUtilities.convertPoint(rootPanel, pointerInRoot, content)
-        // 多窗格便签栏托管在 Args 行里，位于内容区上方，先判定便签栏落点再检查内容区
+        // 首个窗格便签可能托管在 Args 行（上下分屏），也可能在内容区窗格顶部（左右分屏），先判定便签栏落点
         paneHeaderDropTargetAt(sourcePage, contentPoint)?.let { return it }
-        // 拖回固定的 Args 行/原组：单窗格组时拆出顶部结果窗格，多窗格时并入首个窗格组
+        // 拖回固定的 Args 行/原组：左右分屏时 Args 行隐藏，该落点自动失效
         argsGroupDropTargetAt(sourcePage, pointerInRoot)?.let { return it }
         if (!content.contains(contentPoint)) return null
         for (group in tabs.paneGroups()) {
@@ -4302,7 +4302,8 @@ class DebugNavigatorPanel(
         val activeId = legacyActivePageId()
         unifiedMode = true
         labelTabBar.isVisible = false
-        paneHeadersHost.isVisible = true
+        // 左右分屏时首个窗格便签栏也回到窗格内部，Args 行整行让位（syncArgsTabPlacement 同步）
+        paneHeadersHost.isVisible = tabs.hostsFirstPaneHeaderExternally()
         // 统一分屏后把左侧竖排工具栏收进首个窗格，让下方/右侧窗格占满整行不留白
         contentRow.remove(tabs.tabStrip)
         tabs.setFirstPaneSidebar(tabs.tabStrip)
@@ -4430,16 +4431,16 @@ class DebugNavigatorPanel(
 
     /**
      * 同步 Args 行便签条状态：Args 行与左侧工具栏位置始终固定。
-     * 统一分屏模式下 Args 行托管首个窗格便签栏（含 Args 参数页与结果页），
+     * 统一上下分屏模式下 Args 行托管首个窗格便签栏（含 Args 参数页与结果页），
+     * 左右分屏时改由每个窗格自绘便签栏（两个标签组才能同高），Args 行整行隐藏；
      * 传统单页模式仍使用原有 labelTabBar。
      */
     private fun syncArgsTabPlacement() {
-        if (!argsHeader.isVisible) {
-            argsHeader.isVisible = true
-        }
+        val hostedPaneHeaders = isUnifiedMode() && tabs.hostsFirstPaneHeaderExternally()
+        argsHeader.isVisible = !isUnifiedMode() || hostedPaneHeaders
         if (isUnifiedMode()) {
             labelTabBar.isVisible = false
-            paneHeadersHost.isVisible = true
+            paneHeadersHost.isVisible = hostedPaneHeaders
         } else {
             labelTabBar.isVisible = true
             paneHeadersHost.isVisible = false
@@ -4493,6 +4494,8 @@ class DebugNavigatorPanel(
         // Args 行右侧不留白，仍占据整个内容区宽度
         argsHeader.border = contentLeftBorder(JBUI.scale(4), JBUI.scale(2), 0)
         tabs.setLeftInset(assignedLeftInset())
+        // 左右分屏后首个窗格便签栏的左缩进同步对齐，分屏前后 Args 便签不跳位
+        tabs.setPaneHeaderLeftInset(assignedLeftInset())
         syncResultHeaderTopGap()
         rootPanel.revalidate()
         rootPanel.repaint()

@@ -18,6 +18,7 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
+import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
@@ -3983,10 +3984,28 @@ class LuckyNavigatorPanel(
             }
         }.finishOnUiThread(ModalityState.nonModal()) { descriptor ->
             if (!disposed && !project.isDisposed) {
+                ensureMainWindow()
                 runCatching { descriptor?.navigate(true) }
                     .onFailure { LOG.warn("Cannot navigate to the selected Lucky element", it) }
             }
         }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /**
+     * 将编辑器当前分屏窗口切换到第一个（主）组，确保后续 navigate 在默认位置打开。
+     *
+     * 用户分屏后，平台默认在当前聚焦的 EditorWindow 中打开文件；
+     * 通过 [FileEditorManagerEx] 公开 API 把 currentWindow 置为首位，
+     * 使跳转始终落在主编辑器组。
+     */
+    private fun ensureMainWindow() {
+        val manager = FileEditorManagerEx.getInstanceEx(project)
+        val windows = manager.windows ?: return
+        if (windows.size < 2) return
+        val first = windows[0] ?: return
+        if (manager.currentWindow !== first) {
+            manager.currentWindow = first
+        }
     }
 
     /** 源码镜像不可用时的兜底：打开声明所在的文件（库中即 jar 内的 class 文件）。 */
