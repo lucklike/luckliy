@@ -101,6 +101,9 @@ internal object DebugCallHistoryDetailRenderer {
      * [selected] 为用户选中的全部记录，[shown] 为实际展示的前几条；两者数量
      * 不同时在副标题中说明。对照表同一行的取值不完全相同时，取值单元格加粗并
      * 使用强调色，相同的行保持普通前景色，便于一眼定位差异。
+     * 表格占满整行宽度且不设左侧描述列：n 个取值列均分全宽，
+     * 使每个 #n 列的起点与下方编辑器列（两列 diff 左右各半、
+     * 多列 GridLayout 均分）严格对齐。
      */
     fun compareHeaderHtml(
         selected: List<DebugCallRecord>,
@@ -132,28 +135,30 @@ internal object DebugCallHistoryDetailRenderer {
                     .append(selected.size).append(" selected)")
             }
             append("</div>")
-            append("<table cellspacing='0' cellpadding='2' style='font-size:$META_SIZE;margin-top:4px;'>")
-            append("<tr><td style='color:$secondary;'></td>")
+            val columnWidth = 100 / shown.size
+            append("<table width='100%' cellspacing='0' cellpadding='2' style='font-size:$META_SIZE;margin-top:6px;'>")
+            append("<tr>")
             shown.indices.forEach { index ->
-                append("<td style='color:$secondary;'><b>#").append(index + 1).append("</b></td>")
+                append("<td width='").append(columnWidth)
+                    .append("%' style='color:$secondary;'><b>#").append(index + 1).append("</b></td>")
             }
             append("</tr>")
             appendCompareRow(
-                "Time",
                 shown.map { DebugCallHistorySearch.formatTimestamp(it.timestampMillis) },
                 secondary,
-                diff
+                diff,
+                columnWidth
             )
-            appendCompareRow("Status", shown.map { it.status }, secondary, diff)
+            appendCompareRow(shown.map { it.status }, secondary, diff, columnWidth)
             appendCompareRow(
-                "Duration",
                 shown.map { DebugCallHistorySearch.formatDuration(it) },
                 secondary,
-                diff
+                diff,
+                columnWidth
             )
-            appendCompareRow("Request", shown.map { it.requestLabel }, secondary, diff)
-            appendCompareRow("Module", shown.map { it.moduleName }, secondary, diff)
-            appendCompareRow("Return type", shown.map { it.returnType.orEmpty() }, secondary, diff)
+            appendCompareRow(shown.map { it.requestLabel }, secondary, diff, columnWidth)
+            appendCompareRow(shown.map { it.moduleName }, secondary, diff, columnWidth)
+            appendCompareRow(shown.map { it.returnType.orEmpty() }, secondary, diff, columnWidth)
             append("</table>")
             append("<div style='margin-top:6px;color:$secondary;font-size:$HINT_SIZE;'>")
                 .append("Two calls open the side-by-side diff; three or four are compared in columns. ")
@@ -164,20 +169,25 @@ internal object DebugCallHistoryDetailRenderer {
         }
     }
 
-    /** 对照表的一行：取值的单元格在存在差异时加粗并使用强调色。 */
+    /** 对照表的一行：取值的单元格在存在差异时加粗并使用强调色；列宽与表头 #n 列一致。 */
     private fun StringBuilder.appendCompareRow(
-        label: String,
         values: List<String>,
         labelColor: String,
-        diffColor: String
+        diffColor: String,
+        columnWidth: Int
     ) {
         val trimmed = values.map { it.trim() }
         val differs = trimmed.distinct().size > 1
-        append("<tr><td style='color:").append(labelColor).append(";'>")
-            .append(escapeHtml(label)).append("</td>")
+        append("<tr>")
         trimmed.forEach { value ->
-            if (differs) append("<td style='color:").append(diffColor).append(";font-weight:bold;'>")
-            else append("<td>")
+            // 取值列内留一点左侧空隙，不另设间隔列以免破坏与编辑器的对齐
+            if (differs) {
+                append("<td width='").append(columnWidth)
+                    .append("%' style='color:").append(diffColor).append(";font-weight:bold;'>")
+            } else {
+                append("<td width='").append(columnWidth).append("%'>")
+            }
+            append("&nbsp;&nbsp;")
             if (value.isEmpty()) {
                 append("<span style='color:").append(labelColor).append(";'>&mdash;</span>")
             } else {
@@ -246,9 +256,9 @@ internal object DebugCallHistoryDetailRenderer {
      * 使用百分比而不是像素：HTML 的 px 在 HiDPI 下会被放大，导致详情明显大于
      * 记录列表；百分比以 HTML 默认字体为基准，缩放行为与列表字体一致。
      */
-    private const val METHOD_SIZE = "95%"
-    private const val META_SIZE = "85%"
-    private const val HINT_SIZE = "80%"
+    private const val METHOD_SIZE = "110%"
+    private const val META_SIZE = "100%"
+    private const val HINT_SIZE = "90%"
 
     private val SUCCESS_COLOR = JBColor(Color(0x2C8A46), Color(0x3FA85B))
     private val FAILURE_COLOR = JBColor(Color(0xB33B33), Color(0xCC4C43))

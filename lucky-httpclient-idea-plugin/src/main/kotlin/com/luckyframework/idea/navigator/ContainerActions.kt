@@ -1,8 +1,10 @@
 package com.luckyframework.idea.navigator
 
+import com.intellij.icons.AllIcons
 import com.intellij.ui.JBColor
 import com.luckyframework.idea.debug.container.DebugContainerService
 import java.awt.Color
+import javax.swing.Icon
 
 /** 项目行右侧的容器动作；由容器状态决定当前行展示哪些图标。 */
 internal enum class ContainerAction(val tooltip: String) {
@@ -66,8 +68,8 @@ internal fun containerPowerAction(state: DebugContainerService.State?): Containe
  * 所有容器都以 JDWP 参数启动，调试会话在容器运行后按需发起；
  * 未启动时额外提供「Debug Start」，一次完成启动容器 + 发起调试会话。
  * 未启动只能启动；失败先看日志再重新启动；启动中只能停止与看日志；
- * 运行中提供停止、重启与日志（停止、重启相邻，日志独立成组），
- * 未连接调试会话时末尾追加「Start Debug Session」；正在停止时只保留日志。
+ * 运行中提供停止、重启与日志（停止、重启相邻），动作项之间不用分隔线，
+ * 未连接调试会话时在日志之前追加「Start Debug Session」；正在停止时只保留日志。
  */
 internal fun containerContextMenuActions(
     state: DebugContainerService.State?,
@@ -93,13 +95,32 @@ internal fun containerContextMenuActions(
                 listOf(
                     ContainerAction.STOP,
                     ContainerAction.RESTART,
-                    ContainerAction.LOG,
-                    ContainerAction.START_DEBUG
+                    ContainerAction.START_DEBUG,
+                    ContainerAction.LOG
                 )
             }
 
         DebugContainerService.State.STOPPING -> listOf(ContainerAction.LOG)
     }
+
+/**
+ * 项目行图标：文件夹 + 右下角容器状态角标；已连接调试会话时整体换为 Debug 小虫子。
+ *
+ * 导航树与历史记录页的模块分组行共用，保证同一模块在两处的容器状态视觉一致。
+ */
+internal fun containerModuleIcon(
+    state: DebugContainerService.State?,
+    debugActive: Boolean
+): Icon = if (debugActive) {
+    AllIcons.Actions.StartDebugger
+} else {
+    StatusBadgeIcon(
+        AllIcons.Nodes.Folder,
+        containerBadgeColor(state),
+        state == DebugContainerService.State.STARTING ||
+            state == DebugContainerService.State.RESTARTING
+    )
+}
 
 /** 项目图标上的容器状态点颜色；未启动或未创建容器时返回 null，不绘制状态点。 */
 internal fun containerStateColor(state: DebugContainerService.State?): Color? = when (state) {

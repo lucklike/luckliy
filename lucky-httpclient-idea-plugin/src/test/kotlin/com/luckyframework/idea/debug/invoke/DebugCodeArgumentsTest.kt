@@ -26,13 +26,20 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import com.luckyframework.httpclient.core.meta.Response;
             import com.luckyframework.httpclient.proxy.handle.ResultHandler;
             import org.springframework.stereotype.Component;
 
             @Component
             public class LuckyDebugArg0 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a ResultHandler instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public ResultHandler<Response> create() throws Throwable {
                     // TODO: return a ResultHandler instance
                     return null;
@@ -54,12 +61,19 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import com.example.EventListener;
             import org.springframework.stereotype.Component;
 
             @Component
             public class LuckyDebugArg1 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a EventListener instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public EventListener create() throws Throwable {
                     // TODO: return a EventListener instance
                     return null;
@@ -125,7 +139,6 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import org.springframework.stereotype.Component;
             import p.Handler;
             import p.Response;
@@ -133,6 +146,14 @@ class DebugCodeArgumentsTest {
 
             @Component
             public class LuckyDebugArg4 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a Handler instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public Handler<Result<Response>> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
@@ -152,13 +173,20 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import org.springframework.stereotype.Component;
             import p.Handler;
             import p.Response;
 
             @Component
             public class LuckyDebugArg5 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a Handler instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public Handler<? super Response> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
@@ -178,12 +206,19 @@ class DebugCodeArgumentsTest {
 
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import org.springframework.stereotype.Component;
             import p.Handler;
 
             @Component
             public class LuckyDebugArg6 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a Handler instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public Handler<String[]> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;
@@ -207,7 +242,6 @@ class DebugCodeArgumentsTest {
         // 数组维度尾在泛型实参之后，必须先剥掉 [] 再解析 <>，否则会切坏 '>'
         assertEquals(
             """
-            // Return the parameter value from create(); the launcher runs this class as a Spring bean.
             import java.util.List;
             import org.springframework.stereotype.Component;
             import p.Handler;
@@ -215,6 +249,14 @@ class DebugCodeArgumentsTest {
 
             @Component
             public class LuckyDebugArg7 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The debug launcher compiles this class against your project classpath
+                 * and creates it as a Spring bean, so @Autowired / @Value fields are
+                 * injected from the running context. Return a Handler instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
                 public Handler<List<Response>[]> create() throws Throwable {
                     // TODO: return a Handler instance
                     return null;

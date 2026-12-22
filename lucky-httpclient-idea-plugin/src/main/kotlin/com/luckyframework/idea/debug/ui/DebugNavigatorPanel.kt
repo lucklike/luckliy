@@ -1270,11 +1270,26 @@ class DebugNavigatorPanel(
             }
         }
 
+        /** Java 模式「编辑区编辑」：在主编辑区打开该参数的虚拟源码文件。 */
+        private val javaOpenInEditorAction = DebugCodeEditActions.openInEditorAction(
+            project,
+            { labelCodeFiles[parameter.index]?.virtualFile }
+        )
+
+        /** Java 模式「窗口编辑」：弹出较大窗口，复用同款真实文件编辑器编辑该参数代码。 */
+        private val javaWindowEditAction = DebugCodeEditActions.windowEditAction(
+            project,
+            "Java Code — ${parameter.name}",
+            { labelCodeFiles[parameter.index] }
+        )
+
         /** Java 模式的重置/历史/帮助按钮：竖排在编辑器右侧，与 JSON/Logs 的图标栏一致。 */
         private val javaToolbar = ActionManager.getInstance()
             .createActionToolbar(
                 "LuckyHttpClient.DebugArgumentJava${parameter.index}",
                 DefaultActionGroup().apply {
+                    add(javaOpenInEditorAction)
+                    add(javaWindowEditAction)
                     add(javaResetAction)
                     add(javaHistoryAction)
                     add(javaHelpAction)
@@ -1946,11 +1961,26 @@ class DebugNavigatorPanel(
         }
     }
 
+    /** Script「编辑区编辑」：在主编辑区打开脚本的虚拟源码文件。 */
+    private val scriptOpenInEditorAction = DebugCodeEditActions.openInEditorAction(
+        project,
+        { scriptEditorState?.codeFile?.virtualFile }
+    )
+
+    /** Script「窗口编辑」：弹出较大窗口，复用同款真实文件编辑器编辑当前脚本。 */
+    private val scriptWindowEditAction = DebugCodeEditActions.windowEditAction(
+        project,
+        "Result Script — ${target.methodName}",
+        { scriptEditorState?.codeFile }
+    )
+
     /** Script 页右侧的重置/历史/帮助按钮：竖排在编辑器右上角，与 Args 的 Java 模式一致。 */
     private val scriptToolbar = ActionManager.getInstance()
         .createActionToolbar(
             "LuckyHttpClient.DebugResultScript",
             DefaultActionGroup().apply {
+                add(scriptOpenInEditorAction)
+                add(scriptWindowEditAction)
                 add(scriptResetAction)
                 add(scriptHistoryAction)
                 add(scriptHelpAction)
@@ -5366,6 +5396,8 @@ class DebugNavigatorPanel(
         // 取消后后台线程仍会回到这里，代次不一致就丢弃这次结果，不再覆盖取消态
         val generation = ++invokeGeneration
         setBusy(true, "Invoking…")
+        // 点击执行即切到 Result 页展示加载动画，不等响应结束才打开
+        openResultPage(DebugResultTabs.RESULT)
         // 执行期间清空上一次结果并展示加载动画，结果回来后覆盖；
         // 加载卡片带 Cancel 按钮，长耗时调用不用一直干等
         resultView.showLoading("Invoking method…", target.displayName, cancellable = true)
@@ -7237,9 +7269,9 @@ private val TAB_ICON_BODY = JBColor(Color(0x6C707E), Color(0xCED0D6))
  * Result 图标：表格 + 眼睛徽标。
  *
  * 表格轮廓保持中性灰，表头线与眼睛徽标用蓝色点缀，
- * 与 Result 页的数据主色一致；矢量绘制适配 HiDPI。
+ * 与 Result 页的数据主色一致；矢量绘制适配 HiDPI。历史对比页签同样复用。
  */
-private object ResultTabIcon : Icon {
+internal object ResultTabIcon : Icon {
     private val ACCENT = JBColor(Color(0x3574F0), Color(0x548AF7))
 
     override fun getIconWidth(): Int = JBUI.scale(16)
@@ -7297,9 +7329,9 @@ private object ResultTabIcon : Icon {
  * Script 图标：两个圆环与两个 "1"。
  *
  * 圆环保持中性灰，两个 "1" 用琥珀橙色点缀，
- * 与 Script 页的代码感呼应；矢量绘制适配 HiDPI。
+ * 与 Script 页的代码感呼应；矢量绘制适配 HiDPI。历史对比页签同样复用。
  */
-private object ScriptTabIcon : Icon {
+internal object ScriptTabIcon : Icon {
     private val ACCENT = JBColor(Color(0xD97706), Color(0xE8A33D))
 
     override fun getIconWidth(): Int = JBUI.scale(16)

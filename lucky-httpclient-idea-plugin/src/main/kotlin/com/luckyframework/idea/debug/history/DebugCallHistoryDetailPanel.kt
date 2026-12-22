@@ -98,7 +98,7 @@ internal class DebugCallHistoryDetailPanel(
     /** 头部固定高度，内容过多时自身滚动，避免挤压下方代码页。 */
     private val headerScroll = JBScrollPane(header).apply {
         border = JBUI.Borders.empty()
-        preferredSize = Dimension(0, JBUI.scale(108))
+        preferredSize = Dimension(0, JBUI.scale(130))
         horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
         verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
         viewport.background = JBColor.PanelBackground

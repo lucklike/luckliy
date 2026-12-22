@@ -5,6 +5,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import java.time.temporal.ChronoUnit
 
 /**
  * 历史列表中的一行：分组标题或实际调用记录。
@@ -50,8 +51,10 @@ internal sealed interface DebugCallHistoryRow {
  * 调用历史的两级分组规则。
  *
  * 模块按名称（不区分大小写）排序；模块内按日期倒序（最新一天在前），
- * 组内保持传入顺序（最新在前）。搜索时强制展开所有分组，避免命中的
- * 记录被折叠状态隐藏；清空搜索后恢复用户手动折叠的分组。
+ * 组内保持传入顺序（最新在前）。默认每个模块只展开最近一天的记录，较早
+ * 的日期分组折叠；模块分组默认展开。[groupOverrides] 保存用户手动切换过
+ * 的分组的显式展开状态（key -> 是否展开），未记录的分组使用上述默认策略。
+ * 搜索时强制展开所有分组，避免命中的记录被折叠状态隐藏；清空搜索后恢复。
  */
 internal object DebugCallHistoryGrouping {
 
@@ -88,10 +91,28 @@ internal object DebugCallHistoryGrouping {
         return "$day ${weekdayLabel(index)}"
     }
 
+    /**
+     * 相对今天的日期标签：今天返回 "Today"、昨天返回 "Yesterday"，其余及非法日期返回 null。
+     *
+     * [today] 默认取系统时区当前日期，便于测试注入。
+     */
+    fun relativeDayLabel(day: String, today: LocalDate = LocalDate.now()): String? {
+        val date = try {
+            LocalDate.parse(day)
+        } catch (_: DateTimeParseException) {
+            return null
+        }
+        return when (ChronoUnit.DAYS.between(date, today)) {
+            0L -> "Today"
+            1L -> "Yesterday"
+            else -> null
+        }
+    }
+
     fun rows(
         records: List<DebugCallRecord>,
         query: String,
-        collapsedGroups: Set<String>
+        groupOverrides: Map<String, Boolean>
     ): List<DebugCallHistoryRow> {
         if (records.isEmpty()) {
             return emptyList()
@@ -104,8 +125,9 @@ internal object DebugCallHistoryGrouping {
         modules.entries
             .sortedBy { it.key.lowercase() }
             .forEach { (module, moduleRecords) ->
+                // 模块分组默认展开，用户显式切换过则以覆盖为准
                 val moduleExpanded = query.isNotBlank() ||
-                    "module:$module" !in collapsedGroups
+                    (groupOverrides["module:$module"] ?: true)
                 rows += DebugCallHistoryRow.Group(
                     DebugCallHistoryRow.GroupLevel.MODULE,
                     module,
@@ -114,7 +136,7 @@ internal object DebugCallHistoryGrouping {
                     moduleExpanded
                 )
                 if (moduleExpanded) {
-                    appendDayGroups(rows, module, moduleRecords, query, collapsedGroups)
+                    appendDayGroups(rows, module, moduleRecords, query, groupOverrides)
                 }
             }
         return rows
@@ -125,15 +147,16 @@ internal object DebugCallHistoryGrouping {
         module: String,
         moduleRecords: List<DebugCallRecord>,
         query: String,
-        collapsedGroups: Set<String>
+        groupOverrides: Map<String, Boolean>
     ) {
         val days = LinkedHashMap<String, MutableList<DebugCallRecord>>()
         moduleRecords.forEach { record ->
             days.getOrPut(dayOf(record)) { ArrayList() }.add(record)
         }
-        days.entries.sortedByDescending { it.key }.forEach { (day, dayRecords) ->
+        // 日期倒序，第一条即最近一天：默认只展开最近一天，较早的折叠
+        days.entries.sortedByDescending { it.key }.forEachIndexed { index, (day, dayRecords) ->
             val dayExpanded = query.isNotBlank() ||
-                "day:$module:$day" !in collapsedGroups
+                (groupOverrides["day:$module:$day"] ?: (index == 0))
             rows += DebugCallHistoryRow.Group(
                 DebugCallHistoryRow.GroupLevel.DAY,
                 module,

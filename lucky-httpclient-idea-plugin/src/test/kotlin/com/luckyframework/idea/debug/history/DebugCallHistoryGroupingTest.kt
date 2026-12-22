@@ -24,7 +24,7 @@ class DebugCallHistoryGroupingTest {
             record(1, "module-a")
         )
 
-        val rows = DebugCallHistoryGrouping.rows(records, "", emptySet())
+        val rows = DebugCallHistoryGrouping.rows(records, "", emptyMap())
         val modules = rows.filterIsInstance<DebugCallHistoryRow.Group>()
             .filter { it.level == DebugCallHistoryRow.GroupLevel.MODULE }
         val days = rows.filterIsInstance<DebugCallHistoryRow.Group>()
@@ -43,7 +43,7 @@ class DebugCallHistoryGroupingTest {
         val rows = DebugCallHistoryGrouping.rows(
             listOf(record(2, "module-a"), record(1, "module-b")),
             "",
-            setOf("module:module-a")
+            mapOf("module:module-a" to false)
         )
 
         assertEquals(
@@ -62,7 +62,7 @@ class DebugCallHistoryGroupingTest {
         val rows = DebugCallHistoryGrouping.rows(
             listOf(record(2, "module-a"), record(1, "module-b")),
             "",
-            setOf("day:module-a:1970-01-01")
+            mapOf("day:module-a:1970-01-01" to false)
         )
 
         assertEquals(
@@ -82,11 +82,43 @@ class DebugCallHistoryGroupingTest {
         val rows = DebugCallHistoryGrouping.rows(
             listOf(record(2, "module-a"), record(1, "module-b")),
             "query",
-            setOf("module:module-a", "day:module-b:1970-01-01")
+            mapOf("module:module-a" to false, "day:module-b:1970-01-01" to false)
         )
 
         assertTrue(rows.filterIsInstance<DebugCallHistoryRow.Group>().all { it.expanded })
         assertEquals(2, rows.filterIsInstance<DebugCallHistoryRow.Call>().size)
+    }
+
+    @Test
+    fun `by default only the newest day of each module is expanded`() {
+        val dayOne = 1_700_000_000_000L
+        val dayTwo = dayOne + 86_400_000L
+        val rows = DebugCallHistoryGrouping.rows(
+            listOf(
+                record(3, "module-a", dayTwo),
+                record(2, "module-a", dayOne),
+                record(1, "module-b", dayOne)
+            ),
+            "",
+            emptyMap()
+        )
+        val moduleADays = rows.filterIsInstance<DebugCallHistoryRow.Group>()
+            .filter { it.level == DebugCallHistoryRow.GroupLevel.DAY && it.moduleName == "module-a" }
+            .associate { it.day!! to it.expanded }
+
+        // 最近一天展开、较早一天默认折叠
+        assertEquals(
+            mapOf(
+                DebugCallHistoryGrouping.dayOf(record(3, "module-a", dayTwo)) to true,
+                DebugCallHistoryGrouping.dayOf(record(2, "module-a", dayOne)) to false
+            ),
+            moduleADays
+        )
+        // 折叠的较早天不展示其记录，只保留最近天与另一模块的记录
+        assertEquals(
+            listOf(3L, 1L),
+            rows.filterIsInstance<DebugCallHistoryRow.Call>().map { it.record.id }
+        )
     }
 
     @Test
@@ -116,7 +148,7 @@ class DebugCallHistoryGroupingTest {
 
     @Test
     fun `blank module name uses placeholder group`() {
-        val rows = DebugCallHistoryGrouping.rows(listOf(record(1, "")), "", emptySet())
+        val rows = DebugCallHistoryGrouping.rows(listOf(record(1, "")), "", emptyMap())
         val module = rows.filterIsInstance<DebugCallHistoryRow.Group>()
             .single { it.level == DebugCallHistoryRow.GroupLevel.MODULE }
 
@@ -156,6 +188,17 @@ class DebugCallHistoryGroupingTest {
             listOf(2L),
             DebugCallHistoryGrouping.recordsIn(dayGroup, records).map { it.id }
         )
+    }
+
+    @Test
+    fun `relative day label marks today and yesterday`() {
+        val today = java.time.LocalDate.of(2026, 12, 22)
+        assertEquals("Today", DebugCallHistoryGrouping.relativeDayLabel("2026-12-22", today))
+        assertEquals("Yesterday", DebugCallHistoryGrouping.relativeDayLabel("2026-12-21", today))
+        assertNull(DebugCallHistoryGrouping.relativeDayLabel("2026-12-20", today))
+        // 未来天与非法日期都不标记
+        assertNull(DebugCallHistoryGrouping.relativeDayLabel("2026-12-23", today))
+        assertNull(DebugCallHistoryGrouping.relativeDayLabel("not-a-day", today))
     }
 
     private fun signatures(rows: List<DebugCallHistoryRow>): List<String> = rows.map { row ->

@@ -26,12 +26,21 @@ object DebugResultScript {
             ?: "java.lang.Object"
         val rendered = DebugCodeArguments.renderType(resultType)
         return buildString {
-            append("// Return the value Result should display; result is the raw method return value (null for void).\n")
             val imports = (rendered.imports + DebugCodeArguments.COMPONENT_IMPORT).sorted()
             imports.forEach { append("import ").append(it).append(";\n") }
             append('\n')
             append("@Component\n")
             append("public class ").append(CLASS_NAME).append(" {\n")
+            append("    /**\n")
+            append("     * Transform the raw method return value into what the Result tab shows.\n")
+            append("     *\n")
+            append("     * Runs in the launcher after the method returns; ").append(rendered.text)
+            append(" result\n")
+            append("     * is the raw return value (null for void methods). The value returned\n")
+            append("     * here is the value the Result tab displays. Keep @Component, the class\n")
+            append("     * name and this handle(result) signature; @Autowired / @Value fields\n")
+            append("     * are injected from the running Spring context.\n")
+            append("     */\n")
             append("    public Object handle(").append(rendered.text)
                 .append(" result) throws Throwable {\n")
             append("        return result;\n")

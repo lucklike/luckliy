@@ -84,8 +84,8 @@ class LuckyNavigatorContainerActionsTest {
             listOf(
                 ContainerAction.STOP,
                 ContainerAction.RESTART,
-                ContainerAction.LOG,
-                ContainerAction.START_DEBUG
+                ContainerAction.START_DEBUG,
+                ContainerAction.LOG
             ),
             containerContextMenuActions(State.READY, debugActive = false)
         )

@@ -2352,13 +2352,7 @@ class LuckyNavigatorPanel(
             return true
         }
         val group = DefaultActionGroup()
-        actions.forEachIndexed { index, action ->
-            // 日志与调试各自成组：在其前加分隔线；首个菜单项前不留分隔线
-            if (index > 0 &&
-                (action == ContainerAction.LOG || action == ContainerAction.START_DEBUG)
-            ) {
-                group.add(Separator.getInstance())
-            }
+        actions.forEach { action ->
             group.add(
                 platformAction(action.tooltip, iconOf(action)) {
                     performContainerModuleAction(moduleName, action)
@@ -4377,15 +4371,10 @@ class LuckyNavigatorPanel(
     // ---------------------------------------------------------------------------------------------
 
     /** 项目行图标：已连接调试会话时整个文件夹图标换成 Debug 小虫子，否则为文件夹 + 右下角容器状态方块。 */
-    private fun moduleNodeIcon(moduleName: String): Icon {
-        if (containerDebugOf(moduleName)) {
-            return AllIcons.Actions.StartDebugger
-        }
-        val state = containerStateForIcon(moduleName)
-        val breathing = state == DebugContainerService.State.STARTING ||
-            state == DebugContainerService.State.RESTARTING
-        return StatusBadgeIcon(AllIcons.Nodes.Folder, containerBadgeColor(state), breathing)
-    }
+    private fun moduleNodeIcon(moduleName: String): Icon = containerModuleIcon(
+        containerStateForIcon(moduleName),
+        containerDebugOf(moduleName)
+    )
 
     /** 图标渲染用的轻量状态查询：只读 volatile 字段，避免每帧复制容器日志。 */
     private fun containerStateForIcon(moduleName: String): DebugContainerService.State? =
@@ -4827,7 +4816,7 @@ private object EmptyTabActionIcon : Icon {
  * 形状与位置对齐平台 Module 图标：6×6 圆角方块（圆角半径 1.5），
  * 描边色表达容器状态，填充用图标底色；启动中按呼吸节奏改变描边透明度。
  */
-private class StatusBadgeIcon(
+internal class StatusBadgeIcon(
     private val base: Icon,
     private val badgeColor: Color,
     private val breathing: Boolean

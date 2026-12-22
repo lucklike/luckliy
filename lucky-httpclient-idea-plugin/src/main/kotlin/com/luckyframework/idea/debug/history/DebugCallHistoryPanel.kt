@@ -12,6 +12,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
@@ -20,9 +21,9 @@ import com.intellij.ui.render.RenderingUtil
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
-import com.luckyframework.idea.debug.DebugElapsedFormat
+import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.invoke.DebugTarget
-import com.luckyframework.idea.debug.ui.DividerGripSplitter
+import com.luckyframework.idea.navigator.containerModuleIcon
 import com.luckyframework.idea.ui.LoadingHintLabel
 import com.luckyframework.idea.ui.TieredSearchField
 import java.awt.BorderLayout
@@ -91,8 +92,8 @@ class DebugCallHistoryPanel(
     /** 当前过滤并按模块分组后的行；表格行号与该列表一一对应。 */
     private val visibleRows = ArrayList<DebugCallHistoryRow>()
 
-    /** 已手动折叠的分组 key（module:xxx / day:xxx:yyyy-MM-dd）；搜索期间强制展开。 */
-    private val collapsedGroups = HashSet<String>()
+    /** 用户手动切换过的分组显式展开状态（key -> 是否展开）；未记录的分组用默认策略。 */
+    private val groupOverrides = HashMap<String, Boolean>()
 
     /** 是否跟随最新记录：用户手动选择一行后停止跟随，重新进入本页时恢复。 */
     private var followNewest = true
@@ -174,22 +175,8 @@ class DebugCallHistoryPanel(
                     append("\nRight-click to delete")
                 }
 
-                is DebugCallHistoryRow.Call -> buildString {
-                    append(item.record.displayName).append('\n')
-                    append(DebugCallHistorySearch.formatTimestamp(item.record.timestampMillis))
-                        .append(" · ")
-                    append(item.record.status).append(" · ")
-                    append(DebugElapsedFormat.format(item.record.elapsedMs))
-                    // 调用前触发过容器启动或准备阶段明显时补充耗时构成，
-                    // 避免把“等容器”误读成方法本身慢
-                    DebugCallHistorySearch.durationTooltip(item.record)
-                        ?.let { append('\n').append(it) }
-                    // tooltip 显示完整地址，列表列宽不足时也能确认请求目标
-                    item.record.fullRequestUrl.takeIf { it.isNotBlank() }
-                        ?.let { append('\n').append(it) }
-                    item.record.tag?.takeIf { it.text.isNotBlank() }
-                        ?.let { append("\nTag: ").append(it.text) }
-                }
+                // 悬停只显示完整类名#方法名，其余信息在详情弹窗里看
+                is DebugCallHistoryRow.Call -> item.record.displayName
 
                 null -> null
             }
@@ -207,7 +194,8 @@ class DebugCallHistoryPanel(
         // 多选用于对比：两条走原生左右 diff，三条及以上并排对比
         setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
         autoResizeMode = JTable.AUTO_RESIZE_ALL_COLUMNS
-        tableHeader.reorderingAllowed = false
+        // 去掉列标题行（Time/Method/Status/Duration）：分组结构本身已表达层次
+        tableHeader = null
         // 平台悬停会一并覆盖分组标题底色；改由渲染器按记录行自行绘制
         putClientProperty(RenderingUtil.PAINT_HOVERED_BACKGROUND, false)
         ToolTipManager.sharedInstance().registerComponent(this)
@@ -243,6 +231,9 @@ class DebugCallHistoryPanel(
             followNewest = false
             updateDetail()
         }
+        // 滚动浏览即离开了最新记录：停止跟随，否则新记录到达时视图
+        // 会被拉回顶部，表现为鼠标滚轮翻页失效
+        addMouseWheelListener { followNewest = false }
         addMouseListener(object : MouseAdapter() {
             override fun mousePressed(event: MouseEvent) {
                 if (SwingUtilities.isRightMouseButton(event)) {
@@ -276,6 +267,13 @@ class DebugCallHistoryPanel(
             "lucky.history.delete",
             object : AbstractAction() {
                 override fun actionPerformed(event: java.awt.event.ActionEvent) = deleteSelectedRow()
+            }
+        )
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "lucky.history.detail")
+        actionMap.put(
+            "lucky.history.detail",
+            object : AbstractAction() {
+                override fun actionPerformed(event: java.awt.event.ActionEvent) = openDetailDialog()
             }
         )
     }
@@ -332,6 +330,20 @@ class DebugCallHistoryPanel(
         addActionListener { clearAllHistory() }
     }
 
+    /** 弹窗查看按钮：把选中记录的详情/对比在独立窗口打开（替代原页面下方预览区）。 */
+    private val viewDetailButton = JButton(AllIcons.Actions.Preview).apply {
+        toolTipText = "View the selected call(s) in a window"
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = JBUI.insets(0)
+        border = JBUI.Borders.empty()
+        preferredSize = JBUI.size(22, 22)
+        isEnabled = false
+        addActionListener { openDetailDialog() }
+    }
+
     /** 方法过滤胶囊：从调试标签右键进入时贴在搜索框内，作为前置组件展示。 */
     private val methodChip = MethodFilterChip(::clearMethodFilter)
 
@@ -350,6 +362,7 @@ class DebugCallHistoryPanel(
         add(
             JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(6), 0)).apply {
                 isOpaque = false
+                add(viewDetailButton)
                 add(clearButton)
             },
             BorderLayout.EAST
@@ -362,7 +375,7 @@ class DebugCallHistoryPanel(
     /** 多选对比：两条用平台原生 diff，三条及以上并排展示。 */
     private val comparePanel = DebugCallHistoryComparePanel(project, this)
 
-    /** 详情卡片：单条记录用 [detailPanel]，多选切换为 [comparePanel]。 */
+    /** 详情卡片：单条用 [detailPanel]、多选切 [comparePanel]；作为弹窗内容承载，不再常驻页面下方。 */
     private val detailCards = JPanel(CardLayout()).apply {
         add(detailPanel.component, DETAIL_CARD)
         add(comparePanel.component, COMPARE_CARD)
@@ -371,12 +384,8 @@ class DebugCallHistoryPanel(
     /** 当前展示的详情卡片；只在卡片真正切换时重新布局。 */
     private var currentDetailCard = DETAIL_CARD
 
-    /** 上方记录列表、下方详情/对比，分隔条可拖动，交界处中央显示抓手。 */
-    private val splitter = DividerGripSplitter(true, DEFAULT_LIST_PROPORTION).apply {
-        firstComponent = listCards
-        secondComponent = detailCards
-        border = JBUI.Borders.empty()
-    }
+    /** 详情/对比弹窗：非模态，同一时刻只保留一个，列表换选时窗口内容实时跟随。 */
+    private var detailDialog: DialogWrapper? = null
 
     /** 加载提示条：打开调试页等后台解析期间显示在工具栏下方。 */
     private val loadingHint = LoadingHintLabel().apply {
@@ -385,7 +394,7 @@ class DebugCallHistoryPanel(
         isVisible = false
     }
 
-    /** 工具窗口内容组件。 */
+    /** 工具窗口内容组件：列表占满整页，详情/对比改为点击按钮后弹窗展示。 */
     val component: JComponent = JPanel(BorderLayout()).apply {
         add(
             JPanel(BorderLayout()).apply {
@@ -395,7 +404,7 @@ class DebugCallHistoryPanel(
             },
             BorderLayout.NORTH
         )
-        add(splitter, BorderLayout.CENTER)
+        add(listCards, BorderLayout.CENTER)
     }
 
     /**
@@ -525,6 +534,9 @@ class DebugCallHistoryPanel(
 
     /** 对比视图的代码页标题（Args / Result / Script）。 */
     internal fun compareTabTitlesForTest(): List<String> = comparePanel.tabTitlesForTest()
+
+    /** 对比视图各页签的图标；供测试验证格式图标已装配。 */
+    internal fun compareTabIconsForTest(): List<Icon?> = comparePanel.tabIconsForTest()
 
     /** 对比视图各代码页每列的差异区间，供测试验证差异高亮的落点。 */
     internal fun compareDiffRangesForTest(tabTitle: String): List<List<IntRange>> =
@@ -696,7 +708,7 @@ class DebugCallHistoryPanel(
         visibleRows += DebugCallHistoryGrouping.rows(
             visibleRecords,
             queries.joinToString(" "),
-            collapsedGroups
+            groupOverrides
         )
         // 重建模型可能让表格自行清除选择；该变化不是用户操作，
         // 必须抑制选中监听器对「跟随最新」标记的修改
@@ -712,7 +724,9 @@ class DebugCallHistoryPanel(
             followNewest && visibleRecords.isNotEmpty() -> selectRecord(visibleRecords.first())
             previousId != null -> {
                 val record = visibleRecords.firstOrNull { it.id == previousId }
-                if (record != null) selectRecord(record) else clearSelection()
+                // 刷新后恢复选中不抢占滚动位置：用户可能已滚轮浏览到别处，
+                // 每次刷新都拉回选中行会表现为滚轮翻页失效
+                if (record != null) selectRecord(record, scrollIntoView = false) else clearSelection()
             }
 
             else -> clearSelection()
@@ -720,11 +734,11 @@ class DebugCallHistoryPanel(
     }
 
     /** 选中指定记录对应的行；记录因分组折叠不可见时清除选择。 */
-    private fun selectRecord(record: DebugCallRecord) {
+    private fun selectRecord(record: DebugCallRecord, scrollIntoView: Boolean = true) {
         val index = visibleRows.indexOfFirst {
             it is DebugCallHistoryRow.Call && it.record.id == record.id
         }
-        if (index >= 0) selectRow(index) else clearSelection()
+        if (index >= 0) selectRow(index, scrollIntoView) else clearSelection()
     }
 
     /** 鼠标移动时更新悬停行；只有记录行响应，分组标题保持分组底色。 */
@@ -754,9 +768,11 @@ class DebugCallHistoryPanel(
         if (searchField.queries.isNotEmpty()) {
             return
         }
-        if (!collapsedGroups.remove(key)) {
-            collapsedGroups.add(key)
-        }
+        // 以当前展开态为基准取反写入覆盖；默认策略（模块展开、日期只展开最近一天）
+        // 不依赖集合成员，无法用增删来切换
+        val currentExpanded = visibleRows.filterIsInstance<DebugCallHistoryRow.Group>()
+            .firstOrNull { it.key == key }?.expanded ?: true
+        groupOverrides[key] = !currentExpanded
         // 点击标题不是「选中某条调用」，阻止刷新后自动跳到最新记录
         followNewest = false
         refreshFromService()
@@ -790,6 +806,13 @@ class DebugCallHistoryPanel(
         val group = DefaultActionGroup()
         when (item) {
             is DebugCallHistoryRow.Call -> {
+                // 弹窗查看当前选中记录（多选则为对比）；与工具栏按钮、回车等价
+                group.add(
+                    historyAction(
+                        if (selectedCalls.size > 1) "Compare Selected..." else "View Detail...",
+                        AllIcons.Actions.Preview
+                    ) { openDetailDialog() }
+                )
                 // 已有标记时菜单变为编辑入口；标记的清除在对话框内完成
                 val tagLabel = if (item.record.tag == null) "Add Tag..." else "Edit Tag..."
                 group.add(historyAction(tagLabel, AllIcons.Nodes.Tag) { editTag(item.record) })
@@ -944,11 +967,13 @@ class DebugCallHistoryPanel(
         refreshFromService()
     }
 
-    private fun selectRow(index: Int) {
+    private fun selectRow(index: Int, scrollIntoView: Boolean = true) {
         updatingSelection = true
         try {
             table.setRowSelectionInterval(index, index)
-            table.scrollRectToVisible(table.getCellRect(index, 0, true))
+            if (scrollIntoView) {
+                table.scrollRectToVisible(table.getCellRect(index, 0, true))
+            }
         } finally {
             updatingSelection = false
         }
@@ -1007,6 +1032,51 @@ class DebugCallHistoryPanel(
             detailPanel.show(records.firstOrNull())
             showDetailCard(DETAIL_CARD)
         }
+        viewDetailButton.isEnabled = records.isNotEmpty()
+    }
+
+    /**
+     * 在独立窗口展示选中记录的详情（单条）或对比（多条）。
+     *
+     * 取代原先页面下方的预览区：详情/对比组件常驻本面板，弹窗只是临时承载体，
+     * 关闭弹窗不销毁这些组件；非模态打开时，列表里换选一行，窗口内容实时跟随。
+     */
+    private fun openDetailDialog() {
+        if (disposed) {
+            return
+        }
+        val records = selectedRecords()
+        if (records.isEmpty()) {
+            return
+        }
+        // 先把内容准备好（含单条/对比卡片切换），再交给弹窗承载
+        updateDetail()
+        if (detailDialog != null) {
+            // 已有窗口打开：内容已随 updateDetail 刷新，不重复弹
+            return
+        }
+        val dialog = object : DialogWrapper(project, true) {
+            init {
+                title = if (records.size > 1) "Compare ${records.size} Calls" else "Call Detail"
+                setOKButtonText("Close")
+                isModal = false
+                init()
+            }
+
+            override fun createCenterPanel(): JComponent {
+                detailCards.preferredSize = Dimension(JBUI.scale(920), JBUI.scale(660))
+                return detailCards
+            }
+
+            override fun getDimensionServiceKey(): String = "LuckyDebug.HistoryDetailDialog"
+
+            override fun dispose() {
+                detailDialog = null
+                super.dispose()
+            }
+        }
+        detailDialog = dialog
+        dialog.show()
     }
 
     /** 当前选中的记录，按列表顺序（最新在前）；分组标题行不计入。 */
@@ -1114,6 +1184,9 @@ class DebugCallHistoryPanel(
             val chipFont = titleFont.deriveFont((titleFont.size2D - 1f).coerceAtLeast(6f))
             val fm = g2.getFontMetrics(titleFont)
             val chipFm = g2.getFontMetrics(chipFont)
+            // 模块名再大一号，与日期分组胶囊文字的视觉分量对齐
+            val moduleFont = titleFont.deriveFont(titleFont.size2D + 1f)
+            val moduleFm = g2.getFontMetrics(moduleFont)
             val pillGap = JBUI.scale(6)
             val countPadding = JBUI.scale(5)
             val rightPadding = JBUI.scale(8)
@@ -1132,6 +1205,17 @@ class DebugCallHistoryPanel(
                 val prefix = if (group.expanded) "▾ " else "▸ "
                 g2.drawString(prefix, x, baseline)
                 x += fm.stringWidth(prefix)
+                // 模块分组行复用导航树的项目图标，同样反映容器运行状态
+                if (group.level == DebugCallHistoryRow.GroupLevel.MODULE) {
+                    val moduleIcon = moduleGroupIcon(group.moduleName)
+                    moduleIcon.paintIcon(
+                        table,
+                        g2,
+                        x,
+                        rect.y + (rect.height - moduleIcon.iconHeight) / 2
+                    )
+                    x += moduleIcon.iconWidth + JBUI.scale(5)
+                }
                 val day = group.day
                 if (group.level == DebugCallHistoryRow.GroupLevel.DAY && day != null) {
                     val weekdayIndex = DebugCallHistoryGrouping.weekdayIndex(day)
@@ -1149,20 +1233,40 @@ class DebugCallHistoryPanel(
                             DebugCallTagColors.foregroundFor(background)
                         ) + pillGap
                     }
-                    drawGroupPill(
-                        g2,
-                        day,
-                        x,
-                        rect,
-                        chipFont,
-                        chipFm,
-                        GROUP_PILL_BACKGROUND,
-                        labelColor
-                    )
+                    // 今天/昨天：紧跟星期胶囊之后的固定色胶囊，与日期、星期胶囊同尺寸
+                    val relativeLabel = DebugCallHistoryGrouping.relativeDayLabel(day)
+                    if (relativeLabel != null) {
+                        val background = if (relativeLabel == "Today") TODAY_CHIP else YESTERDAY_CHIP
+                        x += drawGroupPill(
+                            g2,
+                            relativeLabel,
+                            x,
+                            rect,
+                            chipFont,
+                            chipFm,
+                            background,
+                            DebugCallTagColors.foregroundFor(background)
+                        ) + pillGap
+                    }
+                    // 已有 Today/Yesterday 胶囊时不再重复显示日期
+                    if (relativeLabel == null) {
+                        drawGroupPill(
+                            g2,
+                            day,
+                            x,
+                            rect,
+                            chipFont,
+                            chipFm,
+                            GROUP_PILL_BACKGROUND,
+                            labelColor
+                        )
+                    }
                 } else {
-                    g2.font = titleFont
+                    g2.font = moduleFont
                     g2.color = labelColor
-                    g2.drawString(group.moduleName, x, baseline)
+                    val moduleBaseline =
+                        rect.y + (rect.height - moduleFm.height) / 2 + moduleFm.ascent
+                    g2.drawString(group.moduleName, x, moduleBaseline)
                 }
                 // 数量不加括号，改为灰色小胶囊并固定贴右对齐
                 val countText = group.count.toString()
@@ -1182,6 +1286,14 @@ class DebugCallHistoryPanel(
         } finally {
             g2.dispose()
         }
+    }
+
+    /** 模块分组行的项目图标：查询容器服务当前状态，与导航树同款角标表现。 */
+    private fun moduleGroupIcon(moduleName: String): Icon {
+        val status = runCatching { DebugContainerService.getInstance(project).statuses() }
+            .getOrNull()
+            ?.firstOrNull { it.moduleName == moduleName }
+        return containerModuleIcon(status?.state, status?.debugActive == true)
     }
 
     /** 时间列：灰色胶囊包裹，比其它列小一号；记录行再缩进一级，视觉上挂在日期分组下。 */
@@ -1386,6 +1498,8 @@ class DebugCallHistoryPanel(
     override fun dispose() {
         disposed = true
         service.removeListener(historyListener)
+        // 面板销毁时只断开引用；已打开的弹窗由平台在项目/IDE 关闭时自行回收
+        detailDialog = null
     }
 
     private companion object {
@@ -1395,9 +1509,6 @@ class DebugCallHistoryPanel(
         /** 详情卡片：单条记录详情与多选对比。 */
         private const val DETAIL_CARD = "detail"
         private const val COMPARE_CARD = "compare"
-
-        /** 列表与详情的默认分割比例：列表略大。 */
-        private const val DEFAULT_LIST_PROPORTION = 0.58f
 
         /** 未标记时让胶囊不占布局宽度。 */
         private val ZERO_SIZE = Dimension(0, 0)
@@ -1413,6 +1524,12 @@ class DebugCallHistoryPanel(
 
         /** 日期与记录数胶囊共用的灰色背景，深浅主题均可读。 */
         private val GROUP_PILL_BACKGROUND = JBColor(Color(0xD9DDE4), Color(0x4C5158))
+
+        /** Today 胶囊固定色：与成功同系的绿色。 */
+        private val TODAY_CHIP = JBColor(Color(0x2C8A46), Color(0x3FA85B))
+
+        /** Yesterday 胶囊固定色：与 Sat 同系的蓝色。 */
+        private val YESTERDAY_CHIP = JBColor(Color(0x2F6FBE), Color(0x4385D6))
 
         /** 周一至周日的星期胶囊底色：每天一个独立色相，深色底保证白字可读。 */
         private val WEEKDAY_CHIP_COLORS = arrayOf(

@@ -23,5 +23,23 @@ import com.intellij.openapi.vfs.VirtualFile
 internal class DebugCodeFileEditorProviderSuppressor : FileEditorProviderSuppressor {
 
     override fun isSuppressed(project: Project, file: VirtualFile, provider: FileEditorProvider): Boolean =
-        DebugCodeDaemonSupport.isCodeArgumentFile(file)
+        DebugCodeDaemonSupport.isCodeArgumentFile(file) && !DebugCodeManualOpens.isAllowed(file)
+}
+
+/**
+ * 用户主动放行、允许在主编辑区打开的调试源码文件集合（按 URL 记录）。
+ *
+ * 调试器命中断点时仍会走 [DebugCodeFileEditorProviderSuppressor] 被抑制；只有用户
+ * 点击工具栏「编辑区编辑」把某个文件登记进来后，这个文件才可在主编辑区打开。
+ * 集合是应用级静态状态，跨项目按 URL 区分（URL 已含项目摘要），互不影响。
+ */
+internal object DebugCodeManualOpens {
+
+    private val allowed = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun allow(file: VirtualFile) {
+        allowed.add(file.url)
+    }
+
+    fun isAllowed(file: VirtualFile): Boolean = allowed.contains(file.url)
 }

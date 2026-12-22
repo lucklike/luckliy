@@ -43,12 +43,20 @@ object DebugCodeArguments {
         val returnType = renderType(parameter.genericTypeName)
         val simpleName = parameter.simpleTypeName
         return buildString {
-            append("// Return the parameter value from create(); the launcher runs this class as a Spring bean.\n")
             val imports = (returnType.imports + COMPONENT_IMPORT).sorted()
             imports.forEach { append("import ").append(it).append(";\n") }
             append('\n')
             append("@Component\n")
             append("public class ").append(className).append(" {\n")
+            append("    /**\n")
+            append("     * Build the argument value handed to the target method.\n")
+            append("     *\n")
+            append("     * The debug launcher compiles this class against your project classpath\n")
+            append("     * and creates it as a Spring bean, so @Autowired / @Value fields are\n")
+            append("     * injected from the running context. Return a ").append(simpleName)
+            append(" instance;\n")
+            append("     * keep the class name, @Component and this create() signature.\n")
+            append("     */\n")
             append("    public ").append(returnType.text).append(" create() throws Throwable {\n")
             val defaultValue = defaultValueOf(parameter.typeName)
             // 引用类型只能由用户构造实例；基本类型给合法字面量，骨架直接可编译

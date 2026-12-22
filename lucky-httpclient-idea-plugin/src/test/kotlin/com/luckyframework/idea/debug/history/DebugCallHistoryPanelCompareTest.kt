@@ -1,16 +1,22 @@
 package com.luckyframework.idea.debug.history
 
+import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.fileTypes.PlainTextFileType
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.luckyframework.idea.debug.invoke.DebugLabelInput
+import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugTarget
+import com.luckyframework.idea.debug.ui.ResultTabIcon
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 
 /**
@@ -309,6 +315,69 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
         service.clear()
         (1..count).forEach { service.record(record(it.toLong())) }
     }
+
+    /** Label 模式对比：Args 按参数拆成独立标签页，不再整段拼在一页。 */
+    fun testLabelModeComparisonSplitsArgsIntoPerParameterTabs() {
+        val service = DebugCallHistoryService.getInstance(project)
+        service.clear()
+        service.record(labelRecord(1))
+        service.record(labelRecord(2))
+
+        try {
+            ApplicationManager.getApplication().invokeAndWait {
+                panel = DebugCallHistoryPanel(project) {}
+                // 行结构：module / day / call:2 / call:1
+                panel.selectRowsForTest(listOf(2, 3))
+
+                assertTrue(panel.compareUsesNativeDiffForTest())
+                // 页签为每个参数一页 + Result，没有单页 Args
+                assertEquals(listOf("request", "handler", "Result"), panel.compareTabTitlesForTest())
+                // 页签图标：参数页跟随传参方式，Result 页复用调试页自绘图标
+                val icons = panel.compareTabIconsForTest()
+                assertEquals(3, icons.size)
+                assertEquals(JavaFileType.INSTANCE.icon, icons[0])
+                assertEquals(PlainTextFileType.INSTANCE.icon, icons[1])
+                assertSame(ResultTabIcon, icons[2])
+                // 参数页内左右两侧只含各自参数的原始输入（列表最新在前）
+                assertEquals(
+                    "class Arg2 { }" to "class Arg1 { }",
+                    panel.compareNativeDiffTextsForTest("request")
+                )
+                assertEquals(
+                    "handler-2" to "handler-1",
+                    panel.compareNativeDiffTextsForTest("handler")
+                )
+            }
+        } finally {
+            disposePanel()
+        }
+    }
+
+    private fun labelRecord(id: Long): DebugCallRecord = DebugCallRecord(
+        id = id,
+        timestampMillis = id,
+        moduleName = "module-a",
+        className = "demo.Api",
+        methodName = "chat",
+        parameterTypes = listOf("java.lang.Object", "java.lang.String"),
+        parameterNames = listOf("request", "handler"),
+        httpMethod = null,
+        requestPath = null,
+        argumentMode = DebugCallArgumentMode.LABEL,
+        labelArguments = listOf(
+            DebugLabelInput(0, DebugLabelMode.JAVA, "class Arg$id { }"),
+            DebugLabelInput(1, DebugLabelMode.SIMPLE, "handler-$id")
+        ),
+        argumentsText = "request (java.lang.Object) [JAVA]\nhandler (java.lang.String) [SIMPLE]",
+        scriptSource = null,
+        success = true,
+        status = "SUCCESS",
+        elapsedMs = 1,
+        returnType = null,
+        resultKind = null,
+        resultText = "",
+        truncated = false
+    )
 
     private fun disposePanel() {
         ApplicationManager.getApplication().invokeAndWait {
