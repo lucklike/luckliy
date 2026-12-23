@@ -8,6 +8,9 @@ import com.intellij.testFramework.TestActionEvent
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.luckyframework.idea.debug.invoke.DebugLabelInput
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
+import com.luckyframework.idea.debug.ui.ArgsTabIcon
+import com.luckyframework.idea.debug.ui.ResultTabIcon
+import com.luckyframework.idea.debug.ui.ScriptTabIcon
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -29,6 +32,11 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
             assertEquals(
                 listOf("Args", "Script", "Result"),
                 panel.tabTitlesForTest()
+            )
+            // 页签图标：Args/Script/Result 均复用调试页自绘图标
+            assertEquals(
+                listOf(ArgsTabIcon, ScriptTabIcon, ResultTabIcon),
+                panel.tabIconsForTest()
             )
             assertTrue(panel.editorTextForTest("Args")!!.contains("\"id\""))
             assertTrue(panel.editorTextForTest("Result")!!.contains("\"data\""))
@@ -80,6 +88,8 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
             // 每个方法参数一枚胶囊，参数名而不是平铺的代码块
             assertEquals(listOf("request", "handler"), panel.argumentTabTitlesForTest())
             assertTrue(panel.argumentTabBarVisibleForTest())
+            // Label 模式与调试页一致：Args 页签仍用自绘图标，模式图标在参数胶囊上
+            assertEquals(ArgsTabIcon, panel.tabIconsForTest().first())
             // 默认展示第一个参数：JSON 值 + 简单类型名提示
             assertEquals("JSON", panel.fileTypeNameForTest("Args"))
             assertTrue(panel.editorTextForTest("Args")!!.contains("\"id\""))

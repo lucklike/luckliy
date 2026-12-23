@@ -6148,7 +6148,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         httpMethod: String? = null,
         baseUrl: String? = null,
         requestPath: String? = null,
-        showTitleRow: Boolean = true
+        showTitleRow: Boolean = true,
+        restoredLayout: DebugSessionStore.PersistedDebugTab? = null
     ): DebugNavigatorPanel {
         val module = ModuleManager.getInstance(project).modules.first()
         val target = DebugTarget(
@@ -6166,7 +6167,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             project,
             target,
             siblings = listOf(target) + siblings,
-            showTitleRow = showTitleRow
+            showTitleRow = showTitleRow,
+            restoredLayout = restoredLayout
         )
     }
 
@@ -7946,4 +7948,149 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
      * 日志断言只比较逻辑行，避免平台差异导致误报。
      */
     private fun String.normalizedNewlines(): String = replace("\r\n", "\n")
+
+    // ---------- 分屏布局持久化 ----------
+
+    /** 测试辅助：构造叶子窗格快照（orientation 为 null）。 */
+    private fun persistedLeafOf(pages: List<Int>, active: Int): DebugSessionStore.PersistedSplitPane =
+        DebugSessionStore.PersistedSplitPane().apply {
+            this.pages = pages.toMutableList()
+            activePage = active
+        }
+
+    /** 测试辅助：构造分屏分支快照。 */
+    private fun persistedBranchOf(
+        orientation: String,
+        first: DebugSessionStore.PersistedSplitPane,
+        second: DebugSessionStore.PersistedSplitPane,
+        ratio: Float = 0.5f
+    ): DebugSessionStore.PersistedSplitPane = DebugSessionStore.PersistedSplitPane().apply {
+        this.orientation = orientation
+        this.ratio = ratio
+        this.first = first
+        this.second = second
+    }
+
+    fun `test split layout snapshot captures panes opened pages and selection`() {
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        )
+        try {
+            panel.clickResultTabForTest(DebugResultTabs.RESULT)
+            panel.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            panel.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            splitResultWithScriptOnRight(panel)
+            assertTrue(panel.resultSplitActiveForTest())
+
+            val snapshot = panel.debugLayoutSnapshot()
+            assertTrue(snapshot.unifiedMode)
+            assertEquals(listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT), snapshot.openedPages)
+            assertEquals(DebugResultTabs.SCRIPT, snapshot.selectedPage)
+            val layout = requireNotNull(snapshot.layout) { "split panes must serialize a layout tree" }
+            assertEquals(ResultSplitOrientation.LEFT_RIGHT.name, layout.orientation)
+            assertTrue(layout.ratio > 0f && layout.ratio < 1f)
+            // 右窗格：被拖出的 Script 单独成组；左窗格：Args 编辑页与 Result 仍在原组
+            assertEquals(listOf(DebugResultTabs.SCRIPT), layout.second?.pages)
+            assertEquals(DebugResultTabs.SCRIPT, layout.second?.activePage)
+            assertEquals(listOf(DebugResultTabs.RESULT), layout.first?.pages?.filter { it in 0..2 })
+            assertEquals(DebugResultTabs.RESULT, layout.first?.activePage)
+            assertTrue(layout.first?.pages?.contains(panel.argsEditorPageIdForTest()) == true)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test restored layout rebuilds unified split on new panel`() {
+        val token = parameter("token", "java.lang.String", DebugParameterKind.STRING)
+        val source = panel(token)
+        try {
+            source.clickResultTabForTest(DebugResultTabs.RESULT)
+            source.clickResultTabForTest(DebugResultTabs.SCRIPT)
+            source.clickResultHeaderTabForTest(DebugResultTabs.RESULT)
+            splitResultWithScriptOnRight(source)
+            val snapshot = source.debugLayoutSnapshot()
+
+            val restored = panel(token, restoredLayout = snapshot)
+            try {
+                layoutPanel(restored)
+                assertTrue(restored.resultSplitActiveForTest())
+                assertEquals(source.unifiedPaneGroupsForTest(), restored.unifiedPaneGroupsForTest())
+                assertEquals(snapshot.selectedPage, restored.unifiedSelectedPageForTest())
+                // 与源面板同样的左右分屏 chrome：Args 行让位给窗格内便签栏
+                assertEquals(source.argsHeaderVisibleForTest(), restored.argsHeaderVisibleForTest())
+                // 已开标签同样恢复：Script 便签可见
+                assertNotNull(restored.headerTabComponentForTest("Script"))
+            } finally {
+                Disposer.dispose(restored)
+            }
+        } finally {
+            Disposer.dispose(source)
+        }
+    }
+
+    fun `test restored layout drops pages that no longer exist`() {
+        // 快照里引用了已不存在的参数页（Label 参数页 1007，当前 Form 模式白名单不含）
+        val snapshot = DebugSessionStore.PersistedDebugTab().apply {
+            unifiedMode = true
+            openedPages = mutableListOf(DebugResultTabs.RESULT, DebugResultTabs.LOGS)
+            selectedPage = DebugResultTabs.LOGS
+            layout = persistedBranchOf(
+                ResultSplitOrientation.LEFT_RIGHT.name,
+                persistedBranchOf(
+                    ResultSplitOrientation.TOP_BOTTOM.name,
+                    persistedLeafOf(listOf(1007), 1007),
+                    persistedLeafOf(listOf(DebugResultTabs.LOGS), DebugResultTabs.LOGS)
+                ),
+                persistedLeafOf(listOf(DebugResultTabs.RESULT), DebugResultTabs.RESULT)
+            )
+        }
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            restoredLayout = snapshot
+        )
+        try {
+            layoutPanel(panel)
+            // 失效叶被剔除后内层坍缩，左右分屏仍保留两块窗格
+            assertTrue(panel.resultSplitActiveForTest())
+            assertEquals(
+                listOf(listOf(DebugResultTabs.LOGS), listOf(DebugResultTabs.RESULT)),
+                panel.resultPaneGroupsForTest()
+            )
+            assertEquals(DebugResultTabs.LOGS, panel.unifiedSelectedPageForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    fun `test restored layout with single pane falls back to classic tabs`() {
+        // 快照只有一叶含全部页：构不出真正分屏，降级回传统单页模式
+        val snapshot = DebugSessionStore.PersistedDebugTab().apply {
+            unifiedMode = true
+            openedPages = mutableListOf(
+                DebugResultTabs.RESULT,
+                DebugResultTabs.SCRIPT,
+                DebugResultTabs.LOGS
+            )
+            selectedPage = DebugResultTabs.SCRIPT
+            layout = persistedLeafOf(
+                listOf(DebugResultTabs.RESULT, DebugResultTabs.SCRIPT, DebugResultTabs.LOGS),
+                DebugResultTabs.SCRIPT
+            )
+        }
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            restoredLayout = snapshot
+        )
+        try {
+            layoutPanel(panel)
+            assertFalse(panel.resultSplitActiveForTest())
+            assertEquals(DebugResultTabs.SCRIPT, panel.resultTabIndexForTest())
+            // 三个已开标签都回到 Args 行，可继续点击切换
+            assertNotNull(panel.headerTabComponentForTest("Logs"))
+            panel.clickResultHeaderTabForTest(DebugResultTabs.LOGS)
+            assertEquals(DebugResultTabs.LOGS, panel.resultTabIndexForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
 }

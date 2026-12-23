@@ -21,6 +21,7 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
+import com.luckyframework.idea.debug.ui.ArgsTabIcon
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
 import com.luckyframework.idea.debug.ui.ResultTabIcon
@@ -157,7 +158,7 @@ internal class DebugCallHistoryComparePanel(
                     second
                 )
             )
-            desired += Triple("Args", formatIcon(argumentsLanguage(first)), wholeArgsDiff.component)
+            desired += Triple("Args", ArgsTabIcon, wholeArgsDiff.component)
         } else {
             specs.forEach { spec ->
                 val (firstText, firstLanguage) = argumentContent(first, spec.index)
@@ -201,7 +202,7 @@ internal class DebugCallHistoryComparePanel(
         val desired = ArrayList<Triple<String, Icon, JComponent>>()
         if (specs.isEmpty()) {
             wholeArgsTab.show(records, DebugCallHistoryDiff.ranges(records.map { it.argumentsText }))
-            desired += Triple("Args", formatIcon(argumentsLanguage(records.first())), wholeArgsTab.component)
+            desired += Triple("Args", ArgsTabIcon, wholeArgsTab.component)
         } else {
             specs.forEach { spec ->
                 val tab = argumentPairOf(spec.index).columns
@@ -295,8 +296,8 @@ internal class DebugCallHistoryComparePanel(
         }
     }
 
-    /** Args/参数页签图标取内容格式对应的文件类型图标，与调试页参数胶囊一致；
-     * Script/Result 页签直接复用调试页的自绘图标。 */
+    /** 参数页签图标取传参方式对应的文件类型图标，与调试页参数胶囊一致；
+     * Args/Script/Result 页签直接复用调试页的自绘图标。 */
     private fun formatIcon(format: DebugTextFormat): Icon =
         DebugCallHistoryCodeEditor.fileTypeOf(format).icon ?: AllIcons.FileTypes.Text
 

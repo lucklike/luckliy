@@ -183,7 +183,11 @@ class DebugNavigatorPanel(
     private val onSwitchTarget: ((DebugTarget) -> Unit)? = null,
     private val onClose: (() -> Unit)? = null,
     /** 嵌入标签页时由标签页头承担标题与关闭，面板内部不再重复一行。 */
-    private val showTitleRow: Boolean = true
+    private val showTitleRow: Boolean = true,
+    /** 会话恢复的布局快照（已开页 + 分屏树）；常规打开为 null。 */
+    private val restoredLayout: DebugSessionStore.PersistedDebugTab? = null,
+    /** 分屏布局变化回调；导航层据此去抖持久化会话。 */
+    private val onLayoutChanged: (() -> Unit)? = null
 ) : Disposable {
 
     /** 标签页标题：只展示方法名，类名与完整签名放在 tooltip。 */
@@ -2338,6 +2342,8 @@ class DebugNavigatorPanel(
      * 末尾追加（或切到）同名标签页，下方内容区切换到对应页面。
      */
     private val tabs = DebugResultTabs(editorFont()) { onResultTabStateChanged() }.apply {
+        // 拖分割条改比例不经 onStateChanged，单独接布局变化回调触发去抖落盘
+        onPaneRatioChanged = { onLayoutChanged?.invoke() }
         addPage("Result", resultPage, "Show the invocation result", ResultTabIcon)
         addPage("Script", scriptPage, "Edit the result script", ScriptTabIcon)
         addPage("Logs", logsPanel, "View container logs", LogsTabIcon)
@@ -3110,6 +3116,8 @@ class DebugNavigatorPanel(
         }, alarmDisposable)
         setBusy(false, "")
         scheduleRefresh()
+        // 会话恢复：在参数模式与标签页都就绪后重建已开页与统一分屏布局
+        restoreDebugLayout(restoredLayout)
     }
 
     /** 标签页与测试使用的根组件。 */
@@ -4238,6 +4246,8 @@ class DebugNavigatorPanel(
         refreshBodyContent()
         refreshArgsTabSelection()
         syncResultHeaderTopGap()
+        // 分屏结构 / 已开页 / 选中页变化都经过这里，通知导航层去抖持久化
+        onLayoutChanged?.invoke()
     }
 
     /** 是否已进入统一分屏分组模式：Args 页面与结果页共享 IDEA 风格分组树。 */
@@ -4320,6 +4330,21 @@ class DebugNavigatorPanel(
         }
     }
 
+    /**
+     * 进入统一分屏模式的面板侧公共处理：切统一模式、隐藏传统 Args 标签行、
+     * 把左侧竖排工具栏收进首个窗格，让下方/右侧窗格占满整行不留白。
+     *
+     * 拖出分屏（[enterUnifiedSplit]）与会话恢复重建分屏共用，保证两条路径
+     * 进入的面板状态完全同构；窗格便签宿主（paneHeadersHost）的显隐交给
+     * 树建立后的状态回调链里 syncArgsTabPlacement 统一决定。
+     */
+    private fun applyUnifiedChrome() {
+        unifiedMode = true
+        labelTabBar.isVisible = false
+        contentRow.remove(tabs.tabStrip)
+        tabs.setFirstPaneSidebar(tabs.tabStrip)
+    }
+
     /** 首次从 Args 行任意标签拖出分屏：把所有当前页面收进统一分组树。 */
     private fun enterUnifiedSplit(
         sourcePage: Int,
@@ -4330,13 +4355,7 @@ class DebugNavigatorPanel(
         if (sourcePage !in orderedIds) return false
         ensureUnifiedArgsPagesForMode()
         val activeId = legacyActivePageId()
-        unifiedMode = true
-        labelTabBar.isVisible = false
-        // 左右分屏时首个窗格便签栏也回到窗格内部，Args 行整行让位（syncArgsTabPlacement 同步）
-        paneHeadersHost.isVisible = tabs.hostsFirstPaneHeaderExternally()
-        // 统一分屏后把左侧竖排工具栏收进首个窗格，让下方/右侧窗格占满整行不留白
-        contentRow.remove(tabs.tabStrip)
-        tabs.setFirstPaneSidebar(tabs.tabStrip)
+        applyUnifiedChrome()
         val remainingIds = orderedIds.filter { it != sourcePage }
         val sourceIndex = orderedIds.indexOf(sourcePage)
         val neighbor = orderedIds.getOrNull(sourceIndex + 1) ?: orderedIds.getOrNull(sourceIndex - 1)
@@ -4346,6 +4365,67 @@ class DebugNavigatorPanel(
             neighbor?.takeIf { it in remainingIds } ?: remainingIds.firstOrNull() ?: orderedIds.first()
         }
         return tabs.startUnifiedSplit(orderedIds, sourcePage, side, targetActive)
+    }
+
+    /**
+     * 当前面板布局的持久化快照；导航层在会话写入时拉取。
+     *
+     * 定位字段与布局字段一起导出，分割比例由 [DebugResultTabs.serializeLayout]
+     * 经 [ResultSplitNode.toPersistedPane] 读取分割器实时值。
+     */
+    internal fun debugLayoutSnapshot(): DebugSessionStore.PersistedDebugTab =
+        DebugSessionStore.PersistedDebugTab().apply {
+            moduleName = target.moduleName
+            className = target.className
+            methodName = target.methodName
+            parameterTypes = target.parameterTypes.toMutableList()
+            unifiedMode = isUnifiedMode()
+            selectedPage = tabs.selectedIndex
+            openedPages = tabs.openedPageIds().toMutableList()
+            layout = tabs.serializeLayout()
+        }
+
+    /**
+     * 会话恢复：按快照重开结果页并重建统一分屏树。
+     *
+     * 必须在 init 末尾（restoreArguments 已确定 argumentMode）调用。
+     * 页 id 白名单过滤掉失效项（删掉的参数、与当前模式不符的 Args 页）；
+     * 净化后凑不出真正分屏（少于两块窗格）时放弃统一模式，只保留已开标签
+     * 与选中页，与从未分屏的传统布局一致。
+     */
+    private fun restoreDebugLayout(snapshot: DebugSessionStore.PersistedDebugTab?) {
+        if (disposed || snapshot == null) {
+            return
+        }
+        val validPages = validPageIdsForRestore()
+        tabs.restoreOpenedPages(snapshot.openedPages.filter { it in validPages })
+        val root = snapshot.layout?.toSplitNodeOrNull(validPages)
+            ?.takeIf { it.leaves().size >= 2 }
+        if (root != null) {
+            // 与 enterUnifiedSplit 同序：先注册 Args 额外页，再收工具栏，最后建树
+            ensureUnifiedArgsPagesForMode()
+            applyUnifiedChrome()
+            tabs.restoreUnifiedLayout(root, snapshot.selectedPage.takeIf { it >= 0 })
+            return
+        }
+        // 降级路径：选中原是某已打开的结果页时切到它，否则打开第一个已开页
+        val restorePage = snapshot.selectedPage
+            .takeIf { it in 0..2 && it in snapshot.openedPages }
+            ?: snapshot.openedPages.firstOrNull { it in 0..2 }
+        if (restorePage != null) {
+            tabs.open(restorePage)
+        }
+    }
+
+    /** 恢复时可用的页 id 白名单：三个结果页 + 当前参数模式的 Args 页。 */
+    private fun validPageIdsForRestore(): Set<Int> = buildSet {
+        add(DebugResultTabs.RESULT)
+        add(DebugResultTabs.SCRIPT)
+        add(DebugResultTabs.LOGS)
+        when (argumentMode) {
+            ArgumentMode.FORM, ArgumentMode.JSON -> add(ARGS_EDITOR_PAGE_ID)
+            ArgumentMode.LABEL -> target.parameters.forEach { add(argsParamPageId(it.index)) }
+        }
     }
 
     /** 参数模式切换后把统一分组树里的 Args 页面替换为新模式的页面集合。 */
@@ -7223,9 +7303,9 @@ private class ArgsTab(
  * Args 便签图标：圆角方框内放一个向右箭头，表示方法调用的入参传递。
  *
  * 矢量绘制不依赖位图，HiDPI 下同样清晰；方框用中性灰、箭头用 Label 模式蓝，
- * 与左侧入口条的模式图标配色一致。
+ * 与左侧入口条的模式图标配色一致。历史详情与对比页签同样复用。
  */
-private object ArgsTabIcon : Icon {
+internal object ArgsTabIcon : Icon {
     private val FRAME = JBColor(Color(0x6C707E), Color(0xCED0D6))
     private val ARROW = JBColor(Color(0x3574F0), Color(0x548AF7))
 

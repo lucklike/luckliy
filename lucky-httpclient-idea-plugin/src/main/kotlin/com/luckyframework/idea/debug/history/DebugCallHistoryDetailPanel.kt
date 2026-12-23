@@ -32,10 +32,13 @@ import com.luckyframework.idea.debug.DebugRenderLimits
 import com.luckyframework.idea.debug.invoke.DebugBundleItem
 import com.luckyframework.idea.debug.invoke.DebugLabelMode
 import com.luckyframework.idea.debug.invoke.DebugResultBundle
+import com.luckyframework.idea.debug.ui.ArgsTabIcon
 import com.luckyframework.idea.debug.ui.DebugResultEditorFolding
 import com.luckyframework.idea.debug.ui.DebugTextFormat
 import com.luckyframework.idea.debug.ui.DebugTextFormatDetector
 import com.luckyframework.idea.debug.ui.ParameterTab
+import com.luckyframework.idea.debug.ui.ResultTabIcon
+import com.luckyframework.idea.debug.ui.ScriptTabIcon
 import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -162,8 +165,9 @@ internal class DebugCallHistoryDetailPanel(
     }
 
     init {
-        tabs.addTab("Args", argumentsPage.component)
-        tabs.addTab("Result", resultCards)
+        // Args/Result/Script 页签复用调试页的自绘图标，与对比页保持一致
+        tabs.addTab("Args", ArgsTabIcon, argumentsPage.component, null)
+        tabs.addTab("Result", ResultTabIcon, resultCards, null)
         show(null)
     }
 
@@ -201,7 +205,7 @@ internal class DebugCallHistoryDetailPanel(
         val index = tabs.indexOfComponent(scriptSection.component)
         if (present && index < 0) {
             // 顺序固定为 Args、Script、Result
-            tabs.insertTab("Script", null, scriptSection.component, null, 1)
+            tabs.insertTab("Script", ScriptTabIcon, scriptSection.component, null, 1)
         } else if (!present && index >= 0) {
             tabs.removeTabAt(index)
         }
@@ -1057,6 +1061,10 @@ internal class DebugCallHistoryDetailPanel(
 
     internal fun tabTitlesForTest(): List<String> =
         (0 until tabs.tabCount).map { tabs.getTitleAt(it) }
+
+    /** 页签图标；供测试验证 Args/Result/Script 图标已装配。 */
+    internal fun tabIconsForTest(): List<Icon?> =
+        (0 until tabs.tabCount).map { tabs.getIconAt(it) }
 
     /** 跳转按钮是否可用；无选中记录时应为 false。 */
     internal fun openButtonEnabledForTest(): Boolean = openButton.isEnabled

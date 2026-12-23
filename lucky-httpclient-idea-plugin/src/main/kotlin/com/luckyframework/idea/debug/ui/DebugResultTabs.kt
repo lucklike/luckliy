@@ -420,6 +420,48 @@ internal class DebugResultTabs(
         return true
     }
 
+    /** 当前分屏树的持久化快照；单窗格（未分屏）模式返回 null。 */
+    internal fun serializeLayout(): DebugSessionStore.PersistedSplitPane? =
+        splitRoot?.toPersistedPane()
+
+    /** 用户拖动窗格间分割条改变比例后的回调透传；面板用它触发布局持久化。 */
+    internal var onPaneRatioChanged: (() -> Unit)?
+        get() = contentPanel.onPaneRatioChanged
+        set(value) {
+            contentPanel.onPaneRatioChanged = value
+        }
+
+    /** 已打开的结果页下标（按打开顺序）。 */
+    internal fun openedPageIds(): List<Int> = opened.toList()
+
+    /**
+     * 会话恢复：把快照里已打开的结果页重新标记为打开。
+     *
+     * 只恢复 [opened] 集合与 Args 行标签可见性，不改变选中页、不触发分屏；
+     * 统一模式的选中与展示由 [restoreUnifiedLayout] 接管。
+     */
+    internal fun restoreOpenedPages(pageIds: List<Int>) {
+        pageIds.filter { it in pages.indices }.forEach { index ->
+            opened.add(index)
+            headerTabButtons[index].isVisible = true
+        }
+    }
+
+    /**
+     * 会话恢复：用快照重建统一分屏树。
+     *
+     * 调用方必须已完成进入统一分屏的面板侧准备（Args 额外页注册、竖排工具栏
+     * 收纳）；这里只写入现成的树引用，再走既有的视觉同步与状态回调。
+     * 选中页限定在各窗格活动页内，失效时退回首个窗格的活动页。
+     */
+    internal fun restoreUnifiedLayout(root: ResultSplitNode, selectedPageId: Int?) {
+        splitRoot = root
+        val allActive = root.leaves().map { it.activePage }
+        selectedPage = selectedPageId?.takeIf { it in allActive } ?: allActive.first()
+        syncVisuals()
+        onStateChanged()
+    }
+
     /**
      * 参数模式切换后替换统一分组里的 Args 页面：保留结果页所在分组与分割比例，
      * 旧 Args 页面所在叶子换成新的 Args 页面集合。

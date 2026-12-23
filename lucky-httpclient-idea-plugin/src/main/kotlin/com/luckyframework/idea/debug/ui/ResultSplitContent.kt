@@ -13,6 +13,7 @@ import java.awt.Point
 import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.geom.RoundRectangle2D
+import java.beans.PropertyChangeListener
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.ScrollPaneConstants
@@ -116,11 +117,81 @@ internal sealed class ResultSplitNode {
 /**
  * 分屏树是否允许把首个窗格的便签栏托管到外部固定的 Args 行。
  *
- * 左右分屏时两块窗格并排，各自在窗格顶部渲染便签栏，两条便签栏才会落在
- * 同一水平线上；此时外部 Args 行让位给内容区。上下分屏与单窗格便签组仍沿用 Args 行。
+ * 便签栏同高取决于首个窗格是否与右侧兄弟窗格同处一排：只要首个窗格所在的水平带里
+ * 存在左右并排的另一块窗格，两者就必须各自在窗格顶部渲染便签栏，才能落在同一水平线上；
+ * 此时外部 Args 行让位给内容区。只有首个窗格独占顶部整行（沿 first 分支向下没有任何
+ * 左右分屏）时，才把它托管到上方固定的 Args 行。
+ *
+ * 判定必须遍历从根沿 first 子节点向下的整条链路，而不是只看根节点方向：
+ * 例如「上下分屏 → 上半区再左右分屏」时根是 TOP_BOTTOM，但首个窗格仍与右侧兄弟并排，
+ * 若只检查根会把首个窗格便签栏错误地托管到 Args 行，导致它比右侧兄弟窗格的便签栏高一整行。
  */
-internal fun ResultSplitNode?.hostsFirstPaneHeaderExternally(): Boolean =
-    this !is ResultSplitNode.Branch || orientation != ResultSplitOrientation.LEFT_RIGHT
+internal fun ResultSplitNode?.hostsFirstPaneHeaderExternally(): Boolean {
+    var node: ResultSplitNode? = this
+    while (node is ResultSplitNode.Branch) {
+        if (node.orientation == ResultSplitOrientation.LEFT_RIGHT) return false
+        node = node.first
+    }
+    return true
+}
+
+/** 恢复时分隔比例允许的最窄一侧；超出范围的快照值被钉回该区间。 */
+private const val SPLIT_RATIO_LIMIT = 0.05f
+
+/**
+ * 分屏树 → 持久化纯数据快照。
+ *
+ * 分支优先取分割器上的实时比例（[ResultSplitNode.Branch.currentRatio]），
+ * 重建视图前把布局写进存储时不会丢失用户刚拖过的比例。
+ */
+internal fun ResultSplitNode.toPersistedPane(): DebugSessionStore.PersistedSplitPane = when (this) {
+    is ResultSplitNode.Leaf -> DebugSessionStore.PersistedSplitPane().apply {
+        pages = this@toPersistedPane.pages.toMutableList()
+        activePage = this@toPersistedPane.activePage
+    }
+
+    is ResultSplitNode.Branch -> DebugSessionStore.PersistedSplitPane().apply {
+        orientation = this@toPersistedPane.orientation.name
+        ratio = this@toPersistedPane.currentRatio()
+        first = this@toPersistedPane.first.toPersistedPane()
+        second = this@toPersistedPane.second.toPersistedPane()
+    }
+}
+
+/**
+ * 持久化快照 → 分屏树，边还原边净化；无法还原时返回 null 由调用方降级。
+ *
+ * 净化规则：叶子只保留 [validPages] 白名单内的页 id（去重），空叶剔除；
+ * 活动页失效时取过滤后首页。分支一侧失效时坍缩为另一侧，两侧都失效返回 null；
+ * 方向名非法的损坏分支整体丢弃。比例钳制到 [SPLIT_RATIO_LIMIT]..1-[SPLIT_RATIO_LIMIT]，
+ * 非法值（≤0 / ≥1，含缺省的 -1）回退 0.5。
+ */
+internal fun DebugSessionStore.PersistedSplitPane.toSplitNodeOrNull(validPages: Set<Int>): ResultSplitNode? {
+    val orientationName = orientation
+    if (orientationName == null) {
+        val pages = pages.filter { it in validPages }.distinct()
+        if (pages.isEmpty()) return null
+        return ResultSplitNode.Leaf(
+            pages,
+            activePage.takeIf { it in pages } ?: pages.first()
+        )
+    }
+    val direction = runCatching { ResultSplitOrientation.valueOf(orientationName) }.getOrNull()
+        ?: return null
+    val f = first?.toSplitNodeOrNull(validPages)
+    val s = second?.toSplitNodeOrNull(validPages)
+    return when {
+        f == null -> s
+        s == null -> f
+        else -> ResultSplitNode.Branch(direction, f, s, sanitizePersistedRatio(ratio))
+    }
+}
+
+/** 快照比例合法性处理：越界钉回允许区间，缺省或非法值用默认 0.5。 */
+private fun sanitizePersistedRatio(ratio: Float): Float {
+    if (ratio <= 0f || ratio >= 1f) return 0.5f
+    return ratio.coerceIn(SPLIT_RATIO_LIMIT, 1f - SPLIT_RATIO_LIMIT)
+}
 
 /** 结果页分屏落点判定与分屏预览区域计算。 */
 internal object ResultSplitGeometry {
@@ -268,6 +339,9 @@ internal class ResultSplitContent(
 
     /** 首个窗格便签栏的左缩进（设备像素），与分屏前 Args 行的统一缩进对齐；0 用默认留白。 */
     private var paneHeaderLeftInset = 0
+
+    /** 用户拖动窗格间分割条改变比例后的回调；面板用它触发布局持久化。 */
+    internal var onPaneRatioChanged: (() -> Unit)? = null
 
     init {
         isOpaque = false
@@ -455,6 +529,13 @@ internal class ResultSplitContent(
                 border = JBUI.Borders.empty()
                 firstComponent = buildView(node.first, firstLeaf, skipFirstLeafHeader)
                 secondComponent = buildView(node.second, firstLeaf, skipFirstLeafHeader)
+                // 拖动分割条将最终比例写回树节点，并通知面板布局已变（去抖落盘）
+                addPropertyChangeListener("proportion", PropertyChangeListener {
+                    val value = (it.newValue as? Number)?.toFloat() ?: return@PropertyChangeListener
+                    if (value == node.ratio) return@PropertyChangeListener
+                    node.ratio = value
+                    onPaneRatioChanged?.invoke()
+                })
             }
             node.splitter = splitter
             splitter

@@ -2531,11 +2531,13 @@ class LuckyNavigatorPanel(
         }
     }
 
-    /** 打开调试面板所需的当前目标、同组件候选方法与可回填的历史记录。 */
+    /** 打开调试面板所需的当前目标、同组件候选方法、可回填的历史记录与恢复布局快照。 */
     private data class DebugPanelRequest(
         val target: DebugTarget,
         val siblings: List<DebugTarget>,
-        val prefill: DebugCallRecord? = null
+        val prefill: DebugCallRecord? = null,
+        /** 会话恢复时携带的面板布局快照；常规打开为 null。 */
+        val persisted: DebugSessionStore.PersistedDebugTab? = null
     )
 
     /**
@@ -2620,7 +2622,12 @@ class LuckyNavigatorPanel(
                 when (request) {
                     is DebugOpenRequest.Ready -> {
                         if (!disposed && !project.isDisposed) {
-                            showDebugPanel(request.panel.target, request.panel.siblings, request.panel.prefill)
+                            showDebugPanel(
+                                request.panel.target,
+                                request.panel.siblings,
+                                request.panel.prefill,
+                                persisted = request.panel.persisted
+                            )
                         }
                     }
 
@@ -2777,7 +2784,9 @@ class LuckyNavigatorPanel(
         siblings: List<DebugTarget> = emptyList(),
         prefill: DebugCallRecord? = null,
         /** 恢复会话时不切换顶层页、不抢焦点，避免启动时打断导航页。 */
-        activate: Boolean = true
+        activate: Boolean = true,
+        /** 会话恢复的面板布局快照；非 null 时新面板按它重建已开页与分屏树。 */
+        persisted: DebugSessionStore.PersistedDebugTab? = null
     ) {
         val existing = debugTabs.firstOrNull { it.panel.target == target }
         val existingInfo = existing?.info
@@ -2798,7 +2807,9 @@ class LuckyNavigatorPanel(
             onSwitchTarget = { next -> tab?.let { switchDebugTabTarget(it, next, siblings) } },
             onClose = { tab?.let { closeDebugTab(it) } },
             // 标题与关闭由标签页头承担，面板内部不再重复一行
-            showTitleRow = false
+            showTitleRow = false,
+            restoredLayout = persisted,
+            onLayoutChanged = ::scheduleLayoutPersist
         )
         val created = DebugTab(panel)
         tab = created
@@ -2834,6 +2845,28 @@ class LuckyNavigatorPanel(
         debugTabs.addAll(ordered)
     }
 
+    /** 调试标签布局变化后合并持久化：去抖窗口内最多只有一个待写入。 */
+    private var layoutPersistPending = false
+
+    /**
+     * 面板布局（开页/分屏/选中/分割比例）变化后延迟合并写入会话。
+     *
+     * 拖动分割条、切换窗格页是高频事件，只保留去抖窗口末尾的一次采集；
+     * 恢复过程本身仍被 [restoringDebugSession] 抑制。
+     */
+    private fun scheduleLayoutPersist() {
+        if (disposed || layoutPersistPending) {
+            return
+        }
+        layoutPersistPending = true
+        alarm.addRequest({
+            layoutPersistPending = false
+            if (!disposed) {
+                persistDebugSession()
+            }
+        }, LAYOUT_PERSIST_DELAY_MS)
+    }
+
     /**
      * 把打开的调试标签与选中项写入项目存储。
      *
@@ -2844,15 +2877,7 @@ class LuckyNavigatorPanel(
         if (disposed || restoringDebugSession) {
             return
         }
-        val tabs = orderedDebugTabs().map { tab ->
-            val target = tab.panel.target
-            DebugSessionStore.PersistedDebugTab().apply {
-                moduleName = target.moduleName
-                className = target.className
-                methodName = target.methodName
-                parameterTypes = target.parameterTypes.toMutableList()
-            }
-        }
+        val tabs = orderedDebugTabs().map { it.panel.debugLayoutSnapshot() }
         val selectedInfo = debugPageTabs.selectedInfo
         val selected = debugTabs.firstOrNull { it.info === selectedInfo }
         // 选中容器日志页时保留上一次选中的调试标签，恢复时仍能回到它
@@ -2888,7 +2913,7 @@ class LuckyNavigatorPanel(
         }.finishOnUiThread(ModalityState.nonModal()) { requests ->
             if (!disposed && !project.isDisposed) {
                 requests.forEach { request ->
-                    showDebugPanel(request.target, request.siblings, activate = false)
+                    showDebugPanel(request.target, request.siblings, activate = false, persisted = request.persisted)
                 }
                 // 选中上次停在的标签；目标已失效时保留最后打开的一个
                 debugSessionStore.selectedTabKey()?.let { key ->
@@ -2921,7 +2946,7 @@ class LuckyNavigatorPanel(
             .filter { it.isValid }
             .mapNotNull { DebugTargetFactory.of(module, it, psiClass) }
             .distinct()
-        return DebugPanelRequest(target, siblings)
+        return DebugPanelRequest(target, siblings, persisted = persisted)
     }
 
     /** 页内切换目标：在原标签页位置重建面板，其它标签页不受影响。 */
@@ -2938,7 +2963,9 @@ class LuckyNavigatorPanel(
             siblings = siblings,
             onSwitchTarget = { other -> replacement?.let { switchDebugTabTarget(it, other, siblings) } },
             onClose = { replacement?.let { closeDebugTab(it) } },
-            showTitleRow = false
+            showTitleRow = false,
+            // 切换目标后原布局不再适用，不传 restoredLayout；布局变化仍需去抖持久化
+            onLayoutChanged = ::scheduleLayoutPersist
         )
         val created = DebugTab(panel)
         replacement = created
@@ -4651,6 +4678,9 @@ class LuckyNavigatorPanel(
 
         /** 关闭图标兜底轮询间隔（毫秒）。 */
         private const val CLOSE_ICON_POLL_INTERVAL_MS = 1000
+
+        /** 面板布局变化后合并写入会话的去抖窗口。 */
+        private const val LAYOUT_PERSIST_DELAY_MS = 800
 
         /** 调试方法的调用超时范围（秒）；输入框与菜单展示共用。 */
         private val DEBUG_TIMEOUT_SECONDS_RANGE = 1..3600
