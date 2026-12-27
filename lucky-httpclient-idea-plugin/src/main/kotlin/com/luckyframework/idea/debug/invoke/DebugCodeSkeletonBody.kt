@@ -296,19 +296,44 @@ object DebugCodeSkeletonBody {
     /**
      * 方法声明行首：签名可以跨行，向上吸收修饰符/返回类型/注解行，
      * 遇到空行或上一条语句（`;` `{` `}`）结束即停。
+     *
+     * 方法上方的块注释（javadoc）属于声明的一部分：遇到独立的星号斜杠结束行时
+     * 进入注释吸收模式，一路吸到斜杠星号开头并把它并入声明，期间不因注释
+     * 文本里的分号/花括号误停（否则注释前半会被当成“方法之前的成员”保留，
+     * 与模板自带的完整 javadoc 拼出重复块）。
      */
     private fun declarationStart(source: String, nameStart: Int): Int {
         var start = lineStart(source, nameStart)
         var index = start - 1
+        var insideBlockComment = false
         while (index > 0) {
             val previousStart = lineStart(source, index)
             val previousLine = source.substring(previousStart, index).trim()
+            if (insideBlockComment) {
+                // 仍在块注释内：一直吸收到注释开头，期间不因 ; { } 停止
+                start = previousStart
+                index = previousStart - 1
+                if (previousLine.contains("/*")) {
+                    insideBlockComment = false
+                    break
+                }
+                continue
+            }
             if (previousLine.isEmpty() ||
                 previousLine.endsWith(";") ||
                 previousLine.endsWith("{") ||
                 previousLine.endsWith("}")
             ) {
                 break
+            }
+            // 独立的块注释结束行（*/ 或 * ... */）：并入声明，继续向上吸收整段注释
+            if (previousLine.endsWith("*/") &&
+                (previousLine.startsWith("*") || previousLine.startsWith("/*"))
+            ) {
+                insideBlockComment = true
+                start = previousStart
+                index = previousStart - 1
+                continue
             }
             start = previousStart
             index = previousStart - 1

@@ -221,6 +221,33 @@ internal data class EntityGenerationOutcome(
 /** 数据无法生成实体类时抛出，由服务层转成用户提示。 */
 internal class EntityGenerationException(message: String) : RuntimeException(message)
 
+/** 静态映射分析里一个无法与数据 key 对应的字段。 */
+internal data class FieldMappingIssue(
+    /** 字段在数据中的路径（如 `AIGC.Label`）。 */
+    val path: String,
+    /** JSON 里的原始 key。 */
+    val rawKey: String,
+    /** 生成的 Java 字段名。 */
+    val fieldName: String,
+    /** 该框架实际用来匹配的属性名（与 [rawKey] 不同即映射失败）。 */
+    val effectiveName: String
+)
+
+/** 一次序列化映射静态分析的结果。 */
+internal data class EntityMappingReport(
+    /** 本次分析采用的序列化框架。 */
+    val framework: SerializationFramework,
+    /** true 表示未选择框架，按运行期默认（Jackson）规则分析。 */
+    val usedRuntimeDefault: Boolean,
+    /** 参与分析的字段总数（含嵌套对象）。 */
+    val totalFields: Int,
+    /** 映射失败的字段。 */
+    val issues: List<FieldMappingIssue>
+) {
+
+    val ok: Boolean get() = issues.isEmpty()
+}
+
 /**
  * Java 命名与标识符规则。
  *
@@ -480,6 +507,11 @@ internal object EntityCodeGenerator {
     const val SERIALIZATION_FRAMEWORK_REQUIRED =
         "Serialization framework must be selected when field names differ from data keys."
 
+    /** 存在首字母大写字段（Jackson 等 getter 驱动框架无法通过命名映射）但未选择序列化框架时的提示。 */
+    const val UPPERCASE_FIELD_FRAMEWORK_REQUIRED =
+        "Serialization framework must be selected because some field names start with an uppercase letter " +
+            "(such as \"Label\"), which Jackson cannot map through getter/setter naming."
+
     /** 泛型包装模式下包装类的默认类名。 */
     const val DEFAULT_WRAPPER_CLASS_NAME = "BaseResult"
 
@@ -513,10 +545,16 @@ internal object EntityCodeGenerator {
      */
     fun generate(root: JsonElement, config: EntityGenerationConfig): EntityGenerationOutcome {
         val (rootNode, rootIsArray) = buildRoot(root)
-        if (config.serializationFrameworks.isEmpty() &&
-            hasFieldNameMismatch(rootNode, config.fieldNamingStrategy)
-        ) {
-            throw EntityGenerationException(SERIALIZATION_FRAMEWORK_REQUIRED)
+        if (config.serializationFrameworks.isEmpty()) {
+            val strategy = config.fieldNamingStrategy
+            val message = when {
+                hasFieldNameMismatch(rootNode, strategy) -> SERIALIZATION_FRAMEWORK_REQUIRED
+                hasUppercaseFieldNames(rootNode, strategy) -> UPPERCASE_FIELD_FRAMEWORK_REQUIRED
+                else -> null
+            }
+            if (message != null) {
+                throw EntityGenerationException(message)
+            }
         }
         val namer = ClassNamer()
         val split = if (config.nestedMode == NestedClassMode.GENERIC_WRAPPER) {
@@ -549,6 +587,206 @@ internal object EntityCodeGenerator {
     fun hasFieldNameMismatch(root: JsonElement, strategy: FieldNamingStrategy): Boolean {
         val (rootNode, _) = buildRoot(root)
         return hasFieldNameMismatch(rootNode, strategy)
+    }
+
+    /**
+     * 是否存在首字母大写的生成字段名（含嵌套对象）。
+     *
+     * 这类 key（如 `Label`、`AIGC`、`ID`）无法通过 getter/setter 命名让 Jackson 正确映射，
+     * 必须选择序列化框架补充注解；与 key 是否改写无关，故不同于 [hasFieldNameMismatch]。
+     */
+    fun hasUppercaseFieldNames(root: JsonElement, strategy: FieldNamingStrategy): Boolean {
+        val (rootNode, _) = buildRoot(root)
+        return hasUppercaseFieldNames(rootNode, strategy)
+    }
+
+    /** 未选择序列化框架时，当前数据是否必须要求选择框架（字段名不一致或首字母大写）。 */
+    fun needsSerializationFramework(root: JsonElement, strategy: FieldNamingStrategy): Boolean =
+        hasFieldNameMismatch(root, strategy) || hasUppercaseFieldNames(root, strategy)
+
+    // ===== 访问器命名（生成器与映射分析共用，保证单一事实来源） =====
+
+    /**
+     * 按 JavaBean 规范推导 getter/setter 的方法名后缀。
+     *
+     * JavaBean 内省（`java.beans.Introspector.decapitalize`）从 `getXxx` 反推属性名的规则是：
+     * 若前两个字符都大写则原样保留（`getID` → `ID`），否则首字母转小写（`getLabel` → `label`）。
+     * 为使内省得到的属性名与字段名一致：
+     * - 字段首字母小写且次字母大写（如 `iPhone`）：不能大写首字母（否则 `getIPhone` 会被
+     *   反推为 `IPhone`），保持原样生成 `getiPhone` → 反推 `iPhone` 与字段一致。
+     * - 其余情况（普通驼峰、`isWord`、`ID` 等）：首字母大写即可正确往返。
+     */
+    internal fun beanSuffix(fieldName: String): String {
+        if (fieldName.length >= 2 && fieldName[0].isLowerCase() && fieldName[1].isUpperCase()) {
+            return fieldName
+        }
+        return EntityJavaNames.capitalizeFirst(fieldName)
+    }
+
+    internal fun getterName(fieldName: String): String = "get" + beanSuffix(fieldName)
+
+    internal fun setterName(fieldName: String): String = "set" + beanSuffix(fieldName)
+
+    /**
+     * 字段是否需要生成显式 getter/setter。
+     *
+     * 仅针对 Jackson（默认 legacy 命名）会因 Lombok 生成的方法名而推导错误、但可以通过
+     * 显式 JavaBean 访问器修正、且无需任何序列化注解的两类字段：
+     * 1. Boolean 且名为 `isXxx`（如 `isWord`）：Lombok 生成 `isWord()`，Jackson 得到属性
+     *    `word`；显式 `getIsWord()` 才能得到属性 `isWord`。
+     * 2. 首字母小写但次字母大写（如 `tSpeakUrl`、`iPhone`）：Lombok 生成 `getTSpeakUrl()`，
+     *    Jackson 得到 `tspeakUrl`；显式 `gettSpeakUrl()` 才能得到属性 `tSpeakUrl`。
+     *
+     * 首字母大写的字段（如 `Label`、`AIGC`、`ID`）无法通过任何 getter 命名修正（Jackson
+     * 会把开头连续大写字母全部小写：`getLabel`→`label`、`getAIGC`→`aigc`），不在此生成
+     * 无效的显式访问器；这类数据必须选择序列化框架才能正确映射。
+     */
+    internal fun needsExplicitAccessor(fieldName: String, typeText: String): Boolean {
+        if (fieldName.length < 2) {
+            return false
+        }
+        val booleanIsPrefix = typeText == "Boolean" &&
+            fieldName.startsWith("is") && fieldName[2].isUpperCase()
+        val lowerThenUpper = fieldName[0].isLowerCase() && fieldName[1].isUpperCase()
+        return booleanIsPrefix || lowerThenUpper
+    }
+
+    // ===== 序列化映射静态分析（“测试”按钮） =====
+
+    /**
+     * 静态分析：按当前所选序列化框架的映射规则，预测生成的实体类能否与数据正确往返。
+     *
+     * 已选择框架时每个字段都会带上该框架注解（值等于原始 key），映射必然一致；未选择
+     * 框架时按运行期默认的 Jackson getter 命名规则（[jacksonLegacyProperty]）推导属性名，
+     * 报告无法与数据 key 对应的字段。分析复用生成器的 [beanSuffix] / [needsExplicitAccessor]，
+     * 与 renderClass 实际生成的访问器保持一致，因此预测结果与生成的代码不会偏离。
+     */
+    fun analyzeMapping(root: JsonElement, config: EntityGenerationConfig): EntityMappingReport {
+        val (rootNode, _) = buildRoot(root)
+        val selected = config.serializationFrameworks
+        val framework = selected.firstOrNull() ?: SerializationFramework.JACKSON
+        val annotated = selected.isNotEmpty()
+        val issues = ArrayList<FieldMappingIssue>()
+        val counter = intArrayOf(0)
+        collectMapping(rootNode, "", framework, config, annotated, issues, counter)
+        return EntityMappingReport(framework, !annotated, counter[0], issues)
+    }
+
+    private fun collectMapping(
+        node: ObjectNode,
+        path: String,
+        framework: SerializationFramework,
+        config: EntityGenerationConfig,
+        annotated: Boolean,
+        issues: MutableList<FieldMappingIssue>,
+        counter: IntArray
+    ) {
+        val usedNames = HashSet<String>()
+        for (field in node.fields) {
+            val fieldName = uniqueFieldName(
+                EntityJavaNames.fieldName(field.rawKey, config.fieldNamingStrategy),
+                usedNames
+            )
+            usedNames.add(fieldName)
+            counter[0]++
+            val childPath = if (path.isEmpty()) field.rawKey else "$path.${field.rawKey}"
+            val effective = effectiveSerializedKey(field, fieldName, framework, annotated, config)
+            if (effective != field.rawKey) {
+                issues.add(FieldMappingIssue(childPath, field.rawKey, fieldName, effective))
+            }
+            val nested = nestedObjectOf(field.type)
+            if (nested != null) {
+                collectMapping(nested, childPath, framework, config, annotated, issues, counter)
+            }
+        }
+    }
+
+    /** 该字段在指定框架下实际用于匹配 JSON 的属性名。 */
+    private fun effectiveSerializedKey(
+        field: FieldNode,
+        fieldName: String,
+        framework: SerializationFramework,
+        annotated: Boolean,
+        config: EntityGenerationConfig
+    ): String {
+        if (annotated) {
+            return field.rawKey
+        }
+        return when (framework) {
+            SerializationFramework.GSON -> fieldName
+            SerializationFramework.JACKSON ->
+                jacksonLegacyProperty(jacksonGetterBase(field, fieldName, config))
+            else -> fieldName
+        }
+    }
+
+    /** 生成代码里该字段实际存在的 getter 去前缀后的名字（Lombok 或显式访问器）。 */
+    private fun jacksonGetterBase(
+        field: FieldNode,
+        fieldName: String,
+        config: EntityGenerationConfig
+    ): String {
+        val typeText = if (field.type is ScalarNode &&
+            (field.type as ScalarNode).kind == ScalarKind.BOOLEAN
+        ) {
+            "Boolean"
+        } else {
+            ""
+        }
+        val lombokGetter = config.useLombok &&
+            (LombokAnnotation.DATA in config.lombokAnnotations ||
+                LombokAnnotation.GETTER in config.lombokAnnotations)
+        return if (!lombokGetter || needsExplicitAccessor(fieldName, typeText)) {
+            beanSuffix(fieldName)
+        } else {
+            EntityJavaNames.capitalizeFirst(fieldName)
+        }
+    }
+
+    /**
+     * 复刻 Jackson 默认 legacy 命名（`BeanUtil.legacyManglePropertyName`）：
+     * 从 getter 去前缀后的名字开头，把连续的大写字母全部小写，直到遇到第一个小写字母为止。
+     */
+    private fun jacksonLegacyProperty(base: String): String {
+        if (base.isEmpty()) {
+            return base
+        }
+        val first = base[0]
+        val lowered = first.lowercaseChar()
+        if (first == lowered) {
+            return base
+        }
+        val sb = StringBuilder(base.length)
+        sb.append(lowered)
+        for (index in 1 until base.length) {
+            val char = base[index]
+            val lower = char.lowercaseChar()
+            if (char == lower) {
+                sb.append(base, index, base.length)
+                break
+            }
+            sb.append(lower)
+        }
+        return sb.toString()
+    }
+
+    private fun hasUppercaseFieldNames(node: ObjectNode, strategy: FieldNamingStrategy): Boolean {
+        val usedNames = HashSet<String>()
+        for (field in node.fields) {
+            val name = uniqueFieldName(
+                EntityJavaNames.fieldName(field.rawKey, strategy),
+                usedNames
+            )
+            usedNames.add(name)
+            if (name.isNotEmpty() && name[0].isUpperCase()) {
+                return true
+            }
+            val nested = nestedObjectOf(field.type)
+            if (nested != null && hasUppercaseFieldNames(nested, strategy)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun hasFieldNameMismatch(node: ObjectNode, strategy: FieldNamingStrategy): Boolean {
@@ -1333,11 +1571,24 @@ internal object EntityCodeGenerator {
                 (LombokAnnotation.DATA in config.lombokAnnotations ||
                     LombokAnnotation.TO_STRING in config.lombokAnnotations)
             val methods = ArrayList<String>()
+            // 未选序列化框架时，才需要为靠命名修正的字段（isXxx / 次字母大写）补显式访问器；
+            // 一旦选了框架，每个字段都带 @JsonProperty 等注解，Jackson 按注解映射，
+            // getter/setter 命名无所谓，Lombok @Data 生成的普通访问器即可，无需额外显式方法。
+            val needsNamingFixAccessors = config.serializationFrameworks.isEmpty()
             if (!useGetter) {
                 resolved.forEach { field -> methods.add(renderGetter(field, memberPad)) }
+            } else {
+                // Lombok 模式：仅在未选框架时，对 Boolean 类型的 isXxx、以及首字母小写次字母
+                // 大写（如 tSpeakUrl）的字段补显式 getter，避免 Lombok 生成的 isWord()/getTSpeakUrl()
+                // 被 Jackson 推断为 word/tspeakUrl 导致属性不匹配。
+                resolved.filter { needsNamingFixAccessors && needsExplicitAccessor(it.name, it.typeText) }
+                    .forEach { field -> methods.add(renderGetter(field, memberPad)) }
             }
             if (!useSetter) {
                 resolved.forEach { field -> methods.add(renderSetter(field, memberPad)) }
+            } else {
+                resolved.filter { needsNamingFixAccessors && needsExplicitAccessor(it.name, it.typeText) }
+                    .forEach { field -> methods.add(renderSetter(field, memberPad)) }
             }
             if (!useToString) {
                 methods.add(renderToString(name, resolved, memberPad))
@@ -1792,12 +2043,6 @@ internal object EntityCodeGenerator {
             }
             return lines
         }
-
-        private fun getterName(fieldName: String): String =
-            "get" + EntityJavaNames.capitalizeFirst(fieldName)
-
-        private fun setterName(fieldName: String): String =
-            "set" + EntityJavaNames.capitalizeFirst(fieldName)
 
         private fun lowerFirst(text: String): String {
             if (text.isEmpty()) {

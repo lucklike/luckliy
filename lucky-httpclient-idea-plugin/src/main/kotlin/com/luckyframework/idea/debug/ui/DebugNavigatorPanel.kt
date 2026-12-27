@@ -21,11 +21,14 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.ScrollType
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.event.EditorFactoryEvent
+import com.intellij.openapi.editor.event.EditorFactoryListener
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
@@ -87,6 +90,7 @@ import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugParameterValidator
 import com.luckyframework.idea.debug.invoke.DebugResultScript
+import com.luckyframework.idea.debug.invoke.DebugScriptResultTypeCheck
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.navigator.LuckyDebugOpener
@@ -1518,10 +1522,29 @@ class DebugNavigatorPanel(
                 }
 
                 DebugLabelMode.JAVA ->
-                    DebugCodeSkeletonValidator.validateArgument(parameter.index, currentText)
+                    DebugCodeSkeletonValidator.validateArgument(parameter.index, currentText) +
+                        listOfNotNull(
+                            DebugScriptResultTypeCheck
+                                .incompatibleArgumentIssue(project, currentText, parameter)
+                                ?.message
+                        )
                         .map { "${parameter.name}：$it" }
             }
         }
+
+        /**
+         * 执行阻断提示用：create() 返回类型与参数类型不匹配的问题（带定位范围）；
+         * 非 Java 模式或类型兼容时为 null。
+         */
+        fun javaTypeMismatchIssue(): DebugCodeSkeletonValidator.Issue? =
+            if (mode == DebugLabelMode.JAVA) {
+                DebugScriptResultTypeCheck.incompatibleArgumentIssue(project, currentText, parameter)
+            } else {
+                null
+            }
+
+        /** 测试：Java 模式的底层 Editor；未创建时不新建。 */
+        fun javaEditorForTest(): Editor? = editors[DebugLabelMode.JAVA]?.currentEditor(false)
 
         /** 测试：Simple 模式当前显示的错误文案。 */
         fun errorForTest(): String? =
@@ -1543,24 +1566,44 @@ class DebugNavigatorPanel(
         /**
          * Java 骨架错误直接标在代码区域：出错 token 红色波浪线，行尾红字。
          *
-         * 编辑器未创建（回退纯文本）时跳过；错误位置来自文本级校验，
-         * 偏移与原文一一对应。
+         * 编辑器未创建（回退纯文本）时跳过内嵌提示；外部镜像编辑器
+         * （窗口编辑 / 主编辑区）共享同一文档，随最新问题一起刷新。
          */
         private fun refreshSkeletonHints() {
+            val issues = computeJavaIssues()
             val editor = editors[DebugLabelMode.JAVA]?.currentEditor(false)
             if (editor == null || editor.isDisposed) {
                 javaSkeletonHints?.clear()
                 javaSkeletonHints = null
-                return
+            } else {
+                val hints = javaSkeletonHints?.takeIf { it.editor === editor }
+                    ?: SkeletonErrorHints(editor) { repairJavaSkeleton() }.also { javaSkeletonHints = it }
+                hints.refresh(issues)
             }
-            val hints = javaSkeletonHints?.takeIf { it.editor === editor }
-                ?: SkeletonErrorHints(editor) { repairJavaSkeleton() }.also { javaSkeletonHints = it }
-            val text = editors[DebugLabelMode.JAVA]?.text.orEmpty()
-            hints.refresh(
-                if (text.isBlank()) emptyList()
-                else DebugCodeSkeletonValidator.argumentIssues(parameter.index, text)
-            )
+            labelCodeFiles[parameter.index]?.document?.let { refreshMirroredHints(it, issues) }
         }
+
+        /**
+         * 当前 Java 代码的骨架结构 + create() 返回类型兼容性问题；空文本返回空。
+         * 内嵌与外部镜像编辑器共用，保证两处提示一致。
+         */
+        fun computeJavaIssues(): List<DebugCodeSkeletonValidator.Issue> {
+            val text = editors[DebugLabelMode.JAVA]?.text.orEmpty()
+            if (text.isBlank()) {
+                return emptyList()
+            }
+            return DebugCodeSkeletonValidator.argumentIssues(parameter.index, text) +
+                listOfNotNull(DebugScriptResultTypeCheck.incompatibleArgumentIssue(project, text, parameter))
+        }
+
+        /** 镜像用：该参数 Java 编辑器的共享文档。 */
+        internal fun mirrorJavaDocument(): Document? = editors[DebugLabelMode.JAVA]?.document
+
+        /** 镜像用：内嵌 Java 编辑器（用于区分外部 editor）；未创建时为空。 */
+        internal fun mirrorJavaEditor(): Editor? = editors[DebugLabelMode.JAVA]?.currentEditor(false)
+
+        /** 镜像用：行尾 Restore 链接在当前参数 Java 页的修复动作。 */
+        internal fun mirrorRepair() = repairJavaSkeleton()
 
         /** JSON 页的 inlay 由页面对应的虚拟文件定位；编辑器未创建时直接跳过。 */
         private fun refreshJsonHints(issues: List<DebugParameterValidator.Issue>) {
@@ -1905,6 +1948,22 @@ class DebugNavigatorPanel(
     /** Script 编辑器内的骨架提示：错误直接标在代码区域（波浪线 + 行尾红字）。 */
     private var scriptSkeletonHints: SkeletonErrorHints? = null
 
+    /**
+     * 外部编辑器（窗口编辑弹框 / 主编辑区）的骨架提示镜像。
+     *
+     * 这些编辑器与面板内嵌编辑器共享同一份 [Document]，但波浪线/inlay 是
+     * editor 级的，不会自动同步；这里为每个外部 editor 单独挂一份
+     * [SkeletonErrorHints]，文档变化时随内嵌编辑器一起刷新。
+     */
+    private val mirroredSkeletonHints = LinkedHashMap<Editor, MirroredSkeletonHints>()
+
+    /** 一份外部编辑器的骨架提示：绑定的共享文档 + 重算当前问题的入口。 */
+    private inner class MirroredSkeletonHints(
+        val document: Document,
+        val hints: SkeletonErrorHints,
+        val issues: () -> List<DebugCodeSkeletonValidator.Issue>
+    )
+
     /** Script 页：首次选中时创建编辑器，未打开时直接读取持久化内容或默认骨架。 */
     private val scriptPage = JPanel(BorderLayout()).apply {
         isOpaque = false
@@ -2179,27 +2238,43 @@ class DebugNavigatorPanel(
         val source = text ?: scriptEditorState?.readText()
             ?: scriptStore.scriptOf(scriptKey)
             ?: return
-        val unchanged = source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()
-        val issues = if (unchanged) {
-            emptyList()
-        } else {
-            DebugCodeSkeletonValidator.scriptIssues(source)
-        }
-        refreshScriptHints(issues)
+        refreshScriptHints(scriptIssuesOf(source))
         scriptToolbar.updateActionsIfMounted()
     }
 
-    /** 骨架错误直接标在编辑器内；编辑器未创建时只清理旧提示。 */
+    /**
+     * 脚本源码的骨架结构 + 入口参数类型兼容性问题；默认骨架（未改）返回空。
+     * 内嵌编辑器与外部镜像编辑器共用这一入口，保证两处提示一致。
+     */
+    private fun scriptIssuesOf(source: String): List<DebugCodeSkeletonValidator.Issue> {
+        if (source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()) {
+            return emptyList()
+        }
+        // 骨架结构之外再查入口参数类型与返回类型的兼容性，与 launcher accepts() 同语义
+        return DebugCodeSkeletonValidator.scriptIssues(source) +
+            listOfNotNull(DebugScriptResultTypeCheck.incompatibleIssue(project, source, target.returnType))
+    }
+
+    /** 当前脚本的问题集合；供外部编辑器创建时立即拉齐提示。 */
+    private fun currentScriptIssues(): List<DebugCodeSkeletonValidator.Issue> {
+        val source = scriptEditorState?.readText()
+            ?: scriptStore.scriptOf(scriptKey)
+            ?: return emptyList()
+        return scriptIssuesOf(source)
+    }
+
+    /** 骨架错误直接标在编辑器内；编辑器未创建时只清理旧提示，外部镜像仍随最新问题刷新。 */
     private fun refreshScriptHints(issues: List<DebugCodeSkeletonValidator.Issue>) {
         val editor = scriptEditorState?.editor()
         if (editor == null || editor.isDisposed) {
             scriptSkeletonHints?.clear()
             scriptSkeletonHints = null
-            return
+        } else {
+            val hints = scriptSkeletonHints?.takeIf { it.editor === editor }
+                ?: SkeletonErrorHints(editor) { repairScriptSkeleton() }.also { scriptSkeletonHints = it }
+            hints.refresh(issues)
         }
-        val hints = scriptSkeletonHints?.takeIf { it.editor === editor }
-            ?: SkeletonErrorHints(editor) { repairScriptSkeleton() }.also { scriptSkeletonHints = it }
-        hints.refresh(issues)
+        scriptEditorState?.document?.let { refreshMirroredHints(it, issues) }
     }
 
     /** 右侧重置按钮：丢弃所有修改，强制把脚本恢复为方法对应的原始模板。 */
@@ -2231,6 +2306,64 @@ class DebugNavigatorPanel(
         pendingCodeHistory.remove(scriptHistoryKey())
         state.writeText(restored)
         refreshScriptValidation(restored)
+    }
+
+    /**
+     * 为一个外部编辑器（窗口编辑弹框 / 主编辑区）挂上骨架提示镜像。
+     *
+     * 外部编辑器与内嵌编辑器共享同一份文档，但波浪线是 editor 级的；这里
+     * 延迟到当前事件末尾再判断：此时内嵌编辑器已登记，可据此区分外部 editor，
+     * 避免给内嵌编辑器重复画一份。仅处理属于脚本/参数 Java 文档的编辑器。
+     */
+    private fun attachMirroredHints(editor: Editor) {
+        if (disposed) {
+            return
+        }
+        ApplicationManager.getApplication().invokeLater({
+            if (disposed || editor.isDisposed || mirroredSkeletonHints.containsKey(editor)) {
+                return@invokeLater
+            }
+            val document = editor.document
+            val state = scriptEditorState
+            if (state != null && document === state.document && editor !== state.editor()) {
+                registerMirror(editor, document, { currentScriptIssues() }, { repairScriptSkeleton() })
+                return@invokeLater
+            }
+            for (page in labelPages.values) {
+                val javaDoc = page.mirrorJavaDocument() ?: continue
+                if (document === javaDoc && editor !== page.mirrorJavaEditor()) {
+                    registerMirror(editor, javaDoc, { page.computeJavaIssues() }, { page.mirrorRepair() })
+                    break
+                }
+            }
+        }, ModalityState.nonModal())
+    }
+
+    /** 建立一份镜像提示并立即按当前问题渲染一次。 */
+    private fun registerMirror(
+        editor: Editor,
+        document: Document,
+        issues: () -> List<DebugCodeSkeletonValidator.Issue>,
+        restore: () -> Unit
+    ) {
+        val hints = SkeletonErrorHints(editor, restore)
+        hints.refresh(issues())
+        mirroredSkeletonHints[editor] = MirroredSkeletonHints(document, hints, issues)
+    }
+
+    /** 把最新问题同步到共享该文档的所有外部镜像编辑器。 */
+    private fun refreshMirroredHints(
+        document: Document,
+        issues: List<DebugCodeSkeletonValidator.Issue>
+    ) {
+        if (mirroredSkeletonHints.isEmpty()) {
+            return
+        }
+        for (entry in mirroredSkeletonHints.values) {
+            if (entry.document === document) {
+                entry.hints.refresh(issues)
+            }
+        }
     }
 
     /**
@@ -3118,6 +3251,17 @@ class DebugNavigatorPanel(
         scheduleRefresh()
         // 会话恢复：在参数模式与标签页都就绪后重建已开页与统一分屏布局
         restoreDebugLayout(restoredLayout)
+        // 外部编辑器（窗口编辑 / 主编辑区）与内嵌共享文档：创建时镜像骨架提示，释放时清理
+        EditorFactory.getInstance().addEditorFactoryListener(
+            object : EditorFactoryListener {
+                override fun editorCreated(event: EditorFactoryEvent) = attachMirroredHints(event.editor)
+
+                override fun editorReleased(event: EditorFactoryEvent) {
+                    mirroredSkeletonHints.remove(event.editor)?.hints?.clear()
+                }
+            },
+            alarmDisposable
+        )
     }
 
     /** 标签页与测试使用的根组件。 */
@@ -4054,6 +4198,17 @@ class DebugNavigatorPanel(
     /** 测试：Script 编辑器底层 Editor；编辑器未创建时为 null。 */
     internal fun scriptEditorForTest(): Editor? = scriptEditorState?.editor()
 
+    /** 测试：Label 页 Java 模式的底层 Editor。 */
+    internal fun labelJavaEditorForTest(index: Int): Editor? = labelPages[index]?.javaEditorForTest()
+
+    /** 测试：模拟类型不匹配气泡的 Script 定位链接。 */
+    internal fun revealScriptTypeMismatchForTest(issue: DebugCodeSkeletonValidator.Issue) =
+        revealScriptTypeMismatch(issue)
+
+    /** 测试：模拟类型不匹配气泡的 Label Java 定位链接。 */
+    internal fun revealLabelTypeMismatchForTest(index: Int, issue: DebugCodeSkeletonValidator.Issue) =
+        revealLabelTypeMismatch(index, issue)
+
     /** 测试：Script 编辑器背后的 PSI 文件；用于核对断点位置映射。 */
     internal fun scriptPsiFileForTest(): PsiFile? = scriptEditorState?.codeFile?.psiFile
 
@@ -4163,6 +4318,76 @@ class DebugNavigatorPanel(
         if (requestFocus) {
             editor.contentComponent.requestFocusInWindow()
         }
+    }
+
+    /**
+     * 类型不匹配气泡的链接动作：切到 Script 页，选中 handle 参数类型并滚动居中。
+     */
+    private fun revealScriptTypeMismatch(issue: DebugCodeSkeletonValidator.Issue) {
+        openResultPage(DebugResultTabs.SCRIPT)
+        ensureScriptEditor()
+        applyMismatchSelection({ scriptEditorState?.editor() }, { scriptEditorState?.component }, issue)
+        // 标签切换可能尚未完成布局：下一拍再选中一次，确保滚动可见
+        ApplicationManager.getApplication().invokeLater({
+            applyMismatchSelection({ scriptEditorState?.editor() }, { scriptEditorState?.component }, issue)
+        }, ModalityState.nonModal())
+    }
+
+    /**
+     * 类型不匹配气泡的链接动作：切到对应参数的 Label 页 Java 编辑器，
+     * 选中 create() 返回类型并滚动居中；需要时先切回 Label 传参方式。
+     */
+    private fun revealLabelTypeMismatch(index: Int, issue: DebugCodeSkeletonValidator.Issue) {
+        if (argumentMode != ArgumentMode.LABEL) {
+            val carried = captureArgumentValues()
+            argumentMode = ArgumentMode.LABEL
+            switchArgumentMode(carried)
+        }
+        labelPages[index]?.let { page ->
+            if (page.mode != DebugLabelMode.JAVA) {
+                page.selectMode(DebugLabelMode.JAVA)
+            }
+        }
+        selectParameterTab(index)
+        applyMismatchSelection(
+            { labelEditors[index]?.currentEditor(true) },
+            { labelEditors[index]?.component },
+            issue
+        )
+        ApplicationManager.getApplication().invokeLater({
+            applyMismatchSelection(
+                { labelEditors[index]?.currentEditor(false) },
+                { labelEditors[index]?.component },
+                issue
+            )
+        }, ModalityState.nonModal())
+    }
+
+    /** 在编辑器里选中不匹配的类型 token 并滚动到居中；编辑器未就绪时只聚焦容器组件。 */
+    private fun applyMismatchSelection(
+        editorProvider: () -> Editor?,
+        fallbackProvider: () -> JComponent?,
+        issue: DebugCodeSkeletonValidator.Issue
+    ) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        val editor = editorProvider()
+        if (editor == null || editor.isDisposed) {
+            fallbackProvider()?.requestFocusInWindow()
+            return
+        }
+        val length = editor.document.textLength
+        val start = issue.startOffset.coerceIn(0, length)
+        val end = issue.endOffset.coerceIn(start, length)
+        if (end > start) {
+            editor.selectionModel.setSelection(start, end)
+            editor.caretModel.moveToOffset(end)
+        } else {
+            editor.caretModel.moveToOffset(start)
+        }
+        editor.scrollingModel.scrollToCaret(ScrollType.CENTER)
+        editor.contentComponent.requestFocusInWindow()
     }
 
     /**
@@ -5434,7 +5659,22 @@ class DebugNavigatorPanel(
                 labelPages[parameter.index]?.validationErrors().orEmpty()
             }
             if (labelErrors.isNotEmpty()) {
-                showMessage("参数校验未通过\n\n${labelErrors.joinToString("\n")}")
+                // Java create() 返回类型不匹配：英文阻断信息直接写进 Result 窗口，
+                // 末尾带定位链接；其它校验失败保持原提示
+                val mismatch = target.parameters.firstNotNullOfOrNull { parameter ->
+                    labelPages[parameter.index]?.javaTypeMismatchIssue()?.let { parameter.index to it }
+                }
+                if (mismatch != null) {
+                    val linkText = "Click here to locate the mismatched type"
+                    showMessage(
+                        "Debug execution blocked: the Java create() return type does not match the target parameter type.\n\n" +
+                            (labelErrors + mismatch.second.message).distinct().joinToString("\n") +
+                            "\n\n" + linkText,
+                        linkText
+                    ) { revealLabelTypeMismatch(mismatch.first, mismatch.second) }
+                } else {
+                    showMessage("参数校验未通过\n\n${labelErrors.joinToString("\n")}")
+                }
                 return
             }
             try {
@@ -5449,10 +5689,23 @@ class DebugNavigatorPanel(
         val scriptSource = scriptSourceForExecute()
         if (scriptSource.isNotBlank()) {
             // 骨架被破坏时脚本无法通过编译：执行前直接拦下，并刷新 Script 页红字
-            val scriptErrors = DebugCodeSkeletonValidator.validateScript(scriptSource)
+            val typeIssue = DebugScriptResultTypeCheck.incompatibleIssue(project, scriptSource, target.returnType)
+            val scriptErrors = DebugCodeSkeletonValidator.validateScript(scriptSource) +
+                listOfNotNull(typeIssue?.message)
             if (scriptErrors.isNotEmpty()) {
                 refreshScriptValidation(scriptSource)
-                showMessage("Script 骨架校验未通过\n\n${scriptErrors.joinToString("\n")}")
+                // 类型不匹配：英文阻断信息直接写进 Result 窗口，末尾带定位链接
+                if (typeIssue != null) {
+                    val linkText = "Click here to locate the mismatched type"
+                    showMessage(
+                        "Debug execution blocked: the script handle(result) parameter type does not match the method return type.\n\n" +
+                            scriptErrors.joinToString("\n") +
+                            "\n\n" + linkText,
+                        linkText
+                    ) { revealScriptTypeMismatch(typeIssue) }
+                } else {
+                    showMessage("Script 骨架校验未通过\n\n${scriptErrors.joinToString("\n")}")
+                }
                 return
             }
         }
@@ -5896,6 +6149,12 @@ class DebugNavigatorPanel(
 
     private fun showMessage(message: String) {
         resultView.showMessage(message)
+        openResultPage(DebugResultTabs.RESULT)
+    }
+
+    /** 带定位链接的阻断提示：链接画在 Result 正文末尾，点击执行 [onLink]。 */
+    private fun showMessage(message: String, linkText: String, onLink: () -> Unit) {
+        resultView.showMessage(message, linkText, onLink)
         openResultPage(DebugResultTabs.RESULT)
     }
 
@@ -6824,6 +7083,8 @@ class DebugNavigatorPanel(
         scriptEditorState?.codeFile?.release()
         scriptEditorState = null
         scriptSkeletonHints = null
+        mirroredSkeletonHints.values.forEach { it.hints.clear() }
+        mirroredSkeletonHints.clear()
         labelCodeFiles.values.forEach { it.release() }
         labelCodeFiles.clear()
         labelPsiFiles.clear()

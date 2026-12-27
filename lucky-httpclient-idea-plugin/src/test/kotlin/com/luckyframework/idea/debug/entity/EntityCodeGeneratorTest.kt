@@ -1080,6 +1080,76 @@ class EntityCodeGeneratorTest {
     }
 
     @Test
+    fun `uppercase-starting fields require selecting a serialization framework`() {
+        // 首字母大写的 key 无法通过 getter/setter 命名让 Jackson 映射，未选框架时必须拦截并提醒选择框架
+        assertThrows(EntityGenerationException::class.java) {
+            EntityCodeGenerator.generate(
+                json("""{"Label": "1"}"""),
+                config(className = "UpperResponse")
+            )
+        }
+        assertThrows(EntityGenerationException::class.java) {
+            EntityCodeGenerator.generate(
+                json("""{"aigc": {"ID": 1}}"""),
+                config(className = "UpperNestedResponse")
+            )
+        }
+        assertTrue(EntityCodeGenerator.hasUppercaseFieldNames(json("""{"Label": "1"}"""), FieldNamingStrategy.SAME_AS_DATA))
+        assertFalse(EntityCodeGenerator.hasUppercaseFieldNames(json("""{"name": "1"}"""), FieldNamingStrategy.SAME_AS_DATA))
+    }
+
+    @Test
+    fun `selecting jackson annotates uppercase fields with JsonProperty`() {
+        val content = EntityCodeGenerator.generate(
+            json("""{"Label": "1", "AIGC": "x", "isWord": true, "tSpeakUrl": "y"}"""),
+            config(
+                className = "UpperResponse",
+                serialization = setOf(SerializationFramework.JACKSON)
+            )
+        ).files.single().content
+        // 选择框架后由框架机制统一标注原始 key（不再硬编码）
+        assertTrue(content.contains("@JsonProperty(\"Label\")"))
+        assertTrue(content.contains("@JsonProperty(\"AIGC\")"))
+        assertTrue(content.contains("import com.fasterxml.jackson.annotation.JsonProperty;"))
+    }
+
+    @Test
+    fun `framework selected skips redundant explicit naming-fix accessors`() {
+        // 选了 Jackson 后字段均带 @JsonProperty，无需再为 tSpeakUrl / isWord 补显式 getter/setter
+        val content = EntityCodeGenerator.generate(
+            json("""{"isWord": true, "tSpeakUrl": "y"}"""),
+            config(
+                className = "TransResponse",
+                serialization = setOf(SerializationFramework.JACKSON)
+            )
+        ).files.single().content
+        assertTrue(content.contains("@JsonProperty(\"tSpeakUrl\")"))
+        assertTrue(content.contains("@JsonProperty(\"isWord\")"))
+        assertFalse(content.contains("public String gettSpeakUrl()"))
+        assertFalse(content.contains("public Boolean getIsWord()"))
+        assertFalse(content.contains("public void setIsWord("))
+    }
+
+    @Test
+    fun `boolean-isXxx and second-upper fields map via explicit getters without framework`() {
+        val content = EntityCodeGenerator.generate(
+            json("""{"isWord": true, "tSpeakUrl": "y", "iPhone": "x", "issue": "keep", "name": "lower"}"""),
+            config(className = "LowerResponse")
+        ).files.single().content
+        // Boolean 的 isXxx：显式 getIsWord()/setIsWord() 才能让 Jackson 得到属性 isWord
+        assertTrue(content.contains("public Boolean getIsWord() {"))
+        assertTrue(content.contains("public void setIsWord(Boolean isWord) {"))
+        // 首字母小写+次字母大写：显式 getter 不提升首字母，符合 JavaBean（getiPhone 而非 getIPhone）
+        assertTrue(content.contains("public String getiPhone() {"))
+        assertTrue(content.contains("public String gettSpeakUrl() {"))
+        // issue（is+小写 s）不触发 isXxx；普通驼峰 name 不生成显式方法
+        assertFalse(content.contains("public String getIssue()"))
+        assertFalse(content.contains("public String getName()"))
+        // 全部小写开头，无需选择框架也不生成序列化注解
+        assertFalse(content.contains("@JsonProperty"))
+    }
+
+    @Test
     fun `generic wrapper mode requires an object field to generalize`() {
         val error = assertThrows(EntityGenerationException::class.java) {
             EntityCodeGenerator.generate(
@@ -1088,6 +1158,90 @@ class EntityCodeGeneratorTest {
             )
         }
         assertEquals(EntityCodeGenerator.GENERIC_WRAPPER_FIELD_REQUIRED, error.message)
+    }
+
+    @Test
+    fun `analyze mapping flags uppercase fields under jackson when no framework selected`() {
+        val report = EntityCodeGenerator.analyzeMapping(
+            json(
+                """
+                {
+                  "Label": "1",
+                  "name": "n",
+                  "tSpeakUrl": "u",
+                  "isWord": true,
+                  "AIGC": {"ID": 1}
+                }
+                """.trimIndent()
+            ),
+            config(className = "TransResponse")
+        )
+        assertEquals(SerializationFramework.JACKSON, report.framework)
+        assertTrue(report.usedRuntimeDefault)
+        assertFalse(report.ok)
+        // Label, name, tSpeakUrl, isWord, AIGC, AIGC.ID
+        assertEquals(6, report.totalFields)
+        val byPath = report.issues.associate { it.path to it.effectiveName }
+        assertEquals(
+            mapOf("Label" to "label", "AIGC" to "aigc", "AIGC.ID" to "id"),
+            byPath
+        )
+    }
+
+    @Test
+    fun `analyze mapping passes for all fields once jackson is selected`() {
+        val report = EntityCodeGenerator.analyzeMapping(
+            json(
+                """
+                {
+                  "Label": "1",
+                  "name": "n",
+                  "tSpeakUrl": "u",
+                  "isWord": true,
+                  "AIGC": {"ID": 1}
+                }
+                """.trimIndent()
+            ),
+            config(
+                className = "TransResponse",
+                serialization = setOf(SerializationFramework.JACKSON)
+            )
+        )
+        assertEquals(SerializationFramework.JACKSON, report.framework)
+        assertFalse(report.usedRuntimeDefault)
+        assertTrue(report.issues.isEmpty())
+        assertTrue(report.ok)
+        assertEquals(6, report.totalFields)
+    }
+
+    @Test
+    fun `analyze mapping flags renamed fields under camel case strategy`() {
+        val report = EntityCodeGenerator.analyzeMapping(
+            json("""{"user_name": "a"}"""),
+            config(
+                className = "UserResponse",
+                fieldNamingStrategy = FieldNamingStrategy.CAMEL_CASE
+            )
+        )
+        assertFalse(report.ok)
+        assertEquals(1, report.issues.size)
+        val issue = report.issues.first()
+        assertEquals("user_name", issue.rawKey)
+        assertEquals("userName", issue.fieldName)
+        assertEquals("userName", issue.effectiveName)
+    }
+
+    @Test
+    fun `analyze mapping counts nested array element fields`() {
+        val report = EntityCodeGenerator.analyzeMapping(
+            json("""{"items": [{"skuId": "x", "PubSD": "y"}]}"""),
+            config(className = "OrderResponse")
+        )
+        // items, items.skuId, items.PubSD
+        assertEquals(3, report.totalFields)
+        // skuId maps cleanly; PubSD (uppercase) is mangled to pubSD by Jackson getter rules.
+        assertEquals(listOf("items.PubSD"), report.issues.map { it.path })
+        assertEquals("pubSD", report.issues.first().effectiveName)
     }
 
     private fun json(text: String): JsonElement =

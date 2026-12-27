@@ -15,6 +15,7 @@ import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.openapi.util.Disposer
 import com.intellij.psi.PsiDocumentManager
@@ -37,6 +38,7 @@ import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
 import java.awt.event.ItemEvent
+import javax.swing.Action
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.Icon
@@ -349,6 +351,13 @@ internal class EntityGenerateDialog(
         dividerWidth = JBUI.scale(4)
     }
 
+    /** 底部「测试映射」按钮：对当前数据与生成类做一次序列化/反序列化静态往返分析。 */
+    private val testMappingButton = JButton("Test Mapping", AllIcons.Actions.Execute).apply {
+        toolTipText = "Statically verify whether the generated class can round-trip the current data " +
+            "under the selected serialization framework."
+        addActionListener { runMappingTest() }
+    }
+
     /** 用户确认后的生成计划；输入不合法或数据无法生成时为 null。 */
     val plan: EntityGenerationPlan?
         get() {
@@ -406,6 +415,13 @@ internal class EntityGenerateDialog(
             preferredSize = Dimension(JBUI.scale(1120), JBUI.scale(680))
         }
         center.add(mainSplitter, BorderLayout.CENTER)
+        center.add(
+            JPanel(FlowLayout(FlowLayout.LEFT, 0, JBUI.scale(2))).apply {
+                isOpaque = false
+                add(testMappingButton)
+            },
+            BorderLayout.SOUTH
+        )
         return center
     }
 
@@ -443,6 +459,26 @@ internal class EntityGenerateDialog(
         refreshTimer.stop()
         syncCodeEditorContent()
         super.doOKAction()
+    }
+
+    /**
+     * 运行序列化映射静态分析并弹出结果。
+     *
+     * 直接基于当前数据 [root] 与 [currentConfig] 分析，不依赖预览是否已成功生成（未选框架
+     * 导致生成被阻断时仍可测试）；分析为纯内存操作，在 EDT 上直接执行。
+     */
+    private fun runMappingTest() {
+        val report = try {
+            EntityCodeGenerator.analyzeMapping(root, currentConfig())
+        } catch (e: Exception) {
+            Messages.showErrorDialog(
+                project,
+                e.message ?: "Cannot analyze the current data.",
+                MAPPING_TEST_TITLE
+            )
+            return
+        }
+        EntityMappingResultDialog(project, report).show()
     }
 
     override fun dispose() {
@@ -1061,7 +1097,7 @@ internal class EntityGenerateDialog(
     private fun requiresSerializationFramework(): Boolean {
         val strategy = currentNamingStrategy()
         return fieldNameMismatchCache.getOrPut(strategy) {
-            EntityCodeGenerator.hasFieldNameMismatch(root, strategy)
+            EntityCodeGenerator.needsSerializationFramework(root, strategy)
         }
     }
 
@@ -1069,10 +1105,14 @@ internal class EntityGenerateDialog(
         if (serializationDropdown.selectedItems.isNotEmpty()) {
             return null
         }
-        return if (requiresSerializationFramework()) {
+        if (!requiresSerializationFramework()) {
+            return null
+        }
+        // 区分两种原因：字段名与 key 不一致，或首字母大写无法通过 getter 映射
+        return if (EntityCodeGenerator.hasFieldNameMismatch(root, currentNamingStrategy())) {
             EntityCodeGenerator.SERIALIZATION_FRAMEWORK_REQUIRED
         } else {
-            null
+            EntityCodeGenerator.UPPERCASE_FIELD_FRAMEWORK_REQUIRED
         }
     }
 
@@ -1092,10 +1132,15 @@ internal class EntityGenerateDialog(
         packageErrorLabel.showError(packageValidationError())
         classNameErrorLabel.showError(classValidationError())
         serializationErrorLabel.showError(
-            if (serializationValidationError() != null) {
-                "Select a serialization framework because field names differ from data keys."
-            } else {
-                null
+            when (serializationValidationError()) {
+                EntityCodeGenerator.SERIALIZATION_FRAMEWORK_REQUIRED ->
+                    "Select a serialization framework because field names differ from data keys."
+
+                EntityCodeGenerator.UPPERCASE_FIELD_FRAMEWORK_REQUIRED ->
+                    "Select a serialization framework: some fields start with an uppercase letter " +
+                        "(e.g. Label) and cannot be mapped through getter/setter naming."
+
+                else -> null
             }
         )
     }
@@ -1947,6 +1992,7 @@ internal class EntityGenerateDialog(
             "How nested objects are written: static inner classes in one file, one file per class, " +
                 "or a generic wrapper class (BaseResult<T>) whose first object field becomes the type argument"
         const val NESTED_MODE_LOCKED_TOOLTIP = "Nested structures can only be changed from the main class."
+        const val MAPPING_TEST_TITLE = "Serialization Mapping Test"
     }
 }
 
@@ -1975,4 +2021,92 @@ private class InlineErrorLabel : JLabel() {
 
     override fun getMinimumSize(): Dimension =
         Dimension(0, preferredSize.height)
+}
+
+/**
+ * 「测试映射」结果弹窗：展示按当前所选序列化框架对数据与生成类做的静态往返分析结论。
+ *
+ * 头部给出总体结论（通过 / 存在无法映射的字段），下方只读文本区逐条列出映射失败的字段
+ * （数据路径、原始 key、生成字段名、该框架实际推导出的属性名）。
+ */
+private class EntityMappingResultDialog(
+    project: Project,
+    private val report: EntityMappingReport
+) : DialogWrapper(project) {
+
+    init {
+        title = "Serialization Mapping Test"
+        setOKButtonText("Close")
+        init()
+    }
+
+    override fun createActions(): Array<Action> = arrayOf(okAction)
+
+    override fun createCenterPanel(): JComponent {
+        val header = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+            isOpaque = false
+            add(JBLabel(if (report.ok) AllIcons.General.InspectionsOK else AllIcons.General.Error))
+            add(
+                JBLabel(headline()).apply {
+                    font = UIUtil.getLabelFont().deriveFont(Font.BOLD)
+                }
+            )
+        }
+        val area = JTextArea(body()).apply {
+            isEditable = false
+            lineWrap = false
+            wrapStyleWord = false
+            font = Font(Font.MONOSPACED, Font.PLAIN, UIUtil.getLabelFont().size)
+            foreground = UIUtil.getLabelForeground()
+            border = JBUI.Borders.empty(6)
+            caretPosition = 0
+        }
+        val lineCount = report.issues.size.coerceAtMost(40) + 6
+        val scroll = JBScrollPane(area).apply {
+            horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
+            verticalScrollBarPolicy = ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED
+            preferredSize = Dimension(JBUI.scale(620), JBUI.scale(lineCount * 18 + 16).coerceAtMost(JBUI.scale(420)))
+        }
+        return JPanel(BorderLayout()).apply {
+            border = JBUI.Borders.empty(4)
+            add(header, BorderLayout.NORTH)
+            add(scroll, BorderLayout.CENTER)
+            preferredSize = Dimension(JBUI.scale(660), JBUI.scale(200))
+        }
+    }
+
+    private fun frameworkLabel(): String =
+        if (report.usedRuntimeDefault) "${report.framework.displayName} (runtime default, no framework selected)"
+        else report.framework.displayName
+
+    private fun headline(): String = when {
+        report.ok -> "Mapping OK: all ${report.totalFields} field(s) map to their data keys."
+        else -> "${report.issues.size} of ${report.totalFields} field(s) cannot be mapped under ${frameworkLabel()}."
+    }
+
+    private fun body(): String = buildString {
+        append("Serialization framework: ").append(frameworkLabel()).append('\n')
+        if (report.ok) {
+            append("Round-trip result: every field can be serialized and deserialized correctly.")
+            return@buildString
+        }
+        append("Round-trip result: the fields below would be lost or mis-mapped:\n\n")
+        report.issues.take(40).forEach { issue ->
+            append("  - ").append(issue.path).append('\n')
+            append("      data key: \"").append(issue.rawKey).append("\"\n")
+            append("      java field: ").append(issue.fieldName).append('\n')
+            append("      mapped as: \"").append(issue.effectiveName).append("\"\n\n")
+        }
+        if (report.issues.size > 40) {
+            append("  ... and ").append(report.issues.size - 40).append(" more\n\n")
+        }
+        if (report.usedRuntimeDefault) {
+            append(
+                "Tip: select a serialization framework (e.g. Jackson) to add per-field " +
+                    "annotations (@JsonProperty/@SerializedName) that fix these mappings."
+            )
+        } else {
+            append("Tip: adjust the field naming strategy or the selected framework to fix these mappings.")
+        }
+    }
 }

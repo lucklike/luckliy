@@ -162,6 +162,76 @@ class DebugCodeSkeletonValidatorTest {
         )
     }
 
+    @Test
+    fun `script entry parameter exposes type text and offsets`() {
+        val source = scriptSource().replace("handle(Object result", "handle(final String result")
+        val entry = DebugCodeSkeletonValidator.scriptEntryParameter(source)
+        assertEquals("final String", entry?.typeText)
+        assertEquals("final String", source.substring(entry!!.startOffset, entry.endOffset))
+    }
+
+    @Test
+    fun `script entry parameter is null for multiple overloads`() {
+        val source = scriptSource().replace(
+            "        return result;",
+            "        return result;\n    }\n\n    public Object handle(String result) throws Throwable {\n        return result;"
+        )
+        assertEquals(null, DebugCodeSkeletonValidator.scriptEntryParameter(source))
+    }
+
+    @Test
+    fun `script entry parameter is null when handle is broken`() {
+        assertEquals(null, DebugCodeSkeletonValidator.scriptEntryParameter(scriptSource().replace("handle(", "handles(")))
+        assertEquals(
+            null,
+            DebugCodeSkeletonValidator.scriptEntryParameter(
+                scriptSource().replace("handle(Object result", "handle(Object result, String extra")
+            )
+        )
+    }
+
+    @Test
+    fun `argument entry return type exposes text and offsets`() {
+        // final 是修饰符被剥离；注解保留在文本里由类型解析剔除
+        val source = argumentSkeleton().replace("public Object create", "public final @Nullable Object create")
+        val entry = DebugCodeSkeletonValidator.argumentEntryReturnType(source)
+        assertEquals("@Nullable Object", entry?.typeText)
+        assertEquals(
+            "@Nullable Object",
+            source.substring(entry!!.startOffset, entry.endOffset)
+        )
+    }
+
+    @Test
+    fun `argument entry return type is null for multiple create declarations`() {
+        val source = argumentSkeleton().replace(
+            "        return null;",
+            "        return null;\n    }\n\n    public Object create() throws Throwable {\n        return null;"
+        )
+        assertEquals(null, DebugCodeSkeletonValidator.argumentEntryReturnType(source))
+    }
+
+    @Test
+    fun `argument entry return type is null when create is broken`() {
+        // 非 public / 带参数：交给结构校验报错，类型检查跳过；正常骨架返回类型可提取
+        assertEquals(
+            null,
+            DebugCodeSkeletonValidator.argumentEntryReturnType(
+                argumentSkeleton().replace("public Object create", "Object create")
+            )
+        )
+        assertEquals(
+            null,
+            DebugCodeSkeletonValidator.argumentEntryReturnType(
+                argumentSkeleton().replace("create()", "create(String x)")
+            )
+        )
+        assertEquals(
+            "Object",
+            DebugCodeSkeletonValidator.argumentEntryReturnType(argumentSkeleton())?.typeText
+        )
+    }
+
     private fun argumentSkeleton(): String = """
         import org.springframework.stereotype.Component;
 

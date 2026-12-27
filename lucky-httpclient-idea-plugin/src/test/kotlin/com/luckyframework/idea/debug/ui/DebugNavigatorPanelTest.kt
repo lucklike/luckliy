@@ -12,7 +12,9 @@ import com.intellij.json.JsonFileType
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.ex.EditorEx
 import com.intellij.openapi.editor.ex.util.LexerEditorHighlighter
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
@@ -48,6 +50,7 @@ import com.luckyframework.idea.debug.invoke.DebugParameter
 import com.luckyframework.idea.debug.invoke.DebugParameterCollector
 import com.luckyframework.idea.debug.invoke.DebugParameterKind
 import com.luckyframework.idea.debug.invoke.DebugResultBundle
+import com.luckyframework.idea.debug.invoke.DebugCodeSkeletonValidator
 import com.luckyframework.idea.debug.invoke.DebugResultScript
 import com.luckyframework.idea.debug.invoke.DebugTarget
 import com.luckyframework.idea.debug.invoke.DebugValidationKind
@@ -5483,6 +5486,111 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             assertTrue(restored, restored.contains("import java.util.List;"))
             assertTrue(restored, restored.contains("private Object helper(Object value)"))
             assertNull(panel.scriptErrorForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 类型不匹配提示链接：切到 Script 页并选中目标 token（气泡在测试环境不展示）。 */
+    fun `test type mismatch jump selects range in script editor`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            panel.setScriptTextForTest(DebugResultScript.skeleton(panel.target))
+            val text = panel.scriptTextForTest()
+            val start = text.indexOf("handle")
+            assertTrue(start >= 0)
+            panel.revealScriptTypeMismatchForTest(
+                DebugCodeSkeletonValidator.Issue("mismatch", start, start + "handle".length)
+            )
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val editor = panel.scriptEditorForTest() ?: error("script editor should exist")
+            assertEquals(start, editor.selectionModel.selectionStart)
+            assertEquals(start + "handle".length, editor.selectionModel.selectionEnd)
+            assertEquals(start + "handle".length, editor.caretModel.offset)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 类型不匹配提示链接：切到 Label 页 Java 编辑器并选中目标 token。 */
+    fun `test type mismatch jump selects range in label java editor`() {
+        val panel = panel(parameter("listener", "demo.EventListener", DebugParameterKind.CODE))
+        try {
+            panel.selectArgumentModeForTest(2)
+            panel.selectLabelTabForTest(0)
+            val text = panel.labelEditorTextForTest(0, DebugLabelMode.JAVA).orEmpty()
+            val start = text.indexOf("create")
+            assertTrue(start >= 0)
+            panel.revealLabelTypeMismatchForTest(
+                0,
+                DebugCodeSkeletonValidator.Issue("mismatch", start, start + "create".length)
+            )
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val editor = panel.labelJavaEditorForTest(0) ?: error("label java editor should exist")
+            assertEquals(start, editor.selectionModel.selectionStart)
+            assertEquals(start + "create".length, editor.selectionModel.selectionEnd)
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 骨架提示镜像到共享同一文档的外部编辑器（窗口编辑 / 主编辑区）。 */
+    fun `test skeleton hints mirror to external editor on shared document`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            panel.openScriptTabForTest()
+            panel.setScriptTextForTest(
+                DebugResultScript.skeleton(panel.target).replace("@Component\n", "")
+            )
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertTrue(panel.scriptSkeletonHighlightCountForTest() > 0)
+            val document = panel.scriptDocumentForTest() ?: error("script document should exist")
+            // 与内嵌编辑器共享同一文档的第二个 editor（模拟弹框 / 主编辑区）
+            val external = EditorFactory.getInstance().createEditor(document, project)
+            try {
+                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                val mirrored = external.markupModel.allHighlighters
+                    .count { it.layer == HighlighterLayer.ERROR }
+                assertTrue("external editor should mirror skeleton hints", mirrored > 0)
+            } finally {
+                EditorFactory.getInstance().releaseEditor(external)
+            }
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            // 外部编辑器释放后镜像随之清理，不影响内嵌提示
+            assertTrue(panel.scriptSkeletonHighlightCountForTest() > 0)
+            // 结束前把脚本恢复为骨架：存储与后续用例共用同一项目，不能留下改坏的脚本
+            panel.resetScriptForTest()
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        } finally {
+            Disposer.dispose(panel)
+        }
+    }
+
+    /** 类型不匹配的阻断提示直接写在 Result 正文，末尾带可点击的定位链接。 */
+    fun `test block message exposes locate link in result body`() {
+        val panel = panel(parameter("city", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            val clicked = booleanArrayOf(false)
+            val linkText = "Click here to locate the mismatched type"
+            ApplicationManager.getApplication().invokeAndWait {
+                panel.resultViewForTest().showMessage(
+                    "Debug execution blocked: the script handle(result) parameter type does not match.\n\n" +
+                        "handle(result) parameter type 'String' is incompatible with the method return type.\n\n" +
+                        linkText,
+                    linkText
+                ) { clicked[0] = true }
+                panel.resultViewForTest().ensureEditorForTest()
+            }
+            ApplicationManager.getApplication().invokeAndWait {
+                val view = panel.resultViewForTest()
+                assertTrue("link should be underlined in the message body", view.messageLinkActiveForTest())
+                assertTrue("link click should be dispatched", view.clickMessageLinkForTest())
+                assertTrue("clicking the link should run the reveal callback", clicked[0])
+                // 正文被新提示替换后，旧的定位链接不再可点
+                view.showMessage("Run the method to see the response.")
+                assertFalse(view.messageLinkActiveForTest())
+            }
         } finally {
             Disposer.dispose(panel)
         }

@@ -35,6 +35,14 @@ object DebugCodeSkeletonValidator {
     /** @Component 允许简单名或全限定名；`\b` 排除 `@ComponentScan`。 */
     private val COMPONENT_ANNOTATION = Regex("""@\s*(?:[A-Za-z_$][\w$]*\.)*Component\b""")
 
+    /** 参数列表末尾的参数名：它之前的全部文本是类型声明。 */
+    private val PARAMETER_NAME = Regex("""[A-Za-z_$][\w$]*\s*$""")
+
+    /** 方法修饰符关键字：返回类型总是位于最后一个修饰符之后、方法名之前。 */
+    private val MODIFIER_KEYWORD = Regex(
+        """\b(public|protected|private|static|final|synchronized|native|abstract|default|strictfp)\b"""
+    )
+
     /**
      * 方法声明：从行首到方法名之间只有修饰符与返回类型，
      * 参数列表允许跨行（泛型参数里可以出现逗号），之后必须有方法体 `{`。
@@ -125,23 +133,92 @@ object DebugCodeSkeletonValidator {
      * 用于给出最接近的修复提示（static/可见性/参数个数）。
      */
     private fun entryDeclaration(code: String, entry: Entry): MethodDeclaration? {
-        val declarations = methodPattern(entry.name).findAll(code)
-            .map { match ->
-                val nameInMatch = Regex("""\b${Regex.escape(entry.name)}\b""").find(match.value)
-                MethodDeclaration(
-                    modifiers = match.groupValues[1],
-                    parameterCount = parameterCount(match.groupValues[2]),
-                    nameStart = match.range.first + (nameInMatch?.range?.first ?: 0),
-                    nameEnd = match.range.first + (nameInMatch?.range?.last?.plus(1) ?: match.value.length)
-                )
-            }
-            .toList()
+        val declarations = declarations(code, entry)
         if (declarations.isEmpty()) {
             return null
         }
         return declarations.firstOrNull {
             it.isPublic && !it.isStatic && it.parameterCount == entry.parameterCount
         } ?: declarations.first()
+    }
+
+    /** 入口方法名的全部声明，按源码出现顺序。 */
+    private fun declarations(code: String, entry: Entry): List<MethodDeclaration> =
+        methodPattern(entry.name).findAll(code)
+            .map { match -> declaration(match, entry.name) }
+            .toList()
+
+    private fun declaration(match: MatchResult, name: String): MethodDeclaration {
+        val nameInMatch = Regex("""\b${Regex.escape(name)}\b""").find(match.value)
+        val parameters = match.groups[2]
+        return MethodDeclaration(
+            modifiers = match.groupValues[1],
+            modifiersStart = match.groups[1]?.range?.first ?: match.range.first,
+            parameterCount = parameterCount(match.groupValues[2]),
+            nameStart = match.range.first + (nameInMatch?.range?.first ?: 0),
+            nameEnd = match.range.first + (nameInMatch?.range?.last?.plus(1) ?: match.value.length),
+            parameterText = parameters?.value.orEmpty(),
+            // groups 的 range 是输入文本内的绝对偏移，不需再加 match 起始
+            parameterStart = parameters?.range?.first ?: 0,
+            parameterEnd = parameters?.let { it.range.last + 1 } ?: 0
+        )
+    }
+
+    /** 入口参数：类型文本 + 在源码中的定位范围（含修饰符，不含参数名）。 */
+    class EntryParameter(val typeText: String, val startOffset: Int, val endOffset: Int)
+
+    /**
+     * Result Script 的 handle 入口参数声明。
+     *
+     * 只有恰好一个 public 实例单参 handle 声明时返回；存在多个重载时
+     * launcher 按 accepts() 运行期挑选，静态无法确定命中哪个，不报类型问题。
+     */
+    fun scriptEntryParameter(source: String): EntryParameter? {
+        if (source.isBlank()) {
+            return null
+        }
+        val candidates = declarations(codeOnly(source), HANDLE)
+            .filter { it.isPublic && !it.isStatic && it.parameterCount == 1 }
+        if (candidates.size != 1) {
+            return null
+        }
+        val declaration = candidates.single()
+        val text = declaration.parameterText
+        val nameMatch = PARAMETER_NAME.find(text) ?: return null
+        val typeText = text.substring(0, nameMatch.range.first).trim()
+        if (typeText.isEmpty()) {
+            return null
+        }
+        val start = declaration.parameterStart + (text.length - text.trimStart().length)
+        return EntryParameter(typeText, start, start + typeText.length)
+    }
+
+    /**
+     * Label Java 参数 create() 的声明返回类型。
+     *
+     * 只有恰好一个 public 实例零参 create 声明时返回；注解与修饰符保留在
+     * 文本里，由调用方的类型解析统一剔除。类名是否被改由结构校验负责，
+     * 这里不重复判断。
+     */
+    fun argumentEntryReturnType(source: String): EntryParameter? {
+        if (source.isBlank()) {
+            return null
+        }
+        val candidates = declarations(codeOnly(source), CREATE)
+            .filter { it.isPublic && !it.isStatic && it.parameterCount == 0 }
+        if (candidates.size != 1) {
+            return null
+        }
+        val declaration = candidates.single()
+        val text = declaration.modifiers
+        val lastModifier = MODIFIER_KEYWORD.findAll(text).lastOrNull()
+        val from = lastModifier?.range?.last?.plus(1) ?: 0
+        val typeText = text.substring(from).trim()
+        if (typeText.isEmpty()) {
+            return null
+        }
+        val start = declaration.modifiersStart + text.indexOf(typeText, from)
+        return EntryParameter(typeText, start, start + typeText.length)
     }
 
     /** 顶层逗号计数参数；`Map<String, Object>` 里的逗号不算。 */
@@ -164,9 +241,13 @@ object DebugCodeSkeletonValidator {
 
     private class MethodDeclaration(
         val modifiers: String,
+        val modifiersStart: Int,
         val parameterCount: Int,
         val nameStart: Int,
-        val nameEnd: Int
+        val nameEnd: Int,
+        val parameterText: String,
+        val parameterStart: Int,
+        val parameterEnd: Int
     ) {
 
         val isStatic: Boolean = Regex("""\bstatic\b""").containsMatchIn(modifiers)

@@ -26,6 +26,14 @@ import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.colors.CodeInsightColors
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.colors.EditorFontType
+import com.intellij.openapi.editor.event.EditorMouseAdapter
+import com.intellij.openapi.editor.event.EditorMouseEvent
+import com.intellij.openapi.editor.event.EditorMouseMotionAdapter
+import com.intellij.openapi.editor.markup.EffectType
+import com.intellij.openapi.editor.markup.HighlighterLayer
+import com.intellij.openapi.editor.markup.HighlighterTargetArea
+import com.intellij.openapi.editor.markup.RangeHighlighter
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.fileChooser.FileChooserFactory
 import com.intellij.openapi.fileChooser.FileSaverDescriptor
@@ -652,8 +660,127 @@ internal class DebugResultView(
         }
     }.apply { configureEditor() }
 
-    private val plainField = DebugEditorTextField("", project, PlainTextFileType.INSTANCE)
-        .apply { configureEditor() }
+    private val plainField = object : DebugEditorTextField("", project, PlainTextFileType.INSTANCE) {
+        override fun onEditorAdded(editor: Editor) {
+            super.onEditorAdded(editor)
+            // 提示链接先于编辑器创建写入时，在这里补挂下划线与点击监听
+            if (messageLinkAction != null) {
+                installMessageLink(editor)
+            }
+        }
+    }.apply { configureEditor() }
+
+    /**
+     * 提示消息末尾的可点击链接（如类型不匹配的定位入口）。
+     *
+     * showMessage 带链接时把正文里最后一处 [messageLinkText] 画成下划线
+     * 链接：点击命中范围执行回调，悬停切手型；正文替换或视图销毁时
+     * 高亮与监听一并摘除。plainField 的编辑器是延迟创建的，编辑器尚未
+     * 创建时由 onEditorAdded 补挂。
+     */
+    private var messageLinkText: String? = null
+
+    private var messageLinkAction: (() -> Unit)? = null
+
+    private var messageLinkEditor: Editor? = null
+
+    private var messageLinkHighlighter: RangeHighlighter? = null
+
+    private var messageLinkStart = -1
+
+    private var messageLinkEnd = -1
+
+    private var messageLinkMouseListener: EditorMouseAdapter? = null
+
+    private var messageLinkMotionListener: EditorMouseMotionAdapter? = null
+
+    /** 与骨架行尾 Restore 链接同款的链接色，深浅主题下都可读。 */
+    private val messageLinkColor = JBColor(Color(0x1A73E8), Color(0x6CB6FF))
+
+    /** 摘除当前消息链接的高亮与鼠标监听；正文替换、重挂前调用。 */
+    private fun clearMessageLink() {
+        messageLinkText = null
+        messageLinkAction = null
+        val editor = messageLinkEditor
+        val highlighter = messageLinkHighlighter
+        messageLinkEditor = null
+        messageLinkHighlighter = null
+        messageLinkStart = -1
+        messageLinkEnd = -1
+        val clickListener = messageLinkMouseListener
+        val motionListener = messageLinkMotionListener
+        messageLinkMouseListener = null
+        messageLinkMotionListener = null
+        if (editor == null || editor.isDisposed) {
+            return
+        }
+        clickListener?.let { runCatching { editor.removeEditorMouseListener(it) } }
+        motionListener?.let { runCatching { editor.removeEditorMouseMotionListener(it) } }
+        highlighter?.let { runCatching { editor.markupModel.removeHighlighter(it) } }
+    }
+
+    /** 把链接画到 [editor] 的正文里：正文最后一处链接文本命中范围加下划线与监听。 */
+    private fun installMessageLink(editor: Editor) {
+        val text = messageLinkText ?: return
+        val action = messageLinkAction ?: return
+        if (editor.isDisposed) {
+            return
+        }
+        val document = editor.document
+        val index = document.text.lastIndexOf(text)
+        if (index < 0) {
+            return
+        }
+        // 重挂前摘掉旧监听（同一 editor 多次 showMessage）
+        messageLinkMouseListener?.let { old -> runCatching { editor.removeEditorMouseListener(old) } }
+        messageLinkMotionListener?.let { old -> runCatching { editor.removeEditorMouseMotionListener(old) } }
+        messageLinkHighlighter?.let { old ->
+            if (!editor.isDisposed) runCatching { editor.markupModel.removeHighlighter(old) }
+        }
+        messageLinkEditor = editor
+        messageLinkStart = index
+        messageLinkEnd = index + text.length
+        // 该版本 TextAttributes 只剩无参构造：颜色与下划线走属性设置
+        val attributes = TextAttributes().apply {
+            foregroundColor = messageLinkColor
+            effectType = EffectType.LINE_UNDERSCORE
+            effectColor = messageLinkColor
+        }
+        messageLinkHighlighter = editor.markupModel.addRangeHighlighter(
+            messageLinkStart,
+            messageLinkEnd,
+            HighlighterLayer.ADDITIONAL_SYNTAX,
+            attributes,
+            HighlighterTargetArea.EXACT_RANGE
+        )
+        val clickListener = object : EditorMouseAdapter() {
+            override fun mousePressed(event: EditorMouseEvent) {
+                if (event.mouseEvent.button != MouseEvent.BUTTON1 ||
+                    !SwingUtilities.isLeftMouseButton(event.mouseEvent)
+                ) {
+                    return
+                }
+                if (event.offset in messageLinkStart until messageLinkEnd) {
+                    action()
+                }
+            }
+        }
+        val motionListener = object : EditorMouseMotionAdapter() {
+            override fun mouseMoved(event: EditorMouseEvent) {
+                if (editor.isDisposed) {
+                    return
+                }
+                val inside = event.offset in messageLinkStart until messageLinkEnd
+                editor.contentComponent.cursor = Cursor.getPredefinedCursor(
+                    if (inside) Cursor.HAND_CURSOR else Cursor.DEFAULT_CURSOR
+                )
+            }
+        }
+        editor.addEditorMouseListener(clickListener)
+        editor.addEditorMouseMotionListener(motionListener)
+        messageLinkMouseListener = clickListener
+        messageLinkMotionListener = motionListener
+    }
 
     /** 编辑器统一配置：行号 + 折叠栏 + 编辑器字体。 */
     private fun EditorTextField.configureEditor() {
@@ -3361,13 +3488,24 @@ internal class DebugResultView(
         refreshMeta()
     }
 
-    /** 普通提示（容器未启动、启动失败等）：不展示元信息行。 */
-    fun showMessage(text: String) {
+    /**
+     * 普通提示（容器未启动、启动失败等）：不展示元信息行。
+     *
+     * [linkText] 与 [onLink] 同时给出时，正文里最后一处 [linkText] 渲染成
+     * 可点击链接（类型不匹配阻断时的定位入口）；不用气泡，直接写在 Result 窗口。
+     */
+    fun showMessage(text: String, linkText: String? = null, onLink: (() -> Unit)? = null) {
         stopLoading()
         resetResultState()
         metaPanel.isVisible = false
         refreshKindControl()
         showBody(text, ResultLanguage.TEXT)
+        if (linkText != null && onLink != null) {
+            messageLinkText = linkText
+            messageLinkAction = onLink
+            // 编辑器已创建时直接挂上；否则由 onEditorAdded 补挂
+            plainField.getEditor(false)?.let { installMessageLink(it) }
+        }
         refreshMeta()
     }
 
@@ -4016,6 +4154,8 @@ internal class DebugResultView(
      * 逻辑语言与工具栏能力仍按 [language] 保留。
      */
     private fun showBody(text: String, language: ResultLanguage) {
+        // 正文即将替换：旧消息里的定位链接先摘除，避免残留可点击区
+        clearMessageLink()
         // 记住原始正文：切换单行显示时按原样重绘，换行不会永久丢失
         lastShownBody = text
         displayLanguage = language
@@ -5350,6 +5490,35 @@ internal class DebugResultView(
         val editor = field.getEditor(true) ?: return null
         installFoldRegions(editor, languageOfCard(currentCard))
         return editor
+    }
+
+    /** 消息链接是否已挂到正文编辑器；测试用于断言阻断提示的可点击区。 */
+    internal fun messageLinkActiveForTest(): Boolean =
+        messageLinkHighlighter?.isValid == true
+
+    /** 在链接文字中部模拟一次左键按下；返回是否命中并派发了事件。 */
+    internal fun clickMessageLinkForTest(): Boolean {
+        val editor = messageLinkEditor ?: return false
+        if (editor.isDisposed || messageLinkHighlighter?.isValid != true || messageLinkStart < 0) {
+            return false
+        }
+        val position = editor.offsetToVisualPosition(messageLinkStart + 1)
+        val point = editor.visualPositionToXY(position)
+        val component = editor.contentComponent
+        component.dispatchEvent(
+            MouseEvent(
+                component,
+                MouseEvent.MOUSE_PRESSED,
+                System.currentTimeMillis(),
+                0,
+                point.x,
+                point.y + editor.lineHeight / 2,
+                1,
+                false,
+                MouseEvent.BUTTON1
+            )
+        )
+        return true
     }
 
     internal fun foldRegionCountForTest(): Int = foldRegionCount()

@@ -2908,19 +2908,33 @@ class LuckyNavigatorPanel(
         restoringDebugSession = true
         refreshDebugCards()
         val model = lastModel
-        ReadAction.nonBlocking<List<DebugPanelRequest>> {
-            saved.mapNotNull { persisted -> resolveSessionRequest(persisted, model) }
+        // submit 后后台线程执行前索引可能重新进入 dumb 模式（如 Maven 导入），
+        // 此时 resolveSessionRequest 会抛 IndexNotReadyException；与 discoverContainers
+        // 相同，用 null 哨兵触发智能模式重试
+        ReadAction.nonBlocking<List<DebugPanelRequest>?> {
+            if (DumbService.isDumb(project)) null
+            else saved.mapNotNull { persisted -> resolveSessionRequest(persisted, model) }
         }.finishOnUiThread(ModalityState.nonModal()) { requests ->
-            if (!disposed && !project.isDisposed) {
-                requests.forEach { request ->
-                    showDebugPanel(request.target, request.siblings, activate = false, persisted = request.persisted)
+            if (disposed || project.isDisposed) {
+                return@finishOnUiThread
+            }
+            if (requests == null) {
+                // 索引尚未就绪：等智能模式恢复后再重试
+                restoringDebugSession = false
+                refreshDebugCards()
+                DumbService.getInstance(project).runWhenSmart {
+                    if (!disposed) restoreDebugSession()
                 }
-                // 选中上次停在的标签；目标已失效时保留最后打开的一个
-                debugSessionStore.selectedTabKey()?.let { key ->
-                    debugTabs.firstOrNull { sessionKey(it.panel.target) == key }
-                        ?.info
-                        ?.let { info -> debugPageTabs.select(info, false) }
-                }
+                return@finishOnUiThread
+            }
+            requests.forEach { request ->
+                showDebugPanel(request.target, request.siblings, activate = false, persisted = request.persisted)
+            }
+            // 选中上次停在的标签；目标已失效时保留最后打开的一个
+            debugSessionStore.selectedTabKey()?.let { key ->
+                debugTabs.firstOrNull { sessionKey(it.panel.target) == key }
+                    ?.info
+                    ?.let { info -> debugPageTabs.select(info, false) }
             }
             restoringDebugSession = false
             refreshDebugCards()

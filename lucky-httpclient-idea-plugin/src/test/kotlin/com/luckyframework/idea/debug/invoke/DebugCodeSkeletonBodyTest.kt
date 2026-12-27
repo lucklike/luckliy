@@ -271,6 +271,35 @@ class DebugCodeSkeletonBodyTest {
     }
 
     @Test
+    fun `entry javadoc with a semicolon line is not duplicated`() {
+        // 回归：label Java 骨架的 javadoc 含一行以 ; 结尾（“...instance;”），
+        // 旧逻辑在此提前停止回溯，导致注释前半被当成方法之前的成员保留，
+        // 与模板自带的完整 javadoc 拼出重复块。
+        val docTemplate = """
+            import org.springframework.stereotype.Component;
+
+            @Component
+            public class LuckyDebugArg0 {
+                /**
+                 * Build the argument value handed to the target method.
+                 *
+                 * The launcher injects fields. Return a EventListener instance;
+                 * keep the class name, @Component and this create() signature.
+                 */
+                public EventListener create() throws Throwable {
+                    return null;
+                }
+            }
+        """.trimIndent()
+        val current = docTemplate.replace("public class LuckyDebugArg0", "public class Renamed")
+        val merged = DebugCodeSkeletonBody.merge(docTemplate, current)
+        // javadoc 只出现一次，且整体与原始骨架一致
+        assertEquals(1, Regex("""Build the argument value handed""").findAll(merged).count())
+        assertEquals(1, merged.split("*/").size - 1)
+        assertEquals(docTemplate, merged)
+    }
+
+    @Test
     fun `identical body keeps the template unchanged`() {
         assertEquals(template, DebugCodeSkeletonBody.merge(template, template))
     }
