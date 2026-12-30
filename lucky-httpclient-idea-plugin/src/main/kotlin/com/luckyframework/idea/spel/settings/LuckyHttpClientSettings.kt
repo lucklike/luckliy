@@ -8,6 +8,18 @@ import com.intellij.openapi.components.service
 import com.luckyframework.idea.debug.protocol.DebugProtocol
 
 /**
+ * 导航栏开启包名展示后的两种组织方式。
+ *
+ * - [FLATTEN]：每个完整包名各占一行，平铺展开（默认，沿用旧行为）。
+ * - [TREE]：按 `.` 把包名拆成段、共享前缀合并成层级节点，类似 IDEA 内置的
+ *   Project 视图，长包名不再撑满一行。
+ */
+enum class LuckyPackageNamesMode {
+    FLATTEN,
+    TREE
+}
+
+/**
  * 插件全局设置。
  *
  * 默认启用；关闭后所有 SpEL 编辑器能力（高亮、补全、跳转、检查）立即失效，
@@ -43,6 +55,7 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         var stdConfigMissingHint: Boolean = true,
         var environmentPreviewEnabled: Boolean = true,
         var showPackageNames: Boolean = true,
+        var packageNamesMode: String = "FLATTEN",
         var topPageCompactMode: Boolean = false,
         var debugWebServerEnabled: Boolean = false,
         var debugHeaderShowsMethodPath: Boolean = true,
@@ -101,6 +114,17 @@ class LuckyHttpClientSettings : PersistentStateComponent<LuckyHttpClientSettings
         get() = state.showPackageNames
         set(value) {
             state.showPackageNames = value
+        }
+
+    /**
+     * 包名展示模式：仅在 [isShowPackageNames] 开启时生效，决定包节点是平铺
+     * 展开还是按段折叠成树。非法或旧版缺失值回退 [LuckyPackageNamesMode.FLATTEN]。
+     */
+    var packageNamesMode: LuckyPackageNamesMode
+        get() = runCatching { LuckyPackageNamesMode.valueOf(state.packageNamesMode) }
+            .getOrDefault(LuckyPackageNamesMode.FLATTEN)
+        set(value) {
+            state.packageNamesMode = value.name
         }
 
     /**

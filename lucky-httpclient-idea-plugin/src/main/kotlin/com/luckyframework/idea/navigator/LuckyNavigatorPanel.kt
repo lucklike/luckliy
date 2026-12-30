@@ -92,6 +92,7 @@ import com.luckyframework.idea.spel.component.ComponentIconResolver
 import com.luckyframework.idea.spel.highlight.SpelColorSettingsPage
 import com.luckyframework.idea.spel.settings.LuckyHttpClientConfigurable
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
+import com.luckyframework.idea.spel.settings.LuckyPackageNamesMode
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.std.StdHttpClientIndex
 import com.luckyframework.idea.ui.LoadingHintLabel
@@ -1077,16 +1078,21 @@ class LuckyNavigatorPanel(
                 } else {
                     DefaultMutableTreeNode(NodeData.Group(container.name, group))
                 }
-            for (pkg in group.packages) {
-                if (showPackageNames) {
-                    val packageTreeNode =
-                        DefaultMutableTreeNode(NodeData.Package(container.name, group.title, pkg))
-                    addComponents(container.name, pkg.components, packageTreeNode)
-                    groupTreeNode.add(packageTreeNode)
-                } else {
-                    // 关闭包名后组件直接挂在分组下，不再插入包节点
-                    addComponents(container.name, pkg.components, groupTreeNode)
-                }
+            when {
+                // 关闭包名：组件直接挂在分组下，不插入包节点
+                !showPackageNames ->
+                    group.packages.forEach { addComponents(container.name, it.components, groupTreeNode) }
+                // 树结构：按 `.` 把包名拆段、共享前缀合并成层级节点
+                packageNamesTreeMode ->
+                    addPackageTree(container.name, group.title, group.packages, groupTreeNode)
+                // 平铺展开：每个完整包名单独一行
+                else ->
+                    for (pkg in group.packages) {
+                        val packageTreeNode =
+                            DefaultMutableTreeNode(NodeData.Package(container.name, group.title, pkg))
+                        addComponents(container.name, pkg.components, packageTreeNode)
+                        groupTreeNode.add(packageTreeNode)
+                    }
             }
             if (groupTreeNode !== containerTreeNode) {
                 containerTreeNode.add(groupTreeNode)
@@ -1123,6 +1129,77 @@ class LuckyNavigatorPanel(
     /** 导航树是否展示包名：关闭后不渲染包节点，也不展示包名副标题。 */
     private val showPackageNames: Boolean
         get() = LuckyHttpClientSettings.getInstance().isShowPackageNames
+
+    /** 仅在开启包名展示时生效：以树结构按段组织包名，而非平铺展开。 */
+    private val packageNamesTreeMode: Boolean
+        get() = showPackageNames &&
+            LuckyHttpClientSettings.getInstance().packageNamesMode == LuckyPackageNamesMode.TREE
+
+    /**
+     * 以树结构组织分组下的包：按 `.` 把完整包名拆成段，共享前缀的包合并到
+     * 同一父节点下（类似 IDEA Project 视图）。每段一个节点，最末段承载该包
+     * 的组件；若某包同时是另一包的前缀，则其组件与子段并列挂在同一节点下。
+     */
+    private fun addPackageTree(
+        project: String,
+        groupTitle: String,
+        packages: List<LuckyPackageNode>,
+        parent: DefaultMutableTreeNode
+    ) {
+        val rootTrie = PkgTrieNode("", "")
+        for (pkg in packages) {
+            var cur = rootTrie
+            var acc = ""
+            for (seg in pkg.name.split('.')) {
+                acc = if (acc.isEmpty()) seg else "$acc.$seg"
+                cur = cur.children.getOrPut(seg) { PkgTrieNode(seg, acc) }
+            }
+            cur.pkg = pkg
+        }
+        rootTrie.children.values.forEach { parent.add(buildPackageSegNode(project, groupTitle, it)) }
+    }
+
+    /**
+     * 递归把前缀树节点转成导航树节点：子包段在前，本段自身的组件在后。
+     *
+     * 对齐 IDEA「Compact Middle Packages」：当一段自身没有组件且只有唯一子包时，
+     * 沿链向下合并成一行点分全名（如 `com.lucklike.auth`），直到遇到分叉、
+     * 自身有组件或叶子才停；未发生合并时仍只显示单个段名。
+     */
+    private fun buildPackageSegNode(
+        project: String,
+        groupTitle: String,
+        node: PkgTrieNode
+    ): DefaultMutableTreeNode {
+        var tail = node
+        var displayName = node.segName
+        while (tail.pkg?.components.isNullOrEmpty() && tail.children.size == 1) {
+            tail = tail.children.values.first()
+            displayName = "$displayName.${tail.segName}"
+        }
+        val treeNode = DefaultMutableTreeNode(
+            NodeData.PackageSeg(
+                project,
+                groupTitle,
+                tail.fullPath,
+                displayName,
+                countPackageComponents(node)
+            )
+        )
+        tail.children.values.forEach { treeNode.add(buildPackageSegNode(project, groupTitle, it)) }
+        addComponents(project, tail.pkg?.components.orEmpty(), treeNode)
+        return treeNode
+    }
+
+    /** 该包段子树（含自身包）内的组件总数，用于树形模式下的计数徽标。 */
+    private fun countPackageComponents(node: PkgTrieNode): Int =
+        (node.pkg?.components?.size ?: 0) + node.children.values.sumOf { countPackageComponents(it) }
+
+    /** 树形包名组织的临时前缀树节点：按段聚合共享前缀的包。 */
+    private class PkgTrieNode(val segName: String, val fullPath: String) {
+        val children = LinkedHashMap<String, PkgTrieNode>()
+        var pkg: LuckyPackageNode? = null
+    }
 
     private fun showMessage(text: String) {
         root.removeAllChildren()
@@ -1204,6 +1281,7 @@ class LuckyNavigatorPanel(
         is NodeData.Project -> "project:${data.node.kind.name}:${data.node.name}"
         is NodeData.Group -> "group:${data.project}/${data.group.title}"
         is NodeData.Package -> "package:${data.project}/${data.groupTitle}/${data.node.name}"
+        is NodeData.PackageSeg -> "packageSeg:${data.project}/${data.groupTitle}/${data.fullPath}"
         // 同一实现类可能注册多个 Bean：Bean 节点的展开状态按 类名+Bean 名 记忆
         is NodeData.Component ->
             "component:${data.project}/${data.node.qualifiedName}" +
@@ -4551,6 +4629,17 @@ class LuckyNavigatorPanel(
                 }
             }
         )
+        // 包名展示模式子菜单：仅在开启包名展示时可用，二选一（平铺展开 / 树结构）
+        val modeGroup = object : DefaultActionGroup("Package Names Display", true) {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun update(event: AnActionEvent) {
+                event.presentation.isEnabledAndVisible = settings.isShowPackageNames
+            }
+        }
+        modeGroup.add(packageModeToggle("Flatten", LuckyPackageNamesMode.FLATTEN, settings))
+        modeGroup.add(packageModeToggle("Tree", LuckyPackageNamesMode.TREE, settings))
+        group.add(modeGroup)
         group.add(
             object : ToggleAction(
                 "Compact Mode",
@@ -4585,6 +4674,26 @@ class LuckyNavigatorPanel(
             .createActionPopupMenu(SETTINGS_POPUP_PLACE, group)
         popup.setTargetComponent(component)
         popup.component.show(anchor, 0, anchor.height)
+    }
+
+    /** 齿轮菜单「Show Package Names」子菜单里的单项：选中即切换包名展示模式。 */
+    private fun packageModeToggle(
+        label: String,
+        mode: LuckyPackageNamesMode,
+        settings: LuckyHttpClientSettings
+    ): ToggleAction = object : ToggleAction(label) {
+        override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+        override fun isSelected(event: AnActionEvent): Boolean = settings.packageNamesMode == mode
+
+        override fun setSelected(event: AnActionEvent, state: Boolean) {
+            // 单选语义：再次点击当前项不取消，只接受选中动作
+            if (!state) {
+                return
+            }
+            settings.packageNamesMode = mode
+            renderFiltered()
+        }
     }
 
     /** 齿轮菜单「Lucky HttpClient Settings...」：打开 Settings | Tools | Lucky HttpClient。 */
@@ -4701,6 +4810,15 @@ class LuckyNavigatorPanel(
             val node: LuckyPackageNode
         ) : NodeData()
 
+        /** 树形包名模式下的包段节点：`fullPath` 为到该段为止的完整包名。 */
+        data class PackageSeg(
+            val project: String,
+            val groupTitle: String,
+            val fullPath: String,
+            val shortName: String,
+            val componentCount: Int
+        ) : NodeData()
+
         data class Component(val project: String, val node: LuckyComponentNode) : NodeData()
         data class Item(val node: LuckyItemNode) : NodeData()
         data class Message(val text: String) : NodeData()
@@ -4761,6 +4879,13 @@ class LuckyNavigatorPanel(
                     appendHighlighted(data.node.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
                     append("  ${data.node.components.size}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     toolTipText = data.node.name
+                }
+
+                is NodeData.PackageSeg -> {
+                    icon = AllIcons.Nodes.Package
+                    appendHighlighted(data.shortName, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                    append("  ${data.componentCount}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    toolTipText = data.fullPath
                 }
 
                 is NodeData.Component -> {
