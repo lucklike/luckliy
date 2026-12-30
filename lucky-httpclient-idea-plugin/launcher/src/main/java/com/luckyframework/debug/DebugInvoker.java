@@ -11,10 +11,12 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * invoke 请求的执行器：定位接口方法、取代理对象、绑定参数、编码结果。
+ * invoke 请求的执行器：定位接口方法、取执行目标、绑定参数、编码结果。
  *
- * 代理对象来自容器中的 __luckyHttpClientProxyFactory__，
- * 与 starter 内部注入使用的入口完全一致。
+ * 默认（invokeMode=proxy）目标来自容器中的 __luckyHttpClientProxyFactory__，
+ * 与 starter 内部注入使用的入口完全一致；invokeMode=bean 时目标改为容器
+ * 管理的真实 Spring 单例（getBean，含 AOP 代理与内部状态），方法按实例
+ * 实际类定位，供普通 Bean 方法调试使用。
  */
 final class DebugInvoker {
 
@@ -79,12 +81,21 @@ final class DebugInvoker {
 
             ClassLoader loader = Thread.currentThread().getContextClassLoader();
             Class<?> apiClass = loadClass(className, loader);
-            Method method = findMethod(apiClass, methodName, request.path("parameterTypes"));
+            String mode = DebugJson.text(request, "invokeMode", DebugProtocol.MODE_PROXY);
 
-            // 首次取工厂 bean 会触发 LuckyHttpAutoConfiguration 的完整初始化，
-            // 这段时间属于准备阶段，不计入方法执行耗时
-            Object factory = container.factory();
-            Object proxy = proxyOf(factory, apiClass);
+            Method method;
+            Object target;
+            if (DebugProtocol.MODE_BEAN.equals(mode)) {
+                // 首次取 bean 会触发单例创建/容器初始化，属于准备阶段
+                target = container.bean(DebugJson.text(request, "beanName", ""), apiClass);
+                // 按实例实际类定位：JDK/CGLIB 代理上可调用的方法集合才是真相，
+                // 声明类独有而代理未实现的方法直接报 METHOD_NOT_FOUND
+                method = findMethod(target.getClass(), methodName, request.path("parameterTypes"));
+            } else {
+                method = findMethod(apiClass, methodName, request.path("parameterTypes"));
+                Object factory = container.factory();
+                target = proxyOf(factory, apiClass);
+            }
             // 继承方法的参数是父接口类型变量，先按组件类展开，避免 JSON 参数退化成 Map
             Type[] parameterTypes = DebugGenericTypes.parameterTypesOf(method, apiClass);
             Object[] arguments = binder.bind(request.path("arguments"), parameterTypes);
@@ -97,7 +108,7 @@ final class DebugInvoker {
             prepareEndNs = System.nanoTime();
             Object result;
             try {
-                result = method.invoke(proxy, arguments);
+                result = method.invoke(target, arguments);
             } catch (InvocationTargetException e) {
                 executeEndNs = System.nanoTime();
                 Throwable cause = e.getCause() == null ? e : e.getCause();
@@ -120,7 +131,8 @@ final class DebugInvoker {
                 executeEndNs = System.nanoTime();
             }
             long encodeStartNs = System.nanoTime();
-            DebugResultEncoder.EncodedResult encoded = encoder.encode(method, result, scripted);
+            DebugResultEncoder.EncodedResult encoded =
+                    encoder.encode(method, result, scripted, container.applicationContext());
             long encodeEndNs = System.nanoTime();
             return new InvocationResult(
                     encoded,

@@ -7,7 +7,6 @@ import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.compiler.CompileScope
 import com.intellij.openapi.compiler.CompilerManager
-import com.intellij.openapi.compiler.CompilerPaths
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.module.Module
@@ -368,14 +367,22 @@ class DebugContainerService(private val project: Project) : Disposable {
         } catch (e: Throwable) {
             return failure(holder, "launcher jar 解压失败：${e.message}")
         }
-        val classpath = when (val result = LauncherClasspath.build(module, launcherJar.toFile())) {
-            is LauncherClasspath.Result.Ok -> result
+        // 读取模块模型（OrderEnumerator / CompilerModuleExtension / VFS）必须在读锁内：
+        // start() 跑在 AppExecutor 后台线程，裸读在 2026.x 平台会返回空或被拒绝，
+        // 又被 LauncherClasspath 里的 runCatching 静默吞成空集合，表现为「模块没有
+        // 编译输出」或 classpath 缺输出目录导致 launcher ClassNotFoundException。
+        // 与 resolveMainClass 的 ReadAction 包裹保持同一口径。
+        val cpResult = ReadAction.compute<LauncherClasspath.Result, RuntimeException> {
+            LauncherClasspath.build(module, launcherJar.toFile())
+        }
+        val classpath = when (cpResult) {
+            is LauncherClasspath.Result.Ok -> cpResult
             is LauncherClasspath.Result.Empty -> return failure(holder, "classpath 为空：模块没有生产输出或依赖")
             is LauncherClasspath.Result.TooLong -> {
                 holder.state = State.FAILED
-                holder.failure = "classpath 长度 ${result.length} 超过命令行上限 ${result.limit}"
+                holder.failure = "classpath 长度 ${cpResult.length} 超过命令行上限 ${cpResult.limit}"
                 notifyChanged(module)
-                return StartResult.ClasspathTooLong(result.length, result.limit, result.sample)
+                return StartResult.ClasspathTooLong(cpResult.length, cpResult.limit, cpResult.sample)
             }
         }
         val javaExecutable = javaExecutable(module)
@@ -383,7 +390,10 @@ class DebugContainerService(private val project: Project) : Disposable {
 
         if (verifyCompiled) {
             // 只校验生产输出；测试输出中的同名类不能证明主类可启动。
-            val outputDirs = listOfNotNull(CompilerPaths.getModuleOutputPath(module, false)).map(::File)
+            // 与 LauncherClasspath 构建子进程 classpath 用同一套取法（CompilerModuleExtension.getOutputRoots(false)），保持口径一致。
+            val outputDirs = ReadAction.compute<List<String>, RuntimeException> {
+                LauncherClasspath.moduleProductionOutputs(module)
+            }.map(::File)
             if (!MainClassOutputCheck.isCompiled(outputDirs, classpath.entries, mainClass)) {
                 val message = if (outputDirs.none { it.isDirectory }) {
                     "主类 $mainClass 尚未编译：模块没有编译输出，请先 Build Project 再启动调试容器"
@@ -424,6 +434,7 @@ class DebugContainerService(private val project: Project) : Disposable {
             holder.failure = null
             CompilationWatcher.getInstance(project).watch(module)
             notifyChanged(module)
+            fetchRuntimeBeans(holder)
             StartResult.Ready(snapshot(holder))
         } catch (e: ContainerStartException) {
             failure(holder, e.message ?: "容器启动失败")
@@ -443,6 +454,7 @@ class DebugContainerService(private val project: Project) : Disposable {
         notifyChanged(holder.module)
         runCatching { handle?.close() }
         holder.handle = null
+        RuntimeBeansService.getInstance(project).invalidate(holder.module.name)
         CompilationWatcher.getInstance(project).unwatch(holder.module)
         holder.state = State.STOPPED
         notifyChanged(holder.module)
@@ -487,6 +499,7 @@ class DebugContainerService(private val project: Project) : Disposable {
             notifyChanged(holder.module)
             runCatching { holder.handle?.close() }
             holder.handle = null
+            RuntimeBeansService.getInstance(project).invalidate(holder.module.name)
             CompilationWatcher.getInstance(project).unwatch(holder.module)
 
             // startLocked 之外的解析/校验步骤也可能抛异常；自动重启没有调用方
@@ -713,8 +726,40 @@ class DebugContainerService(private val project: Project) : Disposable {
         holder.debugActive = false
         holder.debugPort = null
         holder.failure = message
+        RuntimeBeansService.getInstance(project).invalidate(holder.module.name)
         notifyChanged(holder.module)
         return StartResult.Failed(message, holder.logs.tail())
+    }
+
+    /**
+     * 容器就绪后拉取运行期 Bean 清单（OP_BEANS）。
+     *
+     * RPC 阻塞在 socket 上，放后台线程执行；结果写入 [RuntimeBeansService]
+     * 并通知导航树重建该模块子树。写入前重新校验 handle 仍是当前容器：
+     * 自动重启可能已换掉进程，迟到的旧进程结果不能覆盖新清单。
+     * 拉取失败清除缓存回退静态扫描，不重试。
+     */
+    private fun fetchRuntimeBeans(holder: Holder) {
+        val handle = holder.handle ?: return
+        val moduleName = holder.module.name
+        AppExecutorUtil.getAppExecutorService().execute {
+            val response = runCatching {
+                handle.client.request(
+                    DebugRequest(DebugRpcClient.newId(), DebugProtocol.OP_BEANS, JsonObject()),
+                    RuntimeBeansService.FETCH_TIMEOUT_MILLIS
+                )
+            }.getOrNull()
+            if (project.isDisposed || holder.handle !== handle) {
+                return@execute
+            }
+            val service = RuntimeBeansService.getInstance(project)
+            val parsed = if (response?.ok == true) RuntimeBeansService.parse(response.payload) else null
+            if (parsed != null) {
+                service.update(moduleName, parsed)
+            } else {
+                service.invalidate(moduleName)
+            }
+        }
     }
 
     private fun holderOf(module: Module): Holder =

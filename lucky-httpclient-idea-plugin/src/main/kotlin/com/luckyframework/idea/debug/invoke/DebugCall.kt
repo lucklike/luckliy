@@ -27,6 +27,8 @@ import com.luckyframework.idea.std.StdHttpClientIndex
  * [httpMethod]/[baseUrl]/[requestPath] 与侧边栏同一套解析规则，供调试
  * 面板头部按“方法徽标 + 完整路径”展示；非 HTTP 方法保持为空。
  * [returnType] 是返回值的字段结构，只用于 Result JSON 的行尾注释。
+ * [invokeMode] 决定 launcher 取执行目标的方式：proxy（缺省，Lucky 组件
+ * 代理对象）或 bean（容器真实单例）；bean 模式下 [beanName] 优先于类名定位。
  */
 data class DebugTarget(
     val moduleName: String,
@@ -37,7 +39,9 @@ data class DebugTarget(
     val httpMethod: String? = null,
     val baseUrl: String? = null,
     val requestPath: String? = null,
-    val returnType: DebugParameter? = null
+    val returnType: DebugParameter? = null,
+    val invokeMode: String = DebugProtocol.MODE_PROXY,
+    val beanName: String? = null
 ) {
 
     /**
@@ -66,8 +70,17 @@ object DebugTargetFactory {
      * [ownerClass] 是方法向外暴露的组件类：方法可能声明在父接口/父类中，
      * 代理对象、baseUrl 与 YAML 配置都属于组件类而不是声明类。未指定时
      * 使用方法的声明类。
+     *
+     * [beanName] 非空时目标是容器真实单例（Spring Beans 分组入口）：
+     * 执行模式切到 bean，launcher 按名字 getBean；HTTP 路径信息不再解析，
+     * 因为 Bean 方法不是远程接口。
      */
-    fun of(module: Module, method: PsiMethod, ownerClass: PsiClass? = null): DebugTarget? {
+    fun of(
+        module: Module,
+        method: PsiMethod,
+        ownerClass: PsiClass? = null,
+        beanName: String? = null
+    ): DebugTarget? {
         val psiClass = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return null
         val className = psiClass.qualifiedName ?: return null
         val collector = DebugParameterCollector()
@@ -76,6 +89,19 @@ object DebugTargetFactory {
         // 签名是展示文本，用组件视角；协议里的 parameterTypes 保持声明视角
         val signature = "${method.name}(${parameters.joinToString(", ") { it.displayTypeName }})"
         val project = module.project
+        val bean = beanName?.takeIf { it.isNotBlank() }
+        if (bean != null) {
+            return DebugTarget(
+                moduleName = module.name,
+                className = className,
+                methodName = method.name,
+                parameters = parameters,
+                signature = signature,
+                returnType = collector.collectReturnType(method, psiClass),
+                invokeMode = DebugProtocol.MODE_BEAN,
+                beanName = bean
+            )
+        }
         val entry = StdHttpClientIndex.getInstance(project).entryOf(psiClass)
         val apiId = LuckyRequestInfo.apiIdOf(entry, method)
         val httpMethod = LuckyRequestInfo.httpMethodOf(method, entry, apiId)
@@ -260,6 +286,8 @@ class DebugCallExecutor(
         val payload = JsonObject().apply {
             addProperty("className", target.className)
             addProperty("methodName", target.methodName)
+            addProperty("invokeMode", target.invokeMode)
+            target.beanName?.takeIf { it.isNotBlank() }?.let { addProperty("beanName", it) }
             add("parameterTypes", JsonArray().apply {
                 target.parameterTypes.forEach { add(it) }
             })

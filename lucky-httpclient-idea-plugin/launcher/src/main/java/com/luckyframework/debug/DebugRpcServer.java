@@ -198,6 +198,9 @@ final class DebugRpcServer {
             if (DebugProtocol.OP_INVOKE.equals(op)) {
                 return invoke(id, request);
             }
+            if (DebugProtocol.OP_BEANS.equals(op)) {
+                return beans(id);
+            }
             if (DebugProtocol.OP_BUNDLE_ITEM.equals(op)) {
                 return bundleItem(id, request);
             }
@@ -253,6 +256,25 @@ final class DebugRpcServer {
         ObjectNode header = ok(id, DebugProtocol.OP_INVOKE, result.encoded.payload);
         putTiming(header, result.prepareMs, result.executeMs, result.encodeMs);
         return new ResponseFrame(header, result.encoded.body);
+    }
+
+    /**
+     * OP_BEANS：返回运行期容器的 Bean 定义清单，IDE 侧据此校正静态 PSI 扫描。
+     * 容器未就绪时的错误码与 invoke 一致，保证插件端用同一套状态提示。
+     */
+    private ResponseFrame beans(String id) throws DebugException {
+        if (!DebugProtocol.STATE_READY.equals(container.state())) {
+            String code = DebugProtocol.STATE_FAILED.equals(container.state())
+                    ? DebugProtocol.ERROR_CONTAINER_FAILED
+                    : DebugProtocol.ERROR_CONTAINER_STARTING;
+            String message = container.failureMessage() == null
+                    ? "容器状态: " + container.state()
+                    : container.failureMessage();
+            return frame(error(id, DebugProtocol.OP_BEANS, code, message, container.failureStack()));
+        }
+        ObjectNode payload = DebugJson.object();
+        payload.set("beans", container.beanDefinitions());
+        return frame(ok(id, DebugProtocol.OP_BEANS, payload));
     }
 
     /** 注册结果会话并返回 resultId；注册前清理过期会话与超出数量上限的旧会话。 */

@@ -107,7 +107,15 @@ data class DebugCallRecord(
      * -1 表示容器在调用前已就绪（或旧记录未采集）。它不属于
      * [elapsedMs]，只有单独展示才能解释“为什么这次等得久”。
      */
-    val startupMs: Long = -1L
+    val startupMs: Long = -1L,
+    /**
+     * 容器单例模式的 Bean 名（invokeMode=bean）；null 表示 Lucky 代理调用。
+     *
+     * 同一类既是被调试组件又是容器 Bean 时，两种执行模式的目标语义不同：
+     * 打开历史记录重建调试页时要按它回到 bean 模式，不能静默退化为代理。
+     * 旧版本记录没有该字段，读取后为 null。
+     */
+    val beanName: String? = null
 ) {
 
     /** 方法全名；不同类的同名方法在列表中仍可区分。 */
@@ -153,6 +161,8 @@ data class DebugCallRecord(
             className == other.className &&
             methodName == other.methodName &&
             parameterTypes == other.parameterTypes &&
+            // bean 与 proxy 语义不同：同方法同参数也不能互相顶替去重
+            beanName == other.beanName &&
             argumentMode == other.argumentMode &&
             scriptSource == other.scriptSource &&
             when (argumentMode) {
@@ -251,7 +261,8 @@ object DebugCallRecordFactory {
             returnType = returnType,
             resultKind = (outcome as? DebugCallOutcome.Success)?.kind,
             resultText = result,
-            truncated = false
+            truncated = false,
+            beanName = target.beanName
         )
     }
 

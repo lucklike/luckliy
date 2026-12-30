@@ -12,6 +12,8 @@ import com.intellij.psi.util.CachedValue
 import com.intellij.psi.util.CachedValueProvider
 import com.intellij.psi.util.CachedValuesManager
 import com.luckyframework.idea.LuckyModificationTrackers
+import com.luckyframework.idea.debug.container.RuntimeBeansService
+import com.luckyframework.idea.spel.spring.SpringBeanModelBridge
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.std.StdAnnotationValues
 
@@ -66,6 +68,54 @@ internal object LuckyComponentKinds {
             }
         }
         return localKind(psiClass)?.let { it != LuckyGroupKind.FUNCTION } ?: false
+    }
+
+    /**
+     * 方法所属类是否是可调试的普通 Spring Bean；是则返回其主 Bean 名。
+     *
+     * 与导航树 Spring 容器同源（[SpringBeanModelBridge]）：树里能出现的 Bean，
+     * 编辑器 gutter 才补小飞机，两处能力不分叉。Lucky 组件（`@HttpClient` /
+     * `@StdHttpClient` / `@LuckyComponent`）已由 [isDebugApiMethod] 覆盖并走
+     * 代理执行，不进这里；本函数只补「非 Lucky 组件的容器单例」，返回的
+     * Bean 名用于按 `getBean` 单例模式（invokeMode=bean）打开调试页。
+     *
+     * 结果按 Java 声明结构版本缓存，避免每次高亮对每个方法重复扫描模块 Bean 清单。
+     */
+    fun springBeanDebugName(method: PsiMethod): String? {
+        if (method.isConstructor || method.hasModifierProperty(PsiModifier.STATIC)) {
+            return null
+        }
+        val psiClass = method.containingClass ?: return null
+        if (psiClass.isAnnotationType) {
+            return null
+        }
+        return springBeanNameOf(psiClass)
+    }
+
+    private val BEAN_NAME_KEY: Key<CachedValue<String?>> =
+        Key.create("lucky.spring.bean.name.cache")
+
+    private fun springBeanNameOf(psiClass: PsiClass): String? =
+        CachedValuesManager.getCachedValue(psiClass, BEAN_NAME_KEY) {
+            CachedValueProvider.Result.create(
+                computeSpringBeanName(psiClass),
+                LuckyModificationTrackers.structure(psiClass.project),
+                RuntimeBeansService.getInstance(psiClass.project).modificationTracker
+            )
+        }
+
+    private fun computeSpringBeanName(psiClass: PsiClass): String? {
+        val className = psiClass.qualifiedName ?: return null
+        // 与导航树 Spring 容器严格同源：树按 beansOfModule（静态模型 + 兜底索引
+        // + 运行期容器校正）收集 Bean，gutter 必须走同一入口。早期用 beans(psiClass)
+        // 只拿到静态模型 + 兜底，没有运行期校正：仅由运行期清单暴露的 Bean（如未配
+        // Spring facet 时静态模型看不到的 @Service 单例）在树里有节点、编辑器却没有
+        // 小飞机，两处能力分叉。
+        val module = SpringBeanModelBridge.moduleOf(psiClass) ?: return null
+        val beans = runCatching { SpringBeanModelBridge.beansOfModule(module) }.getOrNull() ?: return null
+        return beans.firstOrNull { bean ->
+            bean.beanClass?.qualifiedName == className || bean.typeText == className
+        }?.name
     }
 
     /**

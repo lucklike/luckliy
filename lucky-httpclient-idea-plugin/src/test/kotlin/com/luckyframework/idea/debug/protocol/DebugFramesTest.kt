@@ -103,11 +103,14 @@ class DebugFramesTest {
     @Test
     fun `module constants stay aligned with launcher`() {
         // 这些值被 launcher 的 DebugProtocol 逐字复制，改动必须两端同步
-        assertEquals(4, DebugProtocol.VERSION)
+        assertEquals(6, DebugProtocol.VERSION)
         assertEquals("LUCKY_DEBUG_PORT=", DebugProtocol.PORT_PREFIX)
         assertEquals("__luckyHttpClientProxyFactory__", DebugProtocol.FACTORY_BEAN_NAME)
         assertEquals("hello", DebugProtocol.OP_HELLO)
         assertEquals("bundleItem", DebugProtocol.OP_BUNDLE_ITEM)
+        assertEquals("beans", DebugProtocol.OP_BEANS)
+        assertEquals("proxy", DebugProtocol.MODE_PROXY)
+        assertEquals("bean", DebugProtocol.MODE_BEAN)
         assertEquals("READY", DebugProtocol.STATE_READY)
         assertEquals("BEAN_MISSING", DebugErrorCode.BEAN_MISSING.code)
         assertEquals("RESULT_EXPIRED", DebugErrorCode.RESULT_EXPIRED.code)

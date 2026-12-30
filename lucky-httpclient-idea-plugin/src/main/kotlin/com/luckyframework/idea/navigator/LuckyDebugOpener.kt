@@ -23,11 +23,16 @@ class LuckyDebugOpener(private val project: Project) {
     /** 面板尚未创建时挂起的调试目标。 */
     private var pendingMethod: PsiMethod? = null
 
+    /** 挂起目标的 Bean 名；非空表示按容器单例（Run With）打开的 Spring Bean 方法。 */
+    private var pendingBeanName: String? = null
+
     fun attach(panel: LuckyNavigatorPanel) {
         this.panel = panel
         val method = pendingMethod ?: return
+        val beanName = pendingBeanName
         pendingMethod = null
-        panel.openDebugMethod(method)
+        pendingBeanName = null
+        panel.openDebugMethod(method, beanName = beanName)
     }
 
     fun detach(panel: LuckyNavigatorPanel) {
@@ -41,8 +46,12 @@ class LuckyDebugOpener(private val project: Project) {
      *
      * 面板已存在时直接打开并确保工具窗口可见；否则先激活 Lucky 工具窗口，
      * 让平台创建内容，面板构造完成后消费挂起的目标。
+     *
+     * [beanName] 非空表示这是普通 Spring Bean 方法：按容器单例（Run With）
+     * 打开。模块归属仍由 [LuckyNavigatorPanel.openDebugMethod] 按类所在模块判定：
+     * 项目内 Bean 直接进对应模块调试页，只有被多个模块引入的依赖 Bean 才弹选。
      */
-    fun open(method: PsiMethod) {
+    fun open(method: PsiMethod, beanName: String? = null) {
         if (project.isDisposed || !method.isValid) {
             return
         }
@@ -50,12 +59,14 @@ class LuckyDebugOpener(private val project: Project) {
         val existing = panel
         if (existing != null) {
             toolWindow?.activate(null, true)
-            existing.openDebugMethod(method)
+            existing.openDebugMethod(method, beanName = beanName)
             return
         }
         pendingMethod = method
+        pendingBeanName = beanName
         if (toolWindow == null) {
             pendingMethod = null
+            pendingBeanName = null
             return
         }
         toolWindow.activate(null, true)

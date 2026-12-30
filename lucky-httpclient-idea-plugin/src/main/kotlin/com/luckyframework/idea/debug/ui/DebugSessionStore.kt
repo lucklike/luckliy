@@ -33,6 +33,14 @@ class DebugSessionStore : PersistentStateComponent<DebugSessionStore.State> {
         var methodName: String = ""
         var parameterTypes: MutableList<String> = ArrayList()
 
+        /**
+         * 容器单例模式的 Bean 名（invokeMode=bean）；null 表示代理目标。
+         *
+         * 同一类既是 Lucky 组件又是容器 Bean 时两种目标各自占标签，
+         * 恢复时据此重建 bean 模式；旧版本会话没有该字段，按代理恢复。
+         */
+        var beanName: String? = null
+
         /** 是否处于统一分屏模式；[layout] 非空时必为 true，恢复失败时作降级依据。 */
         var unifiedMode: Boolean = false
 

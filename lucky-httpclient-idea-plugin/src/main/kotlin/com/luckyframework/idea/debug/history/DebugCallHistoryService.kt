@@ -69,6 +69,8 @@ class DebugCallHistoryService(private val project: Project) :
         var encodeMs: Long = -1
         /** 本次调用前容器启动耗时；调用时容器已就绪或旧记录为 -1。 */
         var startupMs: Long = -1
+        /** 容器单例模式的 Bean 名；旧版本历史没有该字段，读取后为 null（代理调用）。 */
+        var beanName: String? = null
         var returnType: String? = null
         var resultKind: String? = null
         var resultText: String = ""
@@ -261,6 +263,7 @@ class DebugCallHistoryService(private val project: Project) :
         resultText = this@toPersisted.resultText
         // 新记录不再截断，旧历史的 truncated 标记原样保留，详情页仍会提示
         truncated = this@toPersisted.truncated
+        beanName = this@toPersisted.beanName
         tagText = this@toPersisted.tag?.text
         tagColor = this@toPersisted.tag?.color
         tagColorEnd = this@toPersisted.tag?.colorEnd
@@ -298,6 +301,7 @@ class DebugCallHistoryService(private val project: Project) :
         resultKind = resultKind,
         resultText = resultText,
         truncated = truncated,
+        beanName = beanName,
         // 旧版本历史没有标记字段；文案缺失时视为未标记
         tag = tagText?.takeIf { it.isNotBlank() }?.let {
             DebugCallTag(

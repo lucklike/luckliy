@@ -1,0 +1,9 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <!--
+        Navigator config 分组图标：齿轮（Light 主题，中性灰）。
+        轮廓是 16 顶点交替半径的闭合折线（外 6.4 / 内 4.6），与提案效果图同形。
+    -->
+    <path d="M8 1.6L9.76 3.75L12.53 3.47L12.25 6.24L14.4 8L12.25 9.76L12.53 12.53L9.76 12.25L8 14.4L6.24 12.25L3.47 12.53L3.75 9.76L1.6 8L3.75 6.24L3.47 3.47L6.24 3.75Z"
+          stroke="#6E7681" stroke-width="1.3" stroke-linejoin="round"/>
+    <circle cx="8" cy="8" r="2" stroke="#6E7681" stroke-width="1.3"/>
+</svg>

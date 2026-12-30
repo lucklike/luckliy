@@ -4604,6 +4604,8 @@ class DebugNavigatorPanel(
             className = target.className
             methodName = target.methodName
             parameterTypes = target.parameterTypes.toMutableList()
+            // bean 模式的目标恢复后仍按容器单例重建（P4）
+            beanName = target.beanName
             unifiedMode = isUnifiedMode()
             selectedPage = tabs.selectedIndex
             openedPages = tabs.openedPageIds().toMutableList()

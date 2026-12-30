@@ -25,6 +25,7 @@ import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.spel.symbol.SpelSymbol
 import com.luckyframework.idea.spel.symbol.SpelSymbolKind
+import com.luckyframework.idea.spel.spring.SpringBeanModelBridge
 import com.luckyframework.idea.std.StdHttpClientIndex
 
 /**
@@ -40,18 +41,25 @@ enum class LuckyGroupKind(val title: String, val priority: Double) {
     FUNCTION("function", 3.0),
     CONFIG("config", 4.0),
     SUPPORT("support", 5.0),
-    OTHER("other", 6.0)
+    OTHER("other", 6.0),
+
+    /** Spring 容器 Bean；业务与框架分组共用该类型，标题与优先级见构建常量。 */
+    SPRING_BEAN("spring", 7.0)
 }
 
 /**
- * 容器节点类型：项目模块、外部库容器，或外部库中的单个依赖包。
+ * 容器节点类型：项目模块、外部库容器、外部库中的单个依赖包，
+ * 或 Spring Bean 顶层容器。
  *
  * [LIBRARY] 是固定的「External Libraries」节点，[JAR] 是它下面的
  * 单个依赖库（通常是一个三方 jar），按库名区分组件来源。
+ * [SPRING_BEANS] 是固定的「spring components」节点，挂在各自拥有 Bean 的
+ * 模块节点之下（子项目有自己的容器，不与父项目混放），
+ * 容器自带分组/组件（内部不再有模块文件夹）。
  */
-enum class LuckyProjectKind { MODULE, LIBRARY, JAR }
+enum class LuckyProjectKind { MODULE, LIBRARY, JAR, SPRING_BEANS }
 
-/** 顶层节点清单：项目模块按名称排序，外部依赖库固定排在最后。 */
+/** 顶层节点清单：项目模块按名称排序（Spring Beans 容器嵌套在对应模块之下），外部依赖库固定排在最后。 */
 data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
 
     /**
@@ -79,7 +87,8 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
                         .append(component.title).append('\u0001')
                         .append(component.subtitle ?: "\u0000").append('\u0001')
                         .append(component.baseUrl?.text ?: "\u0000").append('\u0001')
-                        .append(component.comment?.text ?: "\u0000").append('\u0002')
+                        .append(component.comment?.text ?: "\u0000").append('\u0001')
+                        .append(component.beanName ?: "\u0000").append('\u0002')
                     for (item in component.items) {
                         append('I').append(item.name).append('\u0001')
                             .append(item.subtitle ?: "\u0000").append('\u0001')
@@ -109,19 +118,23 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
  * 依赖 jar 中的 Lucky 组件（框架内置 API/函数以及三方扩展）先归入
  * 「External Libraries」，再按 jar 分节点，不和当前项目的源码混在一起。
  * [children] 是嵌套的子模块或子依赖库。
+ * [pending] 是懒加载 jar 节点尚未构建的组件来源：构建模型时只产出 jar
+ * 名称与来源清单，分组/包/组件的重活推迟到用户展开节点时
+ * （见 [LuckyNavigatorModelBuilder.loadLibraryJar]）；其余节点恒为空。
  */
-data class LuckyProjectNode(
+data class LuckyProjectNode internal constructor(
     val name: String,
     val groups: List<LuckyGroupNode>,
     val kind: LuckyProjectKind = LuckyProjectKind.MODULE,
-    val children: List<LuckyProjectNode> = emptyList()
+    val children: List<LuckyProjectNode> = emptyList(),
+    internal val pending: List<LuckyNavigatorModelBuilder.LuckySource> = emptyList()
 ) {
 
     /** 该节点自身分组下的组件数。 */
     val ownComponentCount: Int get() = groups.sumOf { it.components.size }
 
-    /** 该节点及全部子节点下的组件总数，用于行内计数。 */
-    val componentCount: Int get() = ownComponentCount + children.sumOf { it.componentCount }
+    /** 该节点及全部子节点下的组件总数（含懒加载 jar 待构建的来源），用于行内计数。 */
+    val componentCount: Int get() = ownComponentCount + pending.size + children.sumOf { it.componentCount }
 }
 
 /**
@@ -146,12 +159,14 @@ data class LuckyGroupNode(
 data class LuckyPackageNode(val name: String, val components: List<LuckyComponentNode>)
 
 /**
- * 一个 Lucky 组件。
+ * 一个 Lucky 组件或 Spring Bean。
  *
- * [subtitle] 是行内副文本：HTTP 接口写类级 baseUrl，其余组件写包名，
- * 让同一分组内的组件仍然可区分。[baseUrl] 是同一 URL 的富文本版本
+ * [subtitle] 是行内副文本：HTTP 接口写类级 baseUrl，Bean 写主 Bean 名，
+ * 其余组件写包名，让同一分组内的组件仍然可区分。[baseUrl] 是同一 URL 的富文本版本
  * （SpEL 着色、`${...}` 折叠、悬停文档与点击跳转），非 HTTP 组件为 null。
  * [comment] 是类声明上的注释，与接口方法注释共用折叠展示逻辑。
+ * [beanName] 非空时该节点是容器真实单例（invokeMode=bean）；[icon] 是
+ * Spring 插件给出的 Bean 图标，社区版为 null 由视图层回退。
  */
 data class LuckyComponentNode(
     val title: String,
@@ -160,7 +175,9 @@ data class LuckyComponentNode(
     val psiClass: PsiClass,
     val items: List<LuckyItemNode>,
     val baseUrl: LuckyPathPresentation? = null,
-    val comment: LuckyComment? = null
+    val comment: LuckyComment? = null,
+    val beanName: String? = null,
+    val icon: javax.swing.Icon? = null
 )
 
 /**
@@ -194,7 +211,7 @@ sealed class LuckyItemNode {
      * [ownerClass] 是展示该方法的组件类：方法可能声明在父接口/父类中，
      * 调试目标、baseUrl 与 YAML 配置都要回到组件类而不是声明类。
      * [declaredIn] 是继承方法的声明类简称，用于行内标注来源；自身声明的
-     * 方法为 null。
+     * 方法为 null。[beanName] 从所属组件继承：非空时调试页按容器单例执行。
      */
     data class Api(
         override val name: String,
@@ -205,7 +222,8 @@ sealed class LuckyItemNode {
         val ownerClass: PsiClass? = null,
         val path: LuckyPathPresentation? = null,
         val declaredIn: String? = null,
-        override val comment: LuckyComment? = null
+        override val comment: LuckyComment? = null,
+        val beanName: String? = null
     ) : LuckyItemNode()
 
     /** SpEL 函数：灰色文字是方法签名或返回类型。 */
@@ -243,13 +261,28 @@ class LuckyNavigatorModelBuilder {
      */
     private val logger = Logger.getInstance(LuckyNavigatorModelBuilder::class.java)
 
-    /** 三路来源合并后的一项：同一全限定名只保留首次出现的分组与类实例。 */
-    private class LuckySource(
+    /**
+     * 启动模块名 → 已构建的源码 Bean 组件；增量构建时未脏模块直接复用，
+     * 避免每次刷新都重建整个 Spring Beans 容器的方法/注释清单。
+     * 全量构建（dirtyModules 为 null）时清空重建。
+     */
+    private val springBeanComponents = HashMap<String, List<LuckyComponentNode>>()
+
+    /**
+     * 一个 Bean 声明。同一实现类可以注册多个 Bean（`@Bean` 方法、多名字），
+     * 所以 Bean 项以 类全限定名+主名 去重，[beanName] 决定运行期 getBean 的目标；
+     * 非 Bean 来源该字段为 null。
+     */
+    internal class LuckySource(
         val psiClass: PsiClass,
         val kind: LuckyGroupKind,
         val type: String,
         val group: String,
-        val priority: Double
+        val priority: Double,
+        val beanName: String? = null,
+        val beanIcon: javax.swing.Icon? = null,
+        /** 框架 Bean 只展示自身声明的浅层方法清单，跳过 HTTP 探测与注释读取。 */
+        val shallowBeanItems: Boolean = false
     )
 
     /**
@@ -272,7 +305,18 @@ class LuckyNavigatorModelBuilder {
         collectComponents(project, sources)
         collectStdClients(project, sources)
         collectFunctionClasses(project, sources)
-        if (sources.isEmpty()) {
+        // Spring Bean 容器挂在各自模块节点之下（子项目有自己的容器）：
+        // Lucky 组件在自己的分组里展示，不再重复进 Spring Beans 容器；
+        // 类在依赖 jar 里的框架 Bean 另按 jar 归入 External Libraries，不混进模块容器
+        val beanSplit = runCatching { springBeanNodes(project, dirtyModules, sources.keys) }
+            .onFailure {
+                if (it is ProcessCanceledException) throw it
+                logger.warn("Cannot build the Spring Beans nodes", it)
+            }
+            .getOrNull()
+        val beanModuleComponents = beanSplit?.moduleBeans.orEmpty()
+        val beanJarSources = beanSplit?.libraryJars.orEmpty()
+        if (sources.isEmpty() && beanModuleComponents.isEmpty() && beanJarSources.isEmpty()) {
             return LuckyNavigatorModel(emptyList())
         }
 
@@ -284,17 +328,19 @@ class LuckyNavigatorModelBuilder {
             emptyMap()
         }
         val nodes = ArrayList<LuckyProjectNode>()
-        if (moduleSources.isNotEmpty()) {
-            nodes += moduleNodes(project, moduleSources, previousByName, dirtyModules)
+        val moduleTree = if (moduleSources.isNotEmpty() || beanModuleComponents.isNotEmpty()) {
+            moduleNodes(project, moduleSources, previousByName, dirtyModules, beanModuleComponents)
+        } else {
+            emptyList()
         }
-        if (librarySources.isNotEmpty()) {
-            // 依赖库只读；源码模块的声明变化不会改变外部库分组，直接复用旧节点
-            val reusableLibrary = if (dirtyModules != null) {
-                previous?.projects?.firstOrNull { it.kind == LuckyProjectKind.LIBRARY }
-            } else {
-                null
-            }
-            nodes += reusableLibrary ?: externalLibrariesNode(project, librarySources)
+        nodes += moduleTree
+        if (librarySources.isNotEmpty() || beanJarSources.isNotEmpty()) {
+            // 外部库懒加载：jar 节点只带来源清单，内容等用户展开时再构建。
+            // 已加载完且本轮没有框架 Bean 变化的 jar 直接复用（依赖 jar 只读，
+            // 全量刷新也不丢已展开内容；Bean 清单随容器启停变化时才重置）
+            val previousLibrary = previous?.projects
+                ?.firstOrNull { it.kind == LuckyProjectKind.LIBRARY }
+            nodes += externalLibrariesNode(project, librarySources, beanJarSources, previousLibrary)
         }
         return LuckyNavigatorModel(nodes)
     }
@@ -330,6 +376,11 @@ class LuckyNavigatorModelBuilder {
     private fun projectNodesByName(model: LuckyNavigatorModel): Map<String, LuckyProjectNode> {
         val result = LinkedHashMap<String, LuckyProjectNode>()
         fun visit(node: LuckyProjectNode) {
+            // Spring Beans 容器按模块级组件缓存单独复用（见 [springBeanNodes]）；
+            // 不进这里的索引，避免同名覆盖源码模块节点
+            if (node.kind == LuckyProjectKind.SPRING_BEANS) {
+                return
+            }
             result[node.name] = node
             node.children.forEach(::visit)
         }
@@ -341,14 +392,17 @@ class LuckyNavigatorModelBuilder {
      * 模块树。
      *
      * 模块的内容根目录互相嵌套时按层级展示，例如 `auth-server` 的内容根位于
-     * `ldemo` 之下时作为 `ldemo` 的子节点。没有任何 Lucky 组件的模块会被
-     * 剪掉；父模块即使自身没有组件，只要子模块有组件也会保留，用于承载层级。
+     * `ldemo` 之下时作为 `ldemo` 的子节点。[beanComponents] 是各模块自己的
+     * 源码 Bean 组件：拥有 Bean 的模块在自己的节点下挂 Spring Beans 容器
+     * （子项目不共用父项目的容器）。没有任何 Lucky 组件也没有 Bean 的模块
+     * 会被剪掉；父模块即使自身没有组件，只要子模块有组件也会保留，用于承载层级。
      */
     private fun moduleNodes(
         project: Project,
         sources: List<LuckySource>,
         previousByName: Map<String, LuckyProjectNode>,
-        dirtyModules: Set<String>?
+        dirtyModules: Set<String>?,
+        beanComponents: Map<String, List<LuckyComponentNode>> = emptyMap()
     ): List<LuckyProjectNode> {
         val byModule = sources.groupBy { moduleNameOf(project, it.psiClass) }
         val locations = ModuleManager.getInstance(project).modules.mapNotNull { module ->
@@ -361,6 +415,7 @@ class LuckyNavigatorModelBuilder {
         topLevel += locations.map { it.name }.filter { it !in parentOf }
         // 没有内容根的源码模块（极少见）无法参与嵌套，作为顶层节点处理
         topLevel += byModule.keys.filter { name -> locations.none { it.name == name } }
+        topLevel += beanComponents.keys.filter { name -> locations.none { it.name == name } }
 
         /**
          * 模块自身或其子模块是否脏。
@@ -389,12 +444,17 @@ class LuckyNavigatorModelBuilder {
             val children = childrenOf[name].orEmpty()
                 .sortedWith(String.CASE_INSENSITIVE_ORDER)
                 .mapNotNull { nodeOf(it) }
+            // 本模块自己的源码 Bean 挂本模块下的 Spring Beans 容器，
+            // 不与父/子项目的容器混放
+            val beanContainer = beanComponents[name]
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { springBeanContainer(it) }
             val node = projectNode(
                 project,
                 name,
                 byModule[name].orEmpty(),
                 LuckyProjectKind.MODULE,
-                children
+                children + listOfNotNull(beanContainer)
             )
             return node.takeIf { it.componentCount > 0 }
         }
@@ -405,13 +465,40 @@ class LuckyNavigatorModelBuilder {
     /**
      * 外部库树：`External Libraries` 下按依赖库（通常是一个三方 jar）分节点，
      * 每个 jar 节点下再按固定分组、包、组件展示。
+     *
+     * Spring 容器注册的框架 Bean（类在 jar 里）也挂进所属 jar：[beanJars]
+     * 是按库名聚合的清单，与 Lucky 组件来源共用同一个 jar 节点与分组构建。
+     *
+     * 懒加载：jar 节点构建时只把组件来源装进 [LuckyProjectNode.pending]，
+     * 不展开分组/包/组件；[previousLibrary] 是上一轮的库节点，其中已加载
+     * 完且本轮没有框架 Bean 的 jar 直接复用，其余一律回到未加载状态，
+     * 等视图层调用 [loadLibraryJar] 再构建内容。
      */
-    private fun externalLibrariesNode(project: Project, sources: List<LuckySource>): LuckyProjectNode {
-        val jars = sources
-            .groupBy { libraryNameOf(project, it.psiClass) }
-            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
-            .map { (name, entries) ->
-                projectNode(project, name, entries, LuckyProjectKind.JAR)
+    internal fun externalLibrariesNode(
+        project: Project,
+        sources: List<LuckySource>,
+        beanJars: List<Pair<String, List<LuckySource>>> = emptyList(),
+        previousLibrary: LuckyProjectNode? = null
+    ): LuckyProjectNode {
+        val componentJars = sources.groupBy { libraryNameOf(project, it.psiClass) }
+        val beansByName = beanJars.groupBy({ it.first }, { it.second }).mapValues { it.value.flatten() }
+        val previousJars = previousLibrary?.children?.associateBy { it.name }
+        val jars = (componentJars.keys + beansByName.keys)
+            .distinct()
+            .sortedWith(String.CASE_INSENSITIVE_ORDER)
+            .map { name ->
+                val previous = previousJars?.get(name)
+                if (previous != null && previous.pending.isEmpty() && name !in beansByName) {
+                    previous
+                } else {
+                    LuckyProjectNode(
+                        name,
+                        emptyList(),
+                        LuckyProjectKind.JAR,
+                        emptyList(),
+                        componentJars[name].orEmpty() + beansByName[name].orEmpty()
+                    )
+                }
             }
         return LuckyProjectNode(
             EXTERNAL_LIBRARIES,
@@ -420,6 +507,19 @@ class LuckyNavigatorModelBuilder {
             jars
         )
     }
+
+    /**
+     * 懒加载构建单个外部库 jar 节点的完整内容。
+     *
+     * 必须在 read action 中调用；节点已加载（pending 为空）时原样返回。
+     * 单个组件 PSI 读取失败只跳过该组件（[projectNode] 内按组件兜底）。
+     */
+    internal fun loadLibraryJar(project: Project, jar: LuckyProjectNode): LuckyProjectNode =
+        if (jar.pending.isEmpty()) {
+            jar
+        } else {
+            projectNode(project, jar.name, jar.pending, LuckyProjectKind.JAR)
+        }
 
     /** 依赖库名称（如 `Maven: ...`）；拿不到库信息时回退到 jar 文件名。 */
     private fun libraryNameOf(project: Project, psiClass: PsiClass): String {
@@ -520,6 +620,119 @@ class LuckyNavigatorModelBuilder {
         }
     }
 
+    /**
+     * Spring Bean 拆分结果：模块名 → 该模块自己的源码 Bean 组件（容器由
+     * 模块树挂在各自节点下）；类在依赖 jar 里的框架 Bean 按库名聚合，
+     * 归入 External Libraries。
+     */
+    private class SpringBeanSplit(
+        val moduleBeans: Map<String, List<LuckyComponentNode>>,
+        val libraryJars: List<Pair<String, List<LuckySource>>>
+    )
+
+    /**
+     * Spring Bean 清单拆分：按模块归集的源码 Bean 组件 + 框架 Bean 的 jar 聚合。
+     *
+     * 候选来自 [SpringBeanModelBridge]（Spring 插件模型 + 自建索引兜底）；
+     * Bean 类在依赖库里的（自动配置、框架类）不再混进模块容器，按 jar
+     * 归入 External Libraries，并只展示浅层方法清单（跳过 HTTP 探测与
+     * 注释读取，避免数百个框架 Bean 把后台构建拖垮）。各模块的源码
+     * Bean 组件按模块名缓存在构建器里：增量构建时未脏模块直接复用
+     * 已构建组件；框架 Bean 清单每次构建都重新收集。[luckyNames] 是
+     * Lucky 组件的全限定名集合：它们已在 std/httpclient 等分组展示，
+     * 不再重复进源码 Bean 容器。
+     */
+    private fun springBeanNodes(
+        project: Project,
+        dirtyModules: Set<String>?,
+        luckyNames: Set<String>
+    ): SpringBeanSplit {
+        if (dirtyModules == null) {
+            springBeanComponents.clear()
+        }
+        val moduleBeans = LinkedHashMap<String, List<LuckyComponentNode>>()
+        val libraryBeans = LinkedHashMap<String, MutableList<LuckySource>>()
+        for (module in ModuleManager.getInstance(project).modules) {
+            // 只复用未脏模块的缓存；脏模块必须重新扫描（Bean 声明与
+            // Lucky 组件集都可能变化）
+            val cached = if (dirtyModules != null && module.name !in dirtyModules) {
+                springBeanComponents[module.name]
+            } else {
+                null
+            }
+            val beans = runCatching { SpringBeanModelBridge.beansOfModule(module) }
+                .onFailure {
+                    if (it is ProcessCanceledException) throw it
+                }
+                .getOrNull()
+            if (beans == null) {
+                // 桥接不可用时保留上次缓存，不丢该模块的源码 Bean 清单
+                cached?.takeIf { it.isNotEmpty() }?.let { moduleBeans[module.name] = it }
+                continue
+            }
+            val sourceEntries = ArrayList<LuckySource>()
+            for (bean in beans) {
+                val psiClass = bean.beanClass ?: continue
+                if (psiClass.qualifiedName == null) {
+                    continue
+                }
+                val framework = isLibraryClass(project, psiClass)
+                if (!framework) {
+                    // 源码 Bean 必须属于当前模块；搜索 scope 会看到依赖/被依赖模块的
+                    // @Bean 类，不跳过会导致同一 Bean 出现在多个模块的容器中
+                    val owner = ModuleUtilCore.findModuleForPsiElement(psiClass) ?: continue
+                    if (owner.name != module.name) continue
+                    // Lucky 组件在 std/httpclient 等分组已有展示，容器里排除
+                    if (psiClass.qualifiedName in luckyNames) continue
+                }
+                val source = LuckySource(
+                    psiClass = psiClass,
+                    kind = LuckyGroupKind.SPRING_BEAN,
+                    type = TYPE_BEAN,
+                    group = if (framework) SPRING_FRAMEWORK_GROUP else SPRING_GROUP,
+                    priority = if (framework) PRIORITY_SPRING_FRAMEWORK else LuckyGroupKind.SPRING_BEAN.priority,
+                    beanName = bean.name,
+                    beanIcon = bean.icon,
+                    shallowBeanItems = framework
+                )
+                if (framework) {
+                    libraryBeans.getOrPut(libraryNameOf(project, psiClass)) { ArrayList() } += source
+                } else {
+                    sourceEntries += source
+                }
+            }
+            val components = when {
+                cached != null -> cached
+                sourceEntries.isEmpty() -> emptyList()
+                else -> projectNode(project, module.name, sourceEntries, LuckyProjectKind.MODULE)
+                    .groups
+                    .flatMap { it.components }
+            }
+            springBeanComponents[module.name] = components
+            if (components.isNotEmpty()) {
+                moduleBeans[module.name] = components
+            }
+        }
+        return SpringBeanSplit(moduleBeans, libraryBeans.map { it.key to it.value.toList() })
+    }
+
+    /**
+     * 把单个模块的源码 Bean 组件装进该模块自己的 Spring Beans 容器节点：
+     * 容器内部不再有模块文件夹，组件按包名归组展示。
+     */
+    private fun springBeanContainer(components: List<LuckyComponentNode>): LuckyProjectNode {
+        val byPackage = components
+            .groupBy { it.qualifiedName.substringBeforeLast('.', "").ifEmpty { DEFAULT_PACKAGE } }
+            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+        val group = LuckyGroupNode(
+            kind = LuckyGroupKind.SPRING_BEAN,
+            packages = byPackage.map { (pkg, list) -> LuckyPackageNode(pkg, list) },
+            title = SPRING_GROUP,
+            priority = LuckyGroupKind.SPRING_BEAN.priority
+        )
+        return LuckyProjectNode(SPRING_BEANS, listOf(group), LuckyProjectKind.SPRING_BEANS)
+    }
+
     private fun projectNode(
         project: Project,
         name: String,
@@ -542,7 +755,7 @@ class LuckyNavigatorModelBuilder {
                             sources.mapNotNull { source ->
                                 // 单个组件的 PSI/VFS 读取失败只丢掉这一个节点，
                                 // 不能把异常抛到 build() 导致整个导航树变空
-                                runCatching { componentNode(project, source.psiClass, source.type) }
+                                runCatching { componentNode(project, source) }
                                     .onFailure {
                                         // 取消信号必须继续向上传播，不能当成坏节点吞掉
                                         if (it is ProcessCanceledException) throw it
@@ -565,21 +778,35 @@ class LuckyNavigatorModelBuilder {
         return LuckyProjectNode(name, groups, kind, children)
     }
 
-    private fun componentNode(project: Project, psiClass: PsiClass, type: String): LuckyComponentNode {
-        val items = when (type) {
-            TYPE_API, TYPE_DATABASE -> apiItemsOf(project, psiClass)
-            TYPE_FUNCTION -> functionItemsOf(project, psiClass)
-            else -> apiItemsOf(project, psiClass) + functionItemsOf(project, psiClass)
+    private fun componentNode(project: Project, psiClass: PsiClass, type: String): LuckyComponentNode =
+        componentNode(project, LuckySource(psiClass, LuckyGroupKind.OTHER, type, "", 0.0))
+
+    private fun componentNode(project: Project, source: LuckySource): LuckyComponentNode {
+        val psiClass = source.psiClass
+        val items = when {
+            source.beanName != null && source.shallowBeanItems -> shallowBeanItemsOf(psiClass, source.beanName)
+            source.beanName != null -> apiItemsOf(project, psiClass, source.beanName)
+            source.type == TYPE_API || source.type == TYPE_DATABASE -> apiItemsOf(project, psiClass, null)
+            source.type == TYPE_FUNCTION -> functionItemsOf(project, psiClass)
+            else -> apiItemsOf(project, psiClass, null) + functionItemsOf(project, psiClass)
         }
-        val baseUrl = LuckyRequestInfo.baseUrlPresentationOf(project, psiClass)
+        val baseUrl = if (source.beanName != null) null else LuckyRequestInfo.baseUrlPresentationOf(project, psiClass)
+        val subtitle = when {
+            source.beanName != null ->
+                listOfNotNull(source.beanName, packageOf(psiClass)).joinToString(" \u00b7 ")
+            baseUrl != null -> baseUrl.text
+            else -> packageOf(psiClass)
+        }
         return LuckyComponentNode(
             title = psiClass.name ?: psiClass.qualifiedName.orEmpty(),
             qualifiedName = psiClass.qualifiedName.orEmpty(),
-            subtitle = baseUrl?.text ?: packageOf(psiClass),
+            subtitle = subtitle,
             psiClass = psiClass,
             items = items,
             baseUrl = baseUrl,
-            comment = componentCommentOf(project, psiClass)
+            comment = componentCommentOf(project, psiClass),
+            beanName = source.beanName,
+            icon = source.beanIcon
         )
     }
 
@@ -591,7 +818,11 @@ class LuckyNavigatorModelBuilder {
      * 中的 `method-configs.<apiId>.path`，都没有时显示 `/`。HTTP 方法固定排在
      * 非 HTTP 方法前面（同一组内保持声明顺序）。
      */
-    private fun apiItemsOf(project: Project, psiClass: PsiClass): List<LuckyItemNode.Api> {
+    private fun apiItemsOf(
+        project: Project,
+        psiClass: PsiClass,
+        beanName: String? = null
+    ): List<LuckyItemNode.Api> {
         val entry = StdHttpClientIndex.getInstance(project).entryOf(psiClass)
         val apiIdByMethod = entry?.methods?.associate { it.method to it.apiId }.orEmpty()
         return LuckyApiMethods.of(psiClass)
@@ -608,12 +839,40 @@ class LuckyNavigatorModelBuilder {
                     ownerClass = psiClass,
                     path = path,
                     declaredIn = method.containingClass?.takeIf { it != psiClass }?.name,
-                    comment = methodCommentOf(project, psiClass, method)
+                    comment = methodCommentOf(project, psiClass, method),
+                    beanName = beanName
                 )
             }
             // sortedBy 是稳定排序：两组内部保持方法声明顺序
             .sortedBy { it.httpMethod == null }
     }
+
+    /**
+     * 框架 Bean 的浅层方法清单：只取自身声明的 public 实例方法。
+     *
+     * 框架类动辄继承链很深且带大量 getter，完整展开（含继承、HTTP 探测、
+     * 注释）会把后台构建拖垮；行内直接展示签名，调试仍按 getBean 单例执行。
+     */
+    private fun shallowBeanItemsOf(psiClass: PsiClass, beanName: String): List<LuckyItemNode.Api> =
+        psiClass.methods
+            .filter {
+                !it.isConstructor &&
+                    !it.hasModifierProperty(PsiModifier.STATIC) &&
+                    it.hasModifierProperty(PsiModifier.PUBLIC) &&
+                    it.containingClass?.qualifiedName != JAVA_OBJECT
+            }
+            .map { method ->
+                LuckyItemNode.Api(
+                    name = method.name,
+                    httpMethod = null,
+                    subtitle = null,
+                    signature = methodSignatureOf(method, psiClass),
+                    element = method,
+                    ownerClass = psiClass,
+                    beanName = beanName
+                )
+            }
+
 
     /**
      * 非 HTTP 方法的完整签名，格式与 Structure 视图一致：
@@ -850,6 +1109,17 @@ class LuckyNavigatorModelBuilder {
         private const val TYPE_DATABASE = "DATABASE"
         private const val TYPE_FUNCTION = "FUNCTION"
 
+        /** Spring Bean 项的方法收集标识（业务/框架都按 API 方法清单展示）。 */
+        private const val TYPE_BEAN = "BEAN"
+
+        /** 业务/框架 Bean 分组标题；框架组排在业务组之后，视图层按标题决定默认展开。 */
+        const val SPRING_GROUP = "spring"
+        const val SPRING_FRAMEWORK_GROUP = "spring-framework"
+        private const val PRIORITY_SPRING_FRAMEWORK = 7.5
+
+        /** 浅层方法清单里排除的 Object 声明类。 */
+        private const val JAVA_OBJECT = "java.lang.Object"
+
         /** 根注解兜底的组件来源；其分组可能来自上层注解，不能覆盖标准客户端约定。 */
         private const val SOURCE_ROOT = "root"
 
@@ -858,6 +1128,9 @@ class LuckyNavigatorModelBuilder {
 
         /** 依赖 jar 中 Lucky 组件的顶层节点名称，与 Project 视图的命名保持一致。 */
         const val EXTERNAL_LIBRARIES = "External Libraries"
+
+        /** Spring Bean 容器的节点名称（嵌套在所属项目模块之下，展示在 config 分组之后）。 */
+        const val SPRING_BEANS = "spring components"
 
         /** 拿不到库信息时使用的依赖包名称。 */
         private const val UNKNOWN_LIBRARY = "Unknown Library"

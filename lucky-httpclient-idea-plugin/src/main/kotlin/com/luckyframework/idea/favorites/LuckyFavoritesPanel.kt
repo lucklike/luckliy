@@ -1011,7 +1011,9 @@ internal class LuckyFavoritesPanel(
         httpMethod = method.api.httpMethod,
         path = method.api.subtitle,
         signature = method.api.signature,
-        addedAt = component.addedAt
+        addedAt = component.addedAt,
+        // Bean 组件展开的方法子行继承单例名，打开调试不丢 bean 模式
+        beanName = component.beanName
     )
 
     /** 方法子行：HTTP 方法打开调试页，非 HTTP 方法直接跳转源码。 */

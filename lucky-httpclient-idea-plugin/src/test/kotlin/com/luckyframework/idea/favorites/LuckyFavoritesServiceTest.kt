@@ -518,6 +518,36 @@ class LuckyFavoritesServiceTest : BasePlatformTestCase() {
         assertEquals(folder.id, restoredFolder.id)
     }
 
+    fun testBeanFavoriteKeyDiffersFromProxyAndPersists() {
+        val service = LuckyFavoritesService(project)
+        val folder = service.createFolder("Beans")!!
+        val proxy = item("getUser")
+        val bean = item("getUser").copy(beanName = "queueHandler")
+        // beanName 参与去重键：同一方法的 proxy 与 bean 收藏可同时存在
+        assertEquals("queueHandler@demo.Api#getUser(java.lang.String)", bean.key)
+        assertEquals("component:demo.UserComponent@queueHandler", bean.copy(
+            className = "demo.UserComponent",
+            methodName = "",
+            parameterTypes = emptyList(),
+            kind = LuckyFavoriteItem.KIND_COMPONENT
+        ).key)
+
+        assertTrue(service.addItem(folder.id, proxy))
+        assertTrue(service.addItem(folder.id, bean))
+        assertFalse(service.addItem(folder.id, bean))
+
+        val element = XmlSerializer.serialize(service.getState())
+        val loaded = XmlSerializer.deserialize(element, LuckyFavoritesService.State::class.java)
+        val restored = LuckyFavoritesService(project)
+        restored.loadState(loaded)
+
+        val items = restored.folders().single().items
+        assertEquals(2, items.size)
+        assertEquals("queueHandler", items.single { it.beanName != null }.beanName)
+        // 旧版本收藏没有 beanName 字段，读取后为 null 按代理打开
+        assertNull(items.single { it.beanName == null }.beanName)
+    }
+
     private fun item(methodName: String): LuckyFavoriteItem = LuckyFavoriteItem(
         className = "demo.Api",
         methodName = methodName,

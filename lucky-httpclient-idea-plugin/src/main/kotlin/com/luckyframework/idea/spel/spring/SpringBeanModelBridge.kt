@@ -6,9 +6,12 @@ import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.module.Module
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.util.Key
+import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.PsiClass
 import com.intellij.psi.PsiElement
+import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.util.PsiModificationTracker
+import com.luckyframework.idea.debug.container.RuntimeBeansService
 import com.luckyframework.idea.spel.activation.ModuleResolver
 import javax.swing.Icon
 
@@ -85,6 +88,62 @@ internal object SpringBeanModelBridge {
     fun beans(anchor: PsiElement?): List<SpringBeanDefinition>? {
         val module = moduleOf(anchor) ?: return null
         return beansOf(module)
+    }
+
+    /**
+     * 指定模块的全部 Bean（Spring 模型 + 兜底索引，再按运行期清单校正）。
+     *
+     * 导航树的 Spring Beans 分组按模块直接拉取，没有 PSI 锚点；
+     * null 表示没有任何可见 Bean。容器就绪时运行期数据覆盖静态结果，
+     * 见 [withRuntimeCorrection]。
+     */
+    fun beansOfModule(module: Module): List<SpringBeanDefinition>? =
+        withRuntimeCorrection(module, beansOf(module))
+
+    /**
+     * 运行期清单对静态 PSI 扫描的校正：真实容器数据覆盖静态结果。
+     *
+     * - 静态 Bean 的名字（主名或任一别名）出现在运行期清单里才保留：
+     *   声明 PSI 更清晰，方法清单仍按声明类型展示；
+     * - 容器里没有的静态 Bean（条件注解未生效、未被扫描等）剔除；
+     * - 静态扫不到的运行期 Bean（starter 自动配置等）按类型 FQCN 反查
+     *   PSI 补充；类型缺失或解析不到的条目跳过。
+     *
+     * [runtime] 为 null（容器未启动或清单不可得）时原样返回静态结果；
+     * 合并后为空按本对象约定返回 null。
+     */
+    private fun withRuntimeCorrection(
+        module: Module,
+        static: List<SpringBeanDefinition>?
+    ): List<SpringBeanDefinition>? {
+        val runtime = RuntimeBeansService.getInstance(module.project).beans(module.name) ?: return static
+        val runtimeNames = HashSet<String>()
+        runtime.forEach { bean ->
+            runtimeNames += bean.name
+            runtimeNames += bean.aliases
+        }
+        val kept = static.orEmpty().filter { bean -> bean.names.any { it in runtimeNames } }
+        val keptNames = HashSet<String>()
+        kept.forEach { bean -> keptNames += bean.names }
+        val facade = JavaPsiFacade.getInstance(module.project)
+        val scope = GlobalSearchScope.moduleWithDependenciesAndLibrariesScope(module, true)
+        val extra = runtime
+            .filter { bean -> bean.name !in keptNames && bean.aliases.none { it in keptNames } }
+            .mapNotNull { bean ->
+                val fqn = bean.typeFqn ?: return@mapNotNull null
+                val psiClass = runCatching { facade.findClass(fqn, scope) }.getOrNull()
+                    ?: return@mapNotNull null
+                SpringBeanDefinition(
+                    name = bean.name,
+                    aliases = bean.aliases.filter { it != bean.name },
+                    typeText = fqn,
+                    beanClass = psiClass,
+                    declaration = psiClass,
+                    fileName = psiClass.containingFile?.name,
+                    icon = null
+                )
+            }
+        return (kept + extra).ifEmpty { null }
     }
 
     /**

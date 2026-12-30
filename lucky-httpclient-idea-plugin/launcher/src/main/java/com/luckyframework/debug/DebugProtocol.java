@@ -8,8 +8,11 @@ package com.luckyframework.debug;
  */
 public final class DebugProtocol {
 
-    /** 协议版本，两端不一致时拒绝服务。版本 4 新增 resultId 结果会话与 OP_BUNDLE_ITEM 懒加载。 */
-    public static final int VERSION = 4;
+    /**
+     * 协议版本，两端不一致时拒绝服务。版本 6 新增 OP_BEANS 运行期容器 Bean 清单；
+     * 版本 5 的 invoke 新增 invokeMode/beanName，支持容器真实单例（Spring Bean）执行。
+     */
+    public static final int VERSION = 6;
 
     /** 端口握手行前缀：launcher 启动后向 stdout 输出的第一行。 */
     public static final String PORT_PREFIX = "LUCKY_DEBUG_PORT=";
@@ -80,8 +83,17 @@ public final class DebugProtocol {
     public static final String OP_PING = "ping";
     public static final String OP_INVOKE = "invoke";
     public static final String OP_BUNDLE_ITEM = "bundleItem";
+
+    /** 拉取运行期容器的 Bean 定义清单，校正静态 PSI 扫描结果。 */
+    public static final String OP_BEANS = "beans";
     public static final String OP_CANCEL = "cancel";
     public static final String OP_SHUTDOWN = "shutdown";
+
+    /** invoke 执行模式：Lucky 组件代理对象（既有行为，缺省值）。 */
+    public static final String MODE_PROXY = "proxy";
+
+    /** invoke 执行模式：容器管理的真实单例（含 AOP 代理），按 beanName 或类型定位。 */
+    public static final String MODE_BEAN = "bean";
 
     public static final String STATE_STARTING = "STARTING";
     public static final String STATE_READY = "READY";

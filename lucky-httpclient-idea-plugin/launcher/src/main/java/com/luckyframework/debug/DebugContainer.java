@@ -1,5 +1,8 @@
 package com.luckyframework.debug;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -11,6 +14,10 @@ import java.lang.reflect.Method;
  * 的编译期版本与用户项目绑定；同一份 launcher 可运行在 Boot 2.7 与 3.x 上。
  */
 final class DebugContainer {
+
+    /** 反射访问的 BeanFactory 接口；编译期不依赖 Spring。 */
+    private static final String BEAN_FACTORY_TYPE =
+            "org.springframework.beans.factory.config.ConfigurableListableBeanFactory";
 
     private volatile String state = DebugProtocol.STATE_STARTING;
     private volatile Object context;
@@ -97,9 +104,101 @@ final class DebugContainer {
         }
     }
 
+    /**
+     * 取容器管理的真实单例（含 AOP 代理），供 Spring Bean 调试执行。
+     *
+     * beanName 非空时按名称取（插件侧 Spring 模型给出的注册名），否则按
+     * requiredType 取；不校验实例与 requiredType 的兼容：JDK 接口代理的
+     * bean 不是实现类实例，但接口方法仍可调用，方法定位在 DebugInvoker
+     * 按实例实际类进行，不匹配会报明确的 METHOD_NOT_FOUND。
+     */
+    Object bean(String beanName, Class<?> requiredType) throws DebugException {
+        Object ctx = context;
+        if (ctx == null) {
+            throw new DebugException(DebugProtocol.ERROR_CONTAINER_STARTING,
+                    "Spring 容器尚未就绪", null);
+        }
+        String described = beanName != null && !beanName.isEmpty()
+                ? "bean \"" + beanName + "\""
+                : "bean of type " + (requiredType == null ? "?" : requiredType.getName());
+        try {
+            Class<?> contextType = Class.forName(DebugProtocol.CONTEXT_TYPE);
+            Object bean;
+            if (beanName != null && !beanName.isEmpty()) {
+                Method getBean = contextType.getMethod("getBean", String.class);
+                bean = getBean.invoke(ctx, beanName);
+            } else {
+                if (requiredType == null) {
+                    throw new DebugException(DebugProtocol.ERROR_BEAN_MISSING,
+                            "beanName 与 className 至少提供一个", null);
+                }
+                Method getBean = contextType.getMethod("getBean", Class.class);
+                bean = getBean.invoke(ctx, requiredType);
+            }
+            if (bean == null) {
+                throw new DebugException(DebugProtocol.ERROR_BEAN_MISSING,
+                        "容器中 " + described + " 为 null", null);
+            }
+            return bean;
+        } catch (DebugException e) {
+            throw e;
+        } catch (Throwable e) {
+            Throwable cause = unwrap(e);
+            throw new DebugException(DebugProtocol.ERROR_BEAN_MISSING,
+                    "容器中找不到 " + described + ": " + DebugJson.messageOf(cause),
+                    DebugJson.stackOf(cause));
+        }
+    }
+
     /** 当前运行的 ApplicationContext；容器未启动时为 null。 */
     Object applicationContext() {
         return context;
+    }
+
+    /**
+     * 容器 Bean 定义清单（OP_BEANS）：名字 + 预期类型 + 别名。
+     *
+     * 只读 BeanDefinition，不强制实例化单例：getType 解析声明类型
+     * （`@Bean` 方法/FactoryBean 的预期类型），对尚未初始化的容器无副作用。
+     * Spring 类型全部按名称反射访问，与其余链路同样兼容 Boot 2.7 与 3.x。
+     */
+    ArrayNode beanDefinitions() throws DebugException {
+        Object ctx = context;
+        if (ctx == null) {
+            throw new DebugException(DebugProtocol.ERROR_CONTAINER_STARTING,
+                    "Spring 容器尚未就绪", null);
+        }
+        try {
+            ClassLoader loader = ctx.getClass().getClassLoader();
+            Class<?> contextType = Class.forName(DebugProtocol.CONTEXT_TYPE, false, loader);
+            Object factory = contextType.getMethod("getBeanFactory").invoke(ctx);
+            Class<?> factoryType = Class.forName(BEAN_FACTORY_TYPE, false, loader);
+            String[] names = (String[]) factoryType.getMethod("getBeanDefinitionNames")
+                    .invoke(factory);
+            Method getType = factoryType.getMethod("getType", String.class);
+            Method getAliases = factoryType.getMethod("getAliases", String.class);
+            ArrayNode beans = DebugJson.array();
+            for (String name : names) {
+                ObjectNode bean = DebugJson.object();
+                bean.put("name", name);
+                Class<?> type = (Class<?>) getType.invoke(factory, name);
+                if (type != null) {
+                    bean.put("type", type.getName());
+                }
+                ArrayNode aliases = bean.putArray("aliases");
+                String[] declared = (String[]) getAliases.invoke(factory, name);
+                for (String alias : declared) {
+                    aliases.add(alias);
+                }
+                beans.add(bean);
+            }
+            return beans;
+        } catch (Throwable e) {
+            Throwable cause = unwrap(e);
+            throw new DebugException(DebugProtocol.ERROR_INTERNAL,
+                    "读取容器 Bean 清单失败: " + DebugJson.messageOf(cause),
+                    DebugJson.stackOf(cause));
+        }
     }
 
     void stop() {

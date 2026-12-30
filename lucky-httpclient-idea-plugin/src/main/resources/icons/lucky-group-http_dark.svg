@@ -1,0 +1,6 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <!-- Navigator httpclient 分组图标：地球（Dark 主题，品牌绿 dark 变体）。 -->
+    <circle cx="8" cy="8" r="6" stroke="#3FCB6B" stroke-width="1.3"/>
+    <ellipse cx="8" cy="8" rx="2.7" ry="6" stroke="#3FCB6B" stroke-width="1.3"/>
+    <path d="M2 8H14" stroke="#3FCB6B" stroke-width="1.3" stroke-linecap="round"/>
+</svg>

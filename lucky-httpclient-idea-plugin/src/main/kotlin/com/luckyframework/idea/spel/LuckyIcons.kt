@@ -57,6 +57,26 @@ object LuckyIcons {
     @JvmField
     val RestartRun: Icon = loadIcon("/icons/lucky-restart-run.svg")
 
+    /** Navigator db 分组：圆柱数据库（蓝）。 */
+    @JvmField
+    val GroupDb: Icon = loadIcon("/icons/lucky-group-db.svg")
+
+    /** Navigator std 分组：纸飞机（橙），与执行按钮同形不同色。 */
+    @JvmField
+    val GroupStd: Icon = loadIcon("/icons/lucky-group-std.svg")
+
+    /** Navigator httpclient 分组：地球（品牌绿）。 */
+    @JvmField
+    val GroupHttp: Icon = loadIcon("/icons/lucky-group-http.svg")
+
+    /** Navigator function 分组：花体 ƒ（紫）。 */
+    @JvmField
+    val GroupFunction: Icon = loadIcon("/icons/lucky-group-function.svg")
+
+    /** Navigator config 分组：齿轮（中性灰）。 */
+    @JvmField
+    val GroupConfig: Icon = loadIcon("/icons/lucky-group-config.svg")
+
     /**
      * HTTP 请求方法徽标（GET/POST 等）。
      *

@@ -322,6 +322,28 @@ class DebugCallHistoryServiceTest : BasePlatformTestCase() {
         assertEquals(42L, restored.newRecordId())
     }
 
+    fun testStateRoundTripKeepsBeanName() {
+        val original = DebugCallHistoryService(project)
+        original.record(record(9).copy(beanName = "queueHandler"))
+
+        val element = XmlSerializer.serialize(original.getState())
+        val loaded = XmlSerializer.deserialize(element, DebugCallHistoryService.State::class.java)
+        val restored = DebugCallHistoryService(project)
+        restored.loadState(loaded)
+
+        // Bean 单例调用记录重启后仍按容器单例打开，不会退化为代理
+        assertEquals("queueHandler", restored.snapshot().single().beanName)
+    }
+
+    fun testBeanAndProxySameInvocationKeepBothRecords() {
+        val original = DebugCallHistoryService(project)
+        original.record(invocation(1, formValues = mapOf("id" to "1")))
+        original.record(invocation(2, formValues = mapOf("id" to "1")).copy(beanName = "queueHandler"))
+
+        // bean 与 proxy 调用语义不同：同方法同参数也不能互相顶替去重
+        assertEquals(listOf(2L, 1L), original.snapshot().map { it.id })
+    }
+
     private fun invocation(
         id: Long,
         method: String = "call",

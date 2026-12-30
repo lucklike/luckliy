@@ -5,6 +5,7 @@ import com.intellij.psi.PsiJavaFile
 import com.intellij.psi.PsiMethod
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.luckyframework.idea.debug.protocol.DebugProtocol
 
 /**
  * 调试目标的请求路径解析。
@@ -308,6 +309,58 @@ class DebugTargetFactoryTest : BasePlatformTestCase() {
         assertNull(target.httpMethod)
         assertNull(target.baseUrl)
         assertNull(target.requestPath)
+    }
+
+    /**
+     * Bean 节点带 beanName 时切到容器真实单例模式（Spring Beans 分组入口）：
+     * 方法即使声明了 HTTP 注解也不再解析路径——Bean 方法不是远程接口，
+     * launcher 按名字 getBean 后直接反射调用。
+     */
+    fun testBeanNameSwitchesTargetToBeanMode() {
+        myFixture.configureByText(
+            "Api.java",
+            """
+            package p;
+
+            import com.luckyframework.httpclient.proxy.annotations.Get;
+            import com.luckyframework.httpclient.proxy.annotations.HttpRequest;
+
+            @HttpRequest(url = "http://localhost:8080")
+            public interface Api {
+
+                @Get("/users")
+                String users();
+            }
+            """.trimIndent()
+        )
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { !it.isConstructor }
+        val module = ModuleManager.getInstance(project).modules.first()
+
+        val target = DebugTargetFactory.of(module, method, null, "apiBean")
+            ?: error("DebugTargetFactory returned null")
+
+        assertEquals(DebugProtocol.MODE_BEAN, target.invokeMode)
+        assertEquals("apiBean", target.beanName)
+        assertEquals("p.Api", target.className)
+        assertEquals("users()", target.signature)
+        assertNull(target.httpMethod)
+        assertNull(target.baseUrl)
+        assertNull(target.requestPath)
+    }
+
+    /** 空白 beanName 视作非 Bean 入口，保持缺省 proxy 语义。 */
+    fun testBlankBeanNameKeepsProxyMode() {
+        myFixture.configureByText("Api2.java", "package p;\n\npublic interface Api2 {\n\n    String legacy();\n}\n")
+        val method = PsiTreeUtil.findChildrenOfType(myFixture.file, PsiMethod::class.java)
+            .first { !it.isConstructor }
+        val module = ModuleManager.getInstance(project).modules.first()
+
+        val bean = DebugTargetFactory.of(module, method, null, " ")
+            ?: error("DebugTargetFactory returned null")
+
+        assertEquals(DebugProtocol.MODE_PROXY, bean.invokeMode)
+        assertNull(bean.beanName)
     }
 
     private fun targetOf(text: String): DebugTarget {

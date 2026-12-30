@@ -123,6 +123,44 @@ class DebugSessionStoreTest : BasePlatformTestCase() {
         assertNull(persistedTab.layout)
     }
 
+    fun testBeanNameRoundTripThroughXml() {
+        // Bean 调试目标：beanName 必须随会话写盘，重启后仍按容器单例恢复
+        val state = DebugSessionStore.State().apply {
+            openTabs = mutableListOf(
+                tab("com.demo.QueueService", "process", "java.lang.String").apply {
+                    beanName = "queueHandler"
+                }
+            )
+            selectedTab = "module#com.demo.QueueService#process(java.lang.String)#@queueHandler"
+        }
+
+        val element = XmlSerializer.serialize(state)
+        val restored = XmlSerializer.deserialize(element, DebugSessionStore.State::class.java)
+
+        assertEquals("queueHandler", restored.openTabs.single().beanName)
+        assertEquals(
+            "module#com.demo.QueueService#process(java.lang.String)#@queueHandler",
+            restored.selectedTab
+        )
+    }
+
+    fun testLegacyXmlWithoutBeanNameFallsBackToProxy() {
+        // 老会话文件没有 beanName 字段：读取后为 null，按 Lucky 代理模式恢复
+        val state = DebugSessionStore.State().apply {
+            openTabs = mutableListOf(
+                tab("com.demo.QueueService", "process", "java.lang.String").apply {
+                    beanName = "queueHandler"
+                }
+            )
+        }
+        val element = XmlSerializer.serialize(state)
+        stripOptions(element, setOf("beanName"))
+
+        val restored = XmlSerializer.deserialize(element, DebugSessionStore.State::class.java)
+
+        assertNull(restored.openTabs.single().beanName)
+    }
+
     /** 递归删除指定 name 的 option 子元素，模拟旧版本没有该字段。 */
     private fun stripOptions(element: Element, names: Set<String>) {
         element.getChildren("option")

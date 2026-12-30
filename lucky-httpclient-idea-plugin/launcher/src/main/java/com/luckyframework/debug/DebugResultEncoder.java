@@ -143,6 +143,14 @@ final class DebugResultEncoder {
     }
 
     EncodedResult encode(Method method, Object result, boolean scripted) {
+        return encode(method, result, scripted, null);
+    }
+
+    /**
+     * @param applicationContext 目标 Spring 容器；非空时结果序列化优先复用
+     *                           项目自己的 JSON 框架，保持与接口真实输出一致
+     */
+    EncodedResult encode(Method method, Object result, boolean scripted, Object applicationContext) {
         ObjectNode payload = DebugJson.object();
         Class<?> returnType = method.getReturnType();
         // 用泛型签名：异步接口能显示出 Future<String> 这样的真实返回类型。
@@ -187,15 +195,32 @@ final class DebugResultEncoder {
             payload.put("result", String.valueOf(result));
             return new EncodedResult(payload, null);
         }
-        try {
-            String json = DebugJson.MAPPER.writeValueAsString(result);
+        String json = serializeJson(applicationContext, result);
+        if (json != null) {
             payload.put("resultKind", "json");
             payload.put("result", json);
-        } catch (Exception e) {
+        } else {
             payload.put("resultKind", "text");
             payload.put("result", String.valueOf(result));
         }
         return new EncodedResult(payload, null);
+    }
+
+    /** 项目 JSON 框架优先；不可用或抛异常时退回内置 mapper，全部失败返回 null 由调用方降级 text。 */
+    private String serializeJson(Object context, Object result) {
+        try {
+            String json = DebugProjectJson.serialize(context, result);
+            if (json != null) {
+                return json;
+            }
+        } catch (Exception ignored) {
+            // 项目 mapper 的自定义 Serializer 对个别对象失败，退回内置 mapper 再试
+        }
+        try {
+            return DebugJson.MAPPER.writeValueAsString(result);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**

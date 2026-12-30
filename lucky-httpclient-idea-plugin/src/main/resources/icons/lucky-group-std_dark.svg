@@ -1,0 +1,5 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <!-- Navigator std 分组图标：纸飞机线条版（Dark 主题，橙色提亮）。 -->
+    <path d="M2 8L14 2.5L9 14L7.2 9.2L2 8Z" stroke="#D9A343" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M7.2 9.2L14 2.5" stroke="#D9A343" stroke-width="1.3" stroke-linecap="round"/>
+</svg>

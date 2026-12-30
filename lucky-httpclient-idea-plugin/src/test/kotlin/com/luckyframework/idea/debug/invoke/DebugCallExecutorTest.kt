@@ -64,6 +64,38 @@ class DebugCallExecutorTest {
     }
 
     @Test
+    fun `default target sends proxy invoke mode without bean name`() {
+        lateinit var captured: DebugRequest
+        val executor = DebugCallExecutor { request, _ ->
+            captured = request
+            okResponse(jsonPayload())
+        }
+
+        executor.invoke(target())
+
+        assertEquals("proxy", captured.payload.get("invokeMode").asString)
+        assertFalse(captured.payload.has("beanName"))
+    }
+
+    @Test
+    fun `bean mode target carries invoke mode and bean name`() {
+        lateinit var captured: DebugRequest
+        val executor = DebugCallExecutor { request, _ ->
+            captured = request
+            okResponse(jsonPayload())
+        }
+
+        executor.invoke(
+            target(
+                parameter("token", "java.lang.String", DebugParameterKind.STRING)
+            ).copy(invokeMode = "bean", beanName = "userService")
+        )
+
+        assertEquals("bean", captured.payload.get("invokeMode").asString)
+        assertEquals("userService", captured.payload.get("beanName").asString)
+    }
+
+    @Test
     fun `codec failure is reported as argument error`() {
         val executor = DebugCallExecutor { _, _ -> error("must not be called") }
 

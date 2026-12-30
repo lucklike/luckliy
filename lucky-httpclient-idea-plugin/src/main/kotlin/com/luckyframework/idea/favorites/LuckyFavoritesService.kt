@@ -19,7 +19,8 @@ import java.util.concurrent.CopyOnWriteArrayList
  * 避免打开收藏页时为了显示而扫描索引。组件收藏的 [methodName] 为空、
  * [parameterTypes] 为空列表，展示与跳转都只需组件类。方法/组件被重命名或
  * 删除后由收藏页在跳转时提示不可用。[tag] 复用历史记录的标记模型（文案 +
- * 纯色/渐变），只用于分类展示。
+ * 纯色/渐变），只用于分类展示。[beanName] 非空时调试页按容器单例
+ * （invokeMode=bean）打开；同一方法的 proxy 与 bean 收藏靠它区分去重键。
  */
 data class LuckyFavoriteItem(
     val className: String,
@@ -35,7 +36,8 @@ data class LuckyFavoriteItem(
     /** 收藏类型：接口方法或整个组件，见 [KIND_API]/[KIND_COMPONENT]。 */
     val kind: String = KIND_API,
     val tag: DebugCallTag? = null,
-    val addedAt: Long = 0
+    val addedAt: Long = 0,
+    val beanName: String? = null
 ) {
 
     /** 是否为组件收藏：没有方法名与参数，收藏页双击直接跳转组件源码。 */
@@ -44,9 +46,9 @@ data class LuckyFavoriteItem(
     /** 收藏项在同一个收藏夹内的去重键；组件与方法各自一个命名空间。 */
     val key: String
         get() = if (isComponent) {
-            "$KIND_COMPONENT:$className"
+            "$KIND_COMPONENT:$className${beanName?.let { "@$it" }.orEmpty()}"
         } else {
-            "$className#$methodName(${parameterTypes.joinToString(", ")})"
+            "${beanName?.let { "$it@" }.orEmpty()}$className#$methodName(${parameterTypes.joinToString(", ")})"
         }
 
     companion object {
@@ -155,6 +157,8 @@ class LuckyFavoritesService(private val project: Project) :
         var tagColor: String? = null
         var tagColorEnd: String? = null
         var addedAt: Long = 0
+        /** 容器单例模式的 Bean 名；旧版本收藏没有该字段，读取后为 null。 */
+        var beanName: String? = null
     }
 
     private val lock = Any()
@@ -898,6 +902,7 @@ class LuckyFavoritesService(private val project: Project) :
         tagColor = this@toPersisted.tag?.color
         tagColorEnd = this@toPersisted.tag?.colorEnd
         addedAt = this@toPersisted.addedAt
+        beanName = this@toPersisted.beanName
     }
 
     private fun PersistedItem.toItem(): LuckyFavoriteItem? {
@@ -928,7 +933,8 @@ class LuckyFavoritesService(private val project: Project) :
             signature = signature,
             kind = itemKind,
             tag = tag,
-            addedAt = addedAt
+            addedAt = addedAt,
+            beanName = beanName
         )
     }
 

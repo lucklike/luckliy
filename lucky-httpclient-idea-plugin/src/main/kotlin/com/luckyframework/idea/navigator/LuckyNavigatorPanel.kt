@@ -70,6 +70,7 @@ import com.luckyframework.idea.debug.container.ContainerSettingsDialog
 import com.luckyframework.idea.debug.container.DebugContainerService
 import com.luckyframework.idea.debug.container.DebugWebServerStore
 import com.luckyframework.idea.debug.container.DiscoveredContainer
+import com.luckyframework.idea.debug.container.RuntimeBeansService
 import com.luckyframework.idea.debug.history.DebugCallHistoryPanel
 import com.luckyframework.idea.debug.history.DebugCallMethodFilter
 import com.luckyframework.idea.debug.history.DebugCallRecord
@@ -141,6 +142,8 @@ import javax.swing.SwingUtilities
 import javax.swing.Timer
 import javax.swing.ToolTipManager
 import javax.swing.border.EmptyBorder
+import javax.swing.event.TreeExpansionEvent
+import javax.swing.event.TreeExpansionListener
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreeModel
@@ -297,6 +300,16 @@ class LuckyNavigatorPanel(
 
     /** 上一次渲染时的搜索条件列表，用于区分「刚清空搜索」和普通的空搜索渲染。 */
     private var lastQueries: List<String> = emptyList()
+
+    /**
+     * 已发起后台加载、尚未回填的外部库 jar：jar 名 → 调度时间戳。
+     *
+     * 时间戳既作在途任务的归属标记（旧任务的回调不清除新任务的标记），
+     * 又用于超时兜底：任务被 dumb 模式取消时平台不回调，超过
+     * [JAR_LOAD_STALE_MS] 视为丢失，允许重新调度，占位不会永久停在 Loading…；
+     * 刷新开始时整体清空。
+     */
+    private val jarLoadsInProgress = HashMap<String, Long>()
 
     /** 最近一次完整模型；过滤始终基于它，清空搜索框即可还原。 */
     private var lastModel = LuckyNavigatorModel(emptyList())
@@ -562,6 +575,16 @@ class LuckyNavigatorPanel(
         tree.toolTipText = ""
         // 行尾图标可能超出树默认的选中背景，选择变化时整树重绘以补足选区
         tree.addTreeSelectionListener { tree.repaint() }
+        // 外部库 jar 懒加载：模型里的 jar 节点只带来源清单，展开时才后台构建内容
+        tree.addTreeExpansionListener(
+            object : TreeExpansionListener {
+                override fun treeExpanded(event: TreeExpansionEvent) {
+                    pendingJarAt(event.path)?.let(::scheduleJarLoad)
+                }
+
+                override fun treeCollapsed(event: TreeExpansionEvent) = Unit
+            }
+        )
         ToolTipManager.sharedInstance().registerComponent(tree)
         searchField.textEditor.emptyText.text = "Search components, APIs, paths, comments, or packages"
         searchField.toolTipText = "Filter Lucky components and APIs by name, path, or comment"
@@ -614,6 +637,13 @@ class LuckyNavigatorPanel(
             false
         )
         containerService.addListener({ scheduleContainerRepaint() }, alarmDisposable)
+        // 运行期 Bean 清单落盘/失效后重建该模块的 Spring 子树（P3 运行期校正）；
+        // 监听回调已在 EDT，增量构建只重新扫描该模块
+        RuntimeBeansService.getInstance(project).addListener({ moduleName ->
+            if (!disposed) {
+                refreshInternal(setOf(moduleName))
+            }
+        }, alarmDisposable)
         structureTracker.addStructureListener(structureListener)
         // 索引（重新）完成后必须再扫一次：首次构建可能因 dumb 模式直接返回空模型，
         // Maven 导入等后续索引也会重新进入 dumb 模式，只靠 init 里的一次性等待会漏掉
@@ -719,6 +749,8 @@ class LuckyNavigatorPanel(
             return
         }
         refreshing = true
+        // 刷新会重建 jar 节点与加载状态，旧的在途结果不再回填（见 [applyJarLoaded]）
+        jarLoadsInProgress.clear()
         // 扫描期间让标题栏刷新图标转起来；完成或失败都会在 ED 线程停掉
         refreshIcon.start()
         // 调试页没有标签时同步展示「扫描中」加载提示
@@ -841,6 +873,9 @@ class LuckyNavigatorPanel(
         // 普通态内容未变时保留现有树与展开/滚动状态，跳过整棵 JTree 重建；
         // 搜索态必须按新模型重新过滤。
         if (queries.isEmpty() && lastQueries.isEmpty() && signature == lastRenderedSignature && !showingPlaceholder) {
+            // 树不重建也要补扫一次：在途加载可能因模型替换被作废，
+            // 展开中的未加载 jar 需要重新调度，不能停在占位上
+            loadExpandedPendingJars()
             return
         }
         lastRenderedSignature = signature
@@ -856,6 +891,11 @@ class LuckyNavigatorPanel(
     private fun renderFiltered() {
         val queries = searchField.queries
         val searching = queries.isNotEmpty()
+        // 搜索要能命中 jar 内的组件与方法：未加载的 jar 在过滤树里会被剪掉，
+        // 这里后台全量触发加载，每完成一个重新过滤（见 [applyJarLoaded]）
+        if (searching) {
+            loadAllPendingJars()
+        }
         // 普通渲染先读取用户当前的展开状态；搜索渲染不覆盖它，清空搜索后再还原
         val expanded = if (!searching && lastQueries.isEmpty()) {
             collectExpandedKeys().also { expandedKeys = it }
@@ -895,6 +935,113 @@ class LuckyNavigatorPanel(
         }
         lastQueries = queries
         ensureSpinnerRunning()
+        // 重建后保持折叠/展开状态恢复、键盘展开等路径不会触发展开事件，
+        // 补一次扫描：树中已展开且仍待加载的 jar 节点也要加载
+        if (!searching) {
+            loadExpandedPendingJars()
+        }
+    }
+
+    /**
+     * 懒加载单个外部库 jar 节点。
+     *
+     * 模型构建时 jar 节点只带来源清单（pending），展开时才在后台读锁中
+     * 构建分组/包/组件，避免启动与刷新期间扫几十个依赖 jar 和数百个框架
+     * Bean；完成后替换 [lastModel] 里的节点重渲染。同一 jar 名只保留一次
+     * 在途加载；任务被 dumb 模式取消时在途标记由下一次刷新统一清理，
+     * 索引未就绪时登记智能模式结束后重试。
+     */
+    private fun scheduleJarLoad(jar: LuckyProjectNode) {
+        if (disposed || project.isDisposed || jar.pending.isEmpty()) {
+            return
+        }
+        val stamp = System.currentTimeMillis()
+        val startedAt = jarLoadsInProgress[jar.name]
+        // 同一 jar 只保留一次在途加载；超时未回的旧任务视为已被取消，允许重发
+        if (startedAt != null && stamp - startedAt < JAR_LOAD_STALE_MS) {
+            return
+        }
+        jarLoadsInProgress[jar.name] = stamp
+        ReadAction.nonBlocking<LuckyProjectNode?> {
+            runCatching { builder.loadLibraryJar(project, jar) }
+                .onFailure {
+                    if (it is ProcessCanceledException) throw it
+                    LOG.warn("Cannot load the library jar node ${jar.name}", it)
+                }
+                .getOrNull()
+        }.finishOnUiThread(ModalityState.nonModal()) { loaded ->
+            if (jarLoadsInProgress[jar.name] == stamp) {
+                jarLoadsInProgress.remove(jar.name)
+            }
+            if (disposed || project.isDisposed) {
+                return@finishOnUiThread
+            }
+            if (loaded == null) {
+                // dumb 模式打断：索引就绪后按当前树里的展开态重试
+                DumbService.getInstance(project).runWhenSmart {
+                    if (!disposed) {
+                        loadExpandedPendingJars()
+                    }
+                }
+                return@finishOnUiThread
+            }
+            applyJarLoaded(jar, loaded)
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /**
+     * 把加载完的 jar 节点回填进 [lastModel] 并重渲染。
+     *
+     * 按同名且仍未加载（pending 非空）定位：刷新重建过模型时，新节点
+     * 的 pending 是新建列表，照样能被在途结果回填，不会永久停在占位；
+     * 已加载过的 jar（pending 为空）不覆盖。
+     */
+    private fun applyJarLoaded(jar: LuckyProjectNode, loaded: LuckyProjectNode) {
+        var replaced = false
+        val projects = lastModel.projects.map { node ->
+            if (node.kind != LuckyProjectKind.LIBRARY) {
+                return@map node
+            }
+            val children = node.children.map {
+                if (!replaced && it.name == jar.name && it.pending.isNotEmpty()) {
+                    replaced = true
+                    loaded
+                } else {
+                    it
+                }
+            }
+            if (replaced) node.copy(children = children) else node
+        }
+        if (!replaced) {
+            return
+        }
+        render(LuckyNavigatorModel(projects))
+    }
+
+    /** 树路径末节点若是未加载的外部库 jar，返回其模型节点。 */
+    private fun pendingJarAt(path: TreePath?): LuckyProjectNode? {
+        val data = (path?.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? NodeData.Project
+        val node = data?.node ?: return null
+        return node.takeIf { it.kind == LuckyProjectKind.JAR && it.pending.isNotEmpty() }
+    }
+
+    /** 扫描树中已展开的未加载 jar：展开恢复、键盘展开等路径不触发展开事件。 */
+    private fun loadExpandedPendingJars() {
+        for (row in 0 until tree.rowCount) {
+            val path = tree.getPathForRow(row) ?: continue
+            if (tree.isExpanded(path)) {
+                pendingJarAt(path)?.let(::scheduleJarLoad)
+            }
+        }
+    }
+
+    /** 触发模型里全部未加载 jar 的后台构建，供搜索命中 jar 内组件。 */
+    private fun loadAllPendingJars() {
+        lastModel.projects
+            .filter { it.kind == LuckyProjectKind.LIBRARY }
+            .flatMap { it.children }
+            .filter { it.kind == LuckyProjectKind.JAR && it.pending.isNotEmpty() }
+            .forEach { scheduleJarLoad(it) }
     }
 
     /** 按 模块/外部库/jar → 分组 → 包 → 组件 → 方法 递归构建树节点。 */
@@ -906,12 +1053,30 @@ class LuckyNavigatorPanel(
 
     private fun addContainer(container: LuckyProjectNode, parent: DefaultMutableTreeNode) {
         val containerTreeNode = DefaultMutableTreeNode(NodeData.Project(container))
-        // 子模块/子库在前，随后是本节点自己的分组
+        // 子模块/子库在前；Spring Beans 容器按分组顺序插到 config 分组之后
+        // （即首个优先级高于 config 的分组之前；没有更靠后的分组时排在分组末尾）
+        val beanContainers = container.children.filter { it.kind == LuckyProjectKind.SPRING_BEANS }
         for (child in container.children) {
-            addContainer(child, containerTreeNode)
+            if (child.kind != LuckyProjectKind.SPRING_BEANS) {
+                addContainer(child, containerTreeNode)
+            }
         }
+        var beansInserted = false
         for (group in container.groups) {
-            val groupTreeNode = DefaultMutableTreeNode(NodeData.Group(container.name, group))
+            if (!beansInserted && beanContainers.isNotEmpty() &&
+                group.priority > LuckyGroupKind.CONFIG.priority
+            ) {
+                beanContainers.forEach { addContainer(it, containerTreeNode) }
+                beansInserted = true
+            }
+            // Spring Beans 容器不再渲染中间的 spring 分组层，包直接挂在容器下；
+            // 模型里分组仍然存在，搜索过滤与框架 Bean（jar 内）不受影响
+            val groupTreeNode =
+                if (container.kind == LuckyProjectKind.SPRING_BEANS) {
+                    containerTreeNode
+                } else {
+                    DefaultMutableTreeNode(NodeData.Group(container.name, group))
+                }
             for (pkg in group.packages) {
                 if (showPackageNames) {
                     val packageTreeNode =
@@ -923,7 +1088,18 @@ class LuckyNavigatorPanel(
                     addComponents(container.name, pkg.components, groupTreeNode)
                 }
             }
-            containerTreeNode.add(groupTreeNode)
+            if (groupTreeNode !== containerTreeNode) {
+                containerTreeNode.add(groupTreeNode)
+            }
+        }
+        // 分组里没找到插入点时容器排在分组末尾
+        if (!beansInserted) {
+            beanContainers.forEach { addContainer(it, containerTreeNode) }
+        }
+        // 未加载的 jar 放一个占位行：没有子节点就不会出现展开箭头，
+        // 用户无从触发懒加载；加载完成后重建时占位自然消失
+        if (container.kind == LuckyProjectKind.JAR && container.pending.isNotEmpty()) {
+            containerTreeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
         }
         parent.add(containerTreeNode)
     }
@@ -989,8 +1165,9 @@ class LuckyNavigatorPanel(
             val shouldExpand = when {
                 key == null -> false
                 searching -> isExpandedBySearch(node, autoExpanded)
-                // 首次渲染只展开项目模块，分组与包保持折叠；外部库节点也保持折叠
-                firstRender -> isModuleNode(node)
+                // 首次渲染只展开项目模块，分组与包保持折叠；外部库节点也保持折叠。
+                // Spring Beans 容器与业务 Bean 分组默认展开；框架 Bean 在外部库 jar 下保持折叠
+                firstRender -> isModuleNode(node) || isSpringExpandable(node)
                 else -> key in expanded
             }
             if (shouldExpand) {
@@ -1013,11 +1190,24 @@ class LuckyNavigatorPanel(
     private fun isModuleNode(node: DefaultMutableTreeNode?): Boolean =
         (node?.userObject as? NodeData.Project)?.node?.kind == LuckyProjectKind.MODULE
 
+    /** Spring Beans 容器节点首次渲染时默认展开；框架分组（jar 内）不展开。 */
+    private fun isSpringExpandable(node: DefaultMutableTreeNode?): Boolean =
+        when (val data = node?.userObject) {
+            is NodeData.Project -> data.node.kind == LuckyProjectKind.SPRING_BEANS
+            is NodeData.Group ->
+                data.group.kind == LuckyGroupKind.SPRING_BEAN &&
+                    data.group.title == LuckyNavigatorModelBuilder.SPRING_GROUP
+            else -> false
+        }
+
     private fun keyOf(node: DefaultMutableTreeNode?): String? = when (val data = node?.userObject) {
         is NodeData.Project -> "project:${data.node.kind.name}:${data.node.name}"
         is NodeData.Group -> "group:${data.project}/${data.group.title}"
         is NodeData.Package -> "package:${data.project}/${data.groupTitle}/${data.node.name}"
-        is NodeData.Component -> "component:${data.project}/${data.node.qualifiedName}"
+        // 同一实现类可能注册多个 Bean：Bean 节点的展开状态按 类名+Bean 名 记忆
+        is NodeData.Component ->
+            "component:${data.project}/${data.node.qualifiedName}" +
+                data.node.beanName?.let { ":$it" }.orEmpty()
         is NodeData.Item -> "item:${data.node.name}"
         else -> null
     }
@@ -1089,8 +1279,9 @@ class LuckyNavigatorPanel(
     /**
      * 导航树右键菜单。
      *
-     * 模块源码方法提供「Debug Method」，点击直接打开调试页；依赖 jar 中的
-     * 方法没有模块归属，菜单列出「Run With...」与候选模块，每个模块前带
+     * 模块源码方法与 Spring Bean 方法提供「Debug Method」，点击直接打开调试页
+     * （项目内 Bean 直接进所属模块，被多个模块引入的才弹选）；依赖 jar 中的
+     * 方法没有模块归属，菜单列出「Debug With」子菜单与候选模块，每个模块前带
      * 容器状态电源图标，点击即用该模块打开调试页。其它行不弹菜单。
      *
      * 菜单统一由平台 [ActionManager] 生成，项间距、图标列与悬停样式与 IDE 原生菜单一致。
@@ -1125,7 +1316,8 @@ class LuckyNavigatorPanel(
         tree.requestFocusInWindow()
         selectContextRow(path)
         val targets = selectedFavoriteTargets()
-        if (projectNodeFor(path)?.kind == LuckyProjectKind.MODULE) {
+        val projectKind = projectNodeFor(path)?.kind
+        if (projectKind == LuckyProjectKind.MODULE || projectKind == LuckyProjectKind.SPRING_BEANS) {
             val group = DefaultActionGroup()
             group.add(platformAction(DEBUG_METHOD_TOOLTIP, DEBUG_ICON) { openDebug(item) })
             group.add(
@@ -1259,6 +1451,8 @@ class LuckyNavigatorPanel(
             componentTitle = component.title.takeIf { it.isNotBlank() },
             path = component.baseUrl?.text,
             kind = LuckyFavoriteItem.KIND_COMPONENT,
+            // Bean 组件收藏记录单例名，与同名 Lucky 组件收藏区分去重键
+            beanName = component.beanName,
             addedAt = System.currentTimeMillis()
         )
     }
@@ -1289,6 +1483,8 @@ class LuckyNavigatorPanel(
                 httpMethod = target.httpMethod,
                 path = target.requestPath,
                 signature = target.signature,
+                // bean 模式的调试页收藏后仍按容器单例打开
+                beanName = target.beanName,
                 addedAt = System.currentTimeMillis()
             )
         }.finishOnUiThread(ModalityState.nonModal()) { favorite ->
@@ -1444,6 +1640,8 @@ class LuckyNavigatorPanel(
             httpMethod = item.httpMethod,
             path = item.subtitle,
             signature = item.signature,
+            // Spring Beans 分组的方法行按容器单例收藏，打开时不丢 bean 模式
+            beanName = item.beanName,
             addedAt = System.currentTimeMillis()
         )
     }
@@ -1455,7 +1653,7 @@ class LuckyNavigatorPanel(
             return
         }
         resolveFavoriteMethod(favorite) { method, owner ->
-            openDebugMethod(method, ownerClass = owner)
+            openDebugMethod(method, ownerClass = owner, beanName = favorite.beanName)
         }
     }
 
@@ -1555,12 +1753,8 @@ class LuckyNavigatorPanel(
         return null
     }
 
-    /** 「Run With...」分组标题：禁用动作让平台按普通项绘制但不可点击。 */
-    private fun runWithHeader(): AnAction =
-        platformAction(RUN_WITH_TOOLTIP, DEBUG_ICON, enabled = false) {}
-
     /**
-     * 「Run With...」菜单的右键代次。
+     * 「Debug With」子菜单的右键代次。
      *
      * 候选模块要后台解析，菜单只能在回调里弹出；连续右键时只保留最后一次，
      * 避免旧结果迟到后再叠出一个菜单。
@@ -1584,7 +1778,14 @@ class LuckyNavigatorPanel(
                 return@finishOnUiThread
             }
             val group = DefaultActionGroup()
-            addModuleActions(group, method, moduleNames, prefill = null, ownerClass = owner)
+            addModuleActions(
+                group,
+                method,
+                moduleNames,
+                prefill = null,
+                ownerClass = owner,
+                beanName = item.beanName
+            )
             group.add(
                 platformAction("Show Call History", LuckyIcons.History) {
                     showNavigatorMethodHistory(item)
@@ -1595,33 +1796,45 @@ class LuckyNavigatorPanel(
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
-    /** 模块项：带状态的电源图标 + 模块名，点击直接用该模块打开调试页。 */
+    /**
+     * 依赖 jar 方法的模块入口：候选模块收进「Debug With」子菜单，悬停向右展开
+     * 独立卡片，与 Show Call History、Add to Favorites 等顶层项分层。
+     * 每个模块项带状态的电源图标 + 模块名，点击直接用该模块打开调试页。
+     */
     private fun addModuleActions(
         group: DefaultActionGroup,
         method: PsiMethod,
         moduleNames: List<String>,
         prefill: DebugCallRecord?,
-        ownerClass: PsiClass?
+        ownerClass: PsiClass?,
+        beanName: String? = null
     ) {
-        group.add(runWithHeader())
         if (moduleNames.isEmpty()) {
+            // 没有任何候选模块：给出禁用标题与提示，不再套子菜单
+            group.add(platformAction(DEBUG_WITH_LABEL, DEBUG_ICON, enabled = false) {})
             group.add(platformAction(NO_DEBUG_MODULE, enabled = false) {})
             return
+        }
+        val submenu = DefaultActionGroup().apply {
+            templatePresentation.text = DEBUG_WITH_LABEL
+            templatePresentation.icon = DEBUG_ICON
+            isPopup = true
         }
         for (name in moduleNames) {
             // 已连接调试会话的容器在模块名后标注，图标也换成绿色小虫子，与容器栏保持一致
             val debug = containerDebugOf(name)
             val label = if (debug) "$name (Debug)" else name
-            group.add(
+            submenu.add(
                 platformAction(
                     label,
                     ContainerPowerIcon(containerStateOf(name), debug),
                     description = "Debug ${method.name} with module $name"
                 ) {
-                    openLibraryMethod(method, name, prefill, ownerClass)
+                    openLibraryMethod(method, name, prefill, ownerClass, beanName)
                 }
             )
         }
+        group.add(submenu)
     }
 
     /** gutter 与调用历史入口：在鼠标位置弹出与右键一致的模块菜单。 */
@@ -1637,7 +1850,8 @@ class LuckyNavigatorPanel(
             request.method,
             request.moduleNames,
             request.prefill,
-            request.ownerClass
+            request.ownerClass,
+            request.beanName
         )
         val pointer = MouseInfo.getPointerInfo()?.location ?: return
         // 平台弹窗要求 owner 非空且正在显示；gutter 点击后焦点可能落回工具窗，
@@ -1660,7 +1874,8 @@ class LuckyNavigatorPanel(
         method: PsiMethod,
         moduleName: String,
         prefill: DebugCallRecord?,
-        ownerClass: PsiClass?
+        ownerClass: PsiClass?,
+        beanName: String? = null
     ) {
         if (disposed || project.isDisposed || !method.isValid) {
             return
@@ -1673,7 +1888,7 @@ class LuckyNavigatorPanel(
             if (disposed || project.isDisposed || !method.isValid) {
                 null
             } else {
-                buildPanelRequest(module, method, ownerClass, model, prefill)
+                buildPanelRequest(module, method, ownerClass, model, prefill, beanName)
             }
         }.finishOnUiThread(ModalityState.nonModal()) { panelRequest ->
             try {
@@ -1872,7 +2087,7 @@ class LuckyNavigatorPanel(
      * 可打开调试页的接口方法；右键菜单入口使用。
      *
      * 模块源码方法与依赖 jar 中的方法都提供入口：前者直接使用所属模块，
-     * 后者在右键菜单的「Run With...」中选择执行调试的模块。源码失效
+     * 后者在右键菜单的「Debug With」子菜单中选择执行调试的模块。源码失效
      * 时不提供，等树重建后自动恢复。
      */
     private fun debugItemOf(node: DefaultMutableTreeNode): LuckyItemNode.Api? {
@@ -1883,7 +2098,7 @@ class LuckyNavigatorPanel(
         return item
     }
 
-    /** 绘制项目行行尾的容器动作图标；接口方法不再在行首绘制图标。 */
+    /** 绘制项目行行尾的容器动作图标；方法行不再在行尾绘小飞机，调试入口走右键菜单。 */
     private fun paintRowActions(g: Graphics) {
         val clip = g.clipBounds ?: return
         for (row in 0 until tree.rowCount) {
@@ -1891,7 +2106,8 @@ class LuckyNavigatorPanel(
             if (!bounds.intersects(clip)) {
                 continue
             }
-            val node = tree.getPathForRow(row)?.lastPathComponent as? DefaultMutableTreeNode ?: continue
+            val path = tree.getPathForRow(row) ?: continue
+            val node = path.lastPathComponent as? DefaultMutableTreeNode ?: continue
             val projectNode = (node.userObject as? NodeData.Project)?.node ?: continue
             paintContainerActions(g, row, node, bounds, projectNode)
         }
@@ -2554,7 +2770,8 @@ class LuckyNavigatorPanel(
             val method: PsiMethod,
             val ownerClass: PsiClass?,
             val moduleNames: List<String>,
-            val prefill: DebugCallRecord?
+            val prefill: DebugCallRecord?,
+            val beanName: String? = null
         ) : DebugOpenRequest
 
         data class Unavailable(val className: String, val methodName: String) : DebugOpenRequest
@@ -2563,24 +2780,27 @@ class LuckyNavigatorPanel(
     /** 导航树右键菜单入口：在后台 read action 中解析目标，再回到 EDT 打开调试面板。 */
     private fun openDebug(item: LuckyItemNode.Api) {
         val method = item.element as? PsiMethod ?: return
-        openDebugMethod(method, ownerClass = item.ownerClass)
+        openDebugMethod(method, ownerClass = item.ownerClass, beanName = item.beanName)
     }
 
     /**
      * 编辑器 gutter 图标与侧边栏右键共用同一套目标解析与分页规则。
      *
-     * 模块源码方法直接使用所属模块；依赖 jar 中的方法没有模块归属，
-     * 解析出候选模块后在鼠标位置弹出「Run With...」菜单，统一由用户选择
-     * 执行调试的模块。
+     * 模块源码方法直接使用所属模块；普通 Spring Bean 若在某个模块源码里，
+     * 同样直接进该模块的调试页，不弹菜单。只有依赖 jar 中的方法没有模块归属，
+     * 需按引入它的模块决定：只被单个模块引入时直接用它打开，被多个模块共同
+     * 引入时才在鼠标位置弹出「Debug With」子菜单让用户选择执行调试的模块。
      *
      * [prefill] 来自调用历史：打开（或选中）调试页后把参数与脚本写回面板。
      * [ownerClass] 是展示该方法的组件类：方法可能声明在父接口/父类中，
      * 模块、代理类与 baseUrl 都要按组件类解析。
+     * [beanName] 非空时按容器单例（invokeMode=bean）打开 Spring Bean 方法。
      */
     internal fun openDebugMethod(
         method: PsiMethod,
         prefill: DebugCallRecord? = null,
-        ownerClass: PsiClass? = null
+        ownerClass: PsiClass? = null,
+        beanName: String? = null
     ) {
         if (!method.isValid) {
             refresh()
@@ -2596,7 +2816,7 @@ class LuckyNavigatorPanel(
                 if (disposed || project.isDisposed || !method.isValid) {
                     null
                 } else {
-                    val request = buildPanelRequest(module, method, owner, model, prefill)
+                    val request = buildPanelRequest(module, method, owner, model, prefill, beanName)
                         ?: return@nonBlocking null
                     DebugOpenRequest.Ready(request)
                 }
@@ -2608,12 +2828,17 @@ class LuckyNavigatorPanel(
                         owner?.qualifiedName ?: method.name,
                         method.name
                     )
-                    // 依赖 jar 方法统一弹出模块菜单，左键与右键入口保持一致
+                    // 只被单个模块引入的依赖类直接用它打开，无需再让用户选
+                    candidates.size == 1 ->
+                        buildPanelRequest(candidates[0], method, owner, model, prefill, beanName)
+                            ?.let { DebugOpenRequest.Ready(it) }
+                    // 被多个模块共同引入才弹「Debug With」子菜单
                     else -> DebugOpenRequest.ModuleChoice(
                         method,
                         owner,
                         candidates.map { it.name },
-                        prefill
+                        prefill,
+                        beanName
                     )
                 }
             }
@@ -2656,19 +2881,21 @@ class LuckyNavigatorPanel(
      *
      * [ownerClass] 是展示该方法的组件类，继承方法的目标类与同组方法
      * 都按它生成，保证调试页里的切换器仍然只列同一组件的方法。
+     * [beanName] 非空时全部目标按容器单例模式（invokeMode=bean）生成。
      */
     private fun buildPanelRequest(
         module: Module,
         method: PsiMethod,
         ownerClass: PsiClass?,
         model: LuckyNavigatorModel,
-        prefill: DebugCallRecord?
+        prefill: DebugCallRecord?,
+        beanName: String? = null
     ): DebugPanelRequest? {
         val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return null
-        val target = DebugTargetFactory.of(module, method, owner) ?: return null
+        val target = DebugTargetFactory.of(module, method, owner, beanName) ?: return null
         val siblings = siblingApiMethods(model, method, owner)
             .filter { it.isValid }
-            .mapNotNull { DebugTargetFactory.of(module, it, owner) }
+            .mapNotNull { DebugTargetFactory.of(module, it, owner, beanName) }
             .distinct()
         return DebugPanelRequest(target, siblings, prefill)
     }
@@ -2699,8 +2926,9 @@ class LuckyNavigatorPanel(
             try {
                 val method = resolved?.first
                 if (method != null && method.isValid && !disposed && !project.isDisposed) {
-                    // 带历史记录打开：调试页会把参数、Script 一起回填
-                    openDebugMethod(method, record, resolved.second)
+                    // 带历史记录打开：调试页会把参数、Script 一起回填；
+                    // bean 模式的记录按容器单例重建目标，不退化为代理
+                    openDebugMethod(method, record, resolved.second, beanName = record.beanName)
                 }
             } finally {
                 endDebugOpen()
@@ -2886,9 +3114,11 @@ class LuckyNavigatorPanel(
         debugSessionStore.update(tabs, selectedKey)
     }
 
-    /** 调试标签的持久化 key：模块 + 类名 + 方法签名，同方法不同模块互不覆盖。 */
+    /** 调试标签的持久化 key：模块 + 类名 + 方法签名 + Bean 名，同方法不同模块互不覆盖。 */
     private fun sessionKey(target: DebugTarget): String =
-        "${target.moduleName}#${target.className}#${target.signature}"
+        "${target.moduleName}#${target.className}#${target.signature}" +
+            // 同一方法的 proxy 与 bean 目标分开存标签，key 只在末尾追加
+            target.beanName?.let { "#@it" }.orEmpty()
 
     /**
      * 恢复上次关闭时打开的调试标签与选中项。
@@ -2955,10 +3185,11 @@ class LuckyNavigatorPanel(
             ?: return null
         val module = ModuleManager.getInstance(project)
             .findModuleByName(persisted.moduleName) ?: return null
-        val target = DebugTargetFactory.of(module, method, psiClass) ?: return null
+        // beanName 非空时恢复容器单例模式（P4）；旧会话没有该字段，按代理目标重建
+        val target = DebugTargetFactory.of(module, method, psiClass, persisted.beanName) ?: return null
         val siblings = siblingApiMethods(model, method, psiClass)
             .filter { it.isValid }
-            .mapNotNull { DebugTargetFactory.of(module, it, psiClass) }
+            .mapNotNull { DebugTargetFactory.of(module, it, psiClass, persisted.beanName) }
             .distinct()
         return DebugPanelRequest(target, siblings, persisted = persisted)
     }
@@ -4417,6 +4648,36 @@ class LuckyNavigatorPanel(
         containerDebugOf(moduleName)
     )
 
+    /**
+     * Spring Beans 容器节点图标：优先用 Spring 插件的 Bean 图标（绿圆斜线），
+     * 与 Project 视图的 Bean 类行保持一致；社区版没有 Spring 插件时回退类图标。
+     */
+    private fun springRootIcon(): Icon = springBeanPluginIcon ?: AllIcons.Nodes.Class
+
+    /** 反射读取 `SpringApiIcons.SpringBean`；只加载 Spring 插件的图标类，不触发模型 API。 */
+    private val springBeanPluginIcon: Icon? by lazy {
+        runCatching {
+            Class.forName("com.intellij.spring.SpringApiIcons", false, javaClass.classLoader)
+                .getField("SpringBean")
+                .get(null) as? Icon
+        }.getOrNull()
+    }
+
+    /**
+     * 分组行图标：按组件类型取插件自绘图标（每组不同色，靠形状+颜色区分），
+     * 未知类型回退文件夹。注解自定义 group 标题时图标仍跟随 kind。
+     */
+    private fun groupIconFor(kind: LuckyGroupKind): Icon = when (kind) {
+        LuckyGroupKind.STD_CLIENT -> LuckyIcons.GroupStd
+        LuckyGroupKind.API -> LuckyIcons.GroupHttp
+        LuckyGroupKind.DATABASE -> LuckyIcons.GroupDb
+        LuckyGroupKind.FUNCTION -> LuckyIcons.GroupFunction
+        LuckyGroupKind.CONFIG -> LuckyIcons.GroupConfig
+        // 容器内的 spring 分组已扁平化不渲染；这里命中的是 jar 内的框架 Bean 分组
+        LuckyGroupKind.SPRING_BEAN -> springRootIcon()
+        else -> AllIcons.Nodes.Folder
+    }
+
     /** 图标渲染用的轻量状态查询：只读 volatile 字段，避免每帧复制容器日志。 */
     private fun containerStateForIcon(moduleName: String): DebugContainerService.State? =
         containerService.statuses().firstOrNull { it.moduleName == moduleName }?.state
@@ -4470,6 +4731,7 @@ class LuckyNavigatorPanel(
                         LuckyProjectKind.MODULE -> moduleNodeIcon(data.node.name)
                         LuckyProjectKind.LIBRARY -> AllIcons.Nodes.PpLib
                         LuckyProjectKind.JAR -> AllIcons.Nodes.PpJar
+                        LuckyProjectKind.SPRING_BEANS -> springRootIcon()
                     }
                     appendHighlighted(data.node.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
                     // 调试状态改由项目图标右下角的 Debug 小虫子角标表达，不再追加紫色文字
@@ -4483,11 +4745,13 @@ class LuckyNavigatorPanel(
                             if (debug) "${data.node.name} (Debug mode)" else data.node.name
                         LuckyProjectKind.LIBRARY -> "Lucky components from dependency jars (framework built-ins and third-party extensions)"
                         LuckyProjectKind.JAR -> "Lucky components from this dependency"
+                        LuckyProjectKind.SPRING_BEANS ->
+                            "Spring container beans (real singletons, invoked via getBean)"
                     }
                 }
 
                 is NodeData.Group -> {
-                    icon = AllIcons.Nodes.Folder
+                    icon = groupIconFor(data.group.kind)
                     appendHighlighted(data.group.title, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
                     append("  ${data.group.components.size}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                 }
@@ -4500,7 +4764,7 @@ class LuckyNavigatorPanel(
                 }
 
                 is NodeData.Component -> {
-                    icon = ComponentIconResolver.icon() ?: AllIcons.Nodes.Class
+                    icon = data.node.icon ?: ComponentIconResolver.icon() ?: AllIcons.Nodes.Class
                     appendHighlighted(data.node.title, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
                     val baseUrl = data.node.baseUrl
                     val subtitle = data.node.subtitle?.takeIf { it.isNotEmpty() }
@@ -4578,6 +4842,9 @@ class LuckyNavigatorPanel(
     private companion object {
         private const val STAMP_CHECK_DELAY_MS = 1500
 
+        /** 懒加载在途任务超时：超过后视为已被平台取消，允许重新调度。 */
+        private const val JAR_LOAD_STALE_MS = 15_000L
+
         /**
          * 声明变化的防抖窗口。
          *
@@ -4597,8 +4864,8 @@ class LuckyNavigatorPanel(
         /** 收藏成功通知组；与 plugin.xml 中 notificationGroup 的 id 保持一致。 */
         private const val NOTIFICATION_GROUP_ID = "Lucky.HttpClient.Notifications"
 
-        /** 依赖 jar 方法的模块菜单标题与空状态文案。 */
-        private const val RUN_WITH_TOOLTIP = "Run With..."
+        /** 依赖 jar 方法的模块子菜单标题与空状态文案。 */
+        private const val DEBUG_WITH_LABEL = "Debug With"
         private const val NO_DEBUG_MODULE = "No module depends on this library"
 
         /** 项目行容器动作图标：尺寸、图标之间的间距、与选区右端的留白（逻辑像素）。 */

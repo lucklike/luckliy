@@ -35,11 +35,14 @@ import java.util.Set;
  * Method#getGenericParameterTypes() 为准做二次校验与转换。
  * 嵌套值没有 type 字段时交给 Jackson 按目标泛型转换，
  * 用于 List/Map/POJO 内部的元素。
+ *
+ * 项目容器里配了 ObjectMapper Bean 时改用它（与结果序列化方向对称，
+ * 日期格式、模块等定制对参数解析同样生效）；Gson/fastjson 项目仍用
+ * 内置 mapper——参数 JSON 由插件按固定格式生成，不依赖项目序列化定制。
  */
 final class DebugArgumentBinder {
 
     private final DebugContainer container;
-    private final ObjectMapper mapper = DebugJson.MAPPER;
 
     DebugArgumentBinder(DebugContainer container) {
         this.container = container;
@@ -55,9 +58,10 @@ final class DebugArgumentBinder {
                     "参数数量不匹配：期望 " + types.length + "，实际 " + arguments.size(), null);
         }
         Object[] values = new Object[types.length];
+        ObjectMapper mapper = projectMapper();
         for (int i = 0; i < types.length; i++) {
             try {
-                values[i] = bindOne(arguments.get(i), types[i]);
+                values[i] = bindOne(arguments.get(i), types[i], mapper);
             } catch (DebugException e) {
                 throw e;
             } catch (Exception e) {
@@ -69,7 +73,13 @@ final class DebugArgumentBinder {
         return values;
     }
 
-    private Object bindOne(JsonNode node, Type type) throws Exception {
+    /** 项目的 ObjectMapper Bean；没有则用内置兜底 mapper。 */
+    private ObjectMapper projectMapper() {
+        ObjectMapper project = DebugProjectJson.jacksonOf(container.applicationContext());
+        return project != null ? project : DebugJson.MAPPER;
+    }
+
+    private Object bindOne(JsonNode node, Type type, ObjectMapper mapper) throws Exception {
         if (node == null || node.isNull()) {
             return null;
         }
@@ -130,10 +140,10 @@ final class DebugArgumentBinder {
             return bytes;
         }
         if ("list".equals(kind)) {
-            return listOf(node.path("value"), type);
+            return listOf(node.path("value"), type, mapper);
         }
         if ("map".equals(kind)) {
-            return mapOf(node.path("value"), type);
+            return mapOf(node.path("value"), type, mapper);
         }
         if ("object".equals(kind)) {
             String json = DebugJson.text(node, "json", "null");
@@ -229,7 +239,7 @@ final class DebugArgumentBinder {
         }
     }
 
-    private Object listOf(JsonNode values, Type type) throws Exception {
+    private Object listOf(JsonNode values, Type type, ObjectMapper mapper) throws Exception {
         Class<?> raw = rawClass(type);
         Type elementType = elementTypeOf(type);
         if (raw.isArray()) {
@@ -238,7 +248,7 @@ final class DebugArgumentBinder {
             Object array = Array.newInstance(component, size);
             for (int i = 0; i < size; i++) {
                 // 元素按泛型实参绑定：List<User>[] 的元素不能退化成 LinkedHashMap
-                Array.set(array, i, bindOne(values.get(i), elementType));
+                Array.set(array, i, bindOne(values.get(i), elementType, mapper));
             }
             return array;
         }
@@ -253,13 +263,13 @@ final class DebugArgumentBinder {
         }
         if (values != null && values.isArray()) {
             for (JsonNode value : values) {
-                collection.add(bindOne(value, elementType));
+                collection.add(bindOne(value, elementType, mapper));
             }
         }
         return collection;
     }
 
-    private Object mapOf(JsonNode values, Type type) throws Exception {
+    private Object mapOf(JsonNode values, Type type, ObjectMapper mapper) throws Exception {
         Class<?> raw = rawClass(type);
         Type keyType = String.class;
         Type valueType = Object.class;
@@ -287,7 +297,7 @@ final class DebugArgumentBinder {
             Iterator<Map.Entry<String, JsonNode>> iterator = values.fields();
             while (iterator.hasNext()) {
                 Map.Entry<String, JsonNode> entry = iterator.next();
-                map.put(entry.getKey(), bindOne(entry.getValue(), valueType));
+                map.put(entry.getKey(), bindOne(entry.getValue(), valueType, mapper));
             }
         }
         return map;

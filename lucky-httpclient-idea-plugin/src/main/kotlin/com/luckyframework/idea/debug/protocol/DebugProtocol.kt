@@ -8,7 +8,8 @@ package com.luckyframework.idea.debug.protocol
  */
 object DebugProtocol {
 
-    const val VERSION = 4
+    /** 协议版本；版本 6 新增 OP_BEANS 运行期容器 Bean 清单；版本 5 的 invoke 新增 invokeMode/beanName。 */
+    const val VERSION = 6
 
     const val PORT_PREFIX = "LUCKY_DEBUG_PORT="
 
@@ -35,8 +36,17 @@ object DebugProtocol {
     const val OP_PING = "ping"
     const val OP_INVOKE = "invoke"
     const val OP_BUNDLE_ITEM = "bundleItem"
+
+    /** 拉取运行期容器的 Bean 定义清单，校正静态 PSI 扫描结果。 */
+    const val OP_BEANS = "beans"
     const val OP_CANCEL = "cancel"
     const val OP_SHUTDOWN = "shutdown"
+
+    /** invoke 执行模式：Lucky 组件代理对象（既有行为，缺省值）。 */
+    const val MODE_PROXY = "proxy"
+
+    /** invoke 执行模式：容器管理的真实单例（含 AOP 代理），按 beanName 或类型定位。 */
+    const val MODE_BEAN = "bean"
 
     const val STATE_STARTING = "STARTING"
     const val STATE_READY = "READY"
@@ -64,7 +74,7 @@ enum class DebugErrorCode(val code: String, val displayName: String) {
     PROTOCOL_MISMATCH("PROTOCOL_MISMATCH", "协议版本不匹配"),
     CONTAINER_STARTING("CONTAINER_STARTING", "容器正在启动"),
     CONTAINER_FAILED("CONTAINER_FAILED", "容器启动失败"),
-    BEAN_MISSING("BEAN_MISSING", "缺少 HttpClientProxyObjectFactory"),
+    BEAN_MISSING("BEAN_MISSING", "容器中找不到 Bean"),
     BEAN_TYPE_MISMATCH("BEAN_TYPE_MISMATCH", "工厂 Bean 类型不匹配"),
     CLASS_NOT_FOUND("CLASS_NOT_FOUND", "接口类不存在"),
     METHOD_NOT_FOUND("METHOD_NOT_FOUND", "方法不存在"),
