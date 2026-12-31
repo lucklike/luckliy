@@ -23,7 +23,7 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
     fun testTagChipIsRenderedBeforeMethodName() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
         service.updateTag(1, DebugCallTag("regression", "#D1453B"))
 
         try {
@@ -41,7 +41,7 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
     fun testUntaggedRecordShowsOnlyMethodName() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -60,7 +60,7 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
     fun testLongTagIsEllipsizedAndTipKeepsFullText() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
         val longText = "标".repeat(DebugCallHistoryTagDialog.MAX_TAG_TEXT_LENGTH)
         service.updateTag(1, DebugCallTag(longText, "#2C8A46"))
 
@@ -83,7 +83,7 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
     fun testChipForegroundUsesContrastColor() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
         service.updateTag(1, DebugCallTag("dark", "#2F6FBE"))
 
         try {
@@ -102,7 +102,7 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
     fun testGradientChipForegroundUsesBlendedColor() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
         service.updateTag(1, DebugCallTag("gradient", "#2F6FBE", "#7150A8"))
 
         try {
@@ -149,23 +149,32 @@ class DebugCallHistoryPanelTagTest : BasePlatformTestCase() {
             .orEmpty()
             .mapNotNull { label -> label.text?.takeIf { it.isNotEmpty() } }
 
-    private fun record(id: Long): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = "demo",
-        className = "demo.Api",
-        methodName = "call$id",
-        parameterTypes = emptyList(),
-        httpMethod = null,
-        requestPath = null,
-        argumentsText = "",
-        scriptSource = null,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = "",
-        truncated = false
-    )
+    private fun record(id: Long): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload()
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = "demo",
+            className = "demo.Api",
+            methodName = "call$id",
+            parameterTypes = emptyList(),
+            httpMethod = null,
+            requestPath = null,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    private fun DebugCallHistoryService.recordPair(result: DebugCallRecordFactory.Result) {
+        record(result.record, result.payload)
+    }
 }

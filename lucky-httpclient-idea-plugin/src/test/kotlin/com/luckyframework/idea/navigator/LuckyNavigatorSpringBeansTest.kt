@@ -42,6 +42,40 @@ public @interface Bean {
 }
 """
         )
+        // Spring MVC 注解桩：LuckySpringEndpoints 按包名+短名识别映射声明
+        myFixture.addFileToProject(
+            "org/springframework/web/bind/annotation/RequestMapping.java",
+            """
+package org.springframework.web.bind.annotation;
+
+public @interface RequestMapping {
+    String[] value() default {};
+    String[] path() default {};
+    RequestMethod[] method() default {};
+}
+"""
+        )
+        myFixture.addFileToProject(
+            "org/springframework/web/bind/annotation/PostMapping.java",
+            """
+package org.springframework.web.bind.annotation;
+
+public @interface PostMapping {
+    String[] value() default {};
+    String[] path() default {};
+}
+"""
+        )
+        myFixture.addFileToProject(
+            "org/springframework/web/bind/annotation/RequestMethod.java",
+            """
+package org.springframework.web.bind.annotation;
+
+public enum RequestMethod {
+    GET, POST, PUT, DELETE, PATCH
+}
+"""
+        )
     }
 
     fun testBeanMethodsAppearUnderSpringGroup() {
@@ -462,5 +496,95 @@ public interface StdClient {
         assertEquals(jarName, freshJar.name)
         assertTrue(freshJar.groups.isEmpty())
         assertEquals(2, freshJar.pending.size)
+    }
+
+    /**
+     * Spring MVC 的 controller 方法按「方法名 + 路径」展示，与 Lucky 组件同口径：
+     * 类级 `@RequestMapping` 前缀与方法级路径拼接，`@RequestMapping(method=...)`
+     * 也解析出请求方法；没有映射注解的方法仍展示完整签名。
+     */
+    fun testSpringMvcEndpointsShowNameAndPath() {
+        addClass(
+            "ChunkUploadController",
+            """
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestMethod;
+
+@RequestMapping("/chunk/upload")
+public class ChunkUploadController {
+
+    @PostMapping("/check")
+    public String check() {
+        return null;
+    }
+
+    @RequestMapping(value = "/status", method = RequestMethod.GET)
+    public String status() {
+        return null;
+    }
+
+    public String helper() {
+        return null;
+    }
+
+    @RequestMapping("/global")
+    public String unrestricted() {
+        return null;
+    }
+}
+"""
+        )
+        addClass(
+            "AppConfig",
+            """
+import org.springframework.context.annotation.Bean;
+
+public class AppConfig {
+
+    @Bean
+    public ChunkUploadController chunkUploadController() {
+        return new ChunkUploadController();
+    }
+}
+"""
+        )
+        val model = LuckyNavigatorModelBuilder().build(project)
+        val component = model.springBeansRoot().groups
+            .flatMap { it.components }
+            .single { it.title == "ChunkUploadController" }
+
+        val items = component.items.filterIsInstance<LuckyItemNode.Api>()
+        val check = items.single { it.name == "check" }
+        assertEquals("POST", check.httpMethod)
+        assertEquals("/chunk/upload/check", check.path?.text)
+        // 有路径即按接口行展示，不再退化成完整签名
+        assertNull(check.signature)
+        assertEquals("/chunk/upload/check", check.subtitle)
+
+        val status = items.single { it.name == "status" }
+        assertEquals("GET", status.httpMethod)
+        assertEquals("/chunk/upload/status", status.path?.text)
+
+        val helper = items.single { it.name == "helper" }
+        assertNull(helper.httpMethod)
+        assertNotNull(helper.signature)
+
+        // 未限定请求方法的 @RequestMapping 依然是端点：展示路径而不是签名
+        val unrestricted = items.single { it.name == "unrestricted" }
+        assertNull(unrestricted.httpMethod)
+        assertEquals("/chunk/upload/global", unrestricted.path?.text)
+        assertNull(unrestricted.signature)
+        // 端点行排在普通方法之前
+        assertTrue(items.indexOf(unrestricted) < items.indexOf(helper))
+
+        // 有映射注解的方法取 Spring 官方 gutter 图标（与编辑器行标同源）
+        val springIcon = runCatching {
+            Class.forName("com.intellij.spring.SpringApiIcons\$Gutter", false, javaClass.classLoader)
+                .getField("RequestMapping").get(null)
+        }.getOrNull()
+        assertNotNull(check.icon)
+        assertSame(springIcon, check.icon)
+        assertNull(helper.icon)
     }
 }

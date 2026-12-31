@@ -26,7 +26,7 @@ class DebugWebServerStore : PersistentStateComponent<DebugWebServerStore.State> 
     class ModuleConfig {
         var moduleName: String = ""
         var enabled: Boolean = false
-        /** 0 表示不覆盖，使用项目配置。 */
+        /** 0（留空）或 -1 表示启动时随机挑选一个空闲端口；其它值为固定端口。 */
         var port: Int = 0
         /** 空字符串表示不覆盖，使用项目配置。 */
         var contextPath: String = ""

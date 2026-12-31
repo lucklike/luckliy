@@ -126,7 +126,7 @@ class LuckyHttpClientConfigurable : SearchableConfigurable {
 
     override fun getId(): String = ID
 
-    override fun getDisplayName(): String = "Lucky HttpClient"
+    override fun getDisplayName(): String = "Lucky"
 
     override fun createComponent(): JComponent {
         reset()

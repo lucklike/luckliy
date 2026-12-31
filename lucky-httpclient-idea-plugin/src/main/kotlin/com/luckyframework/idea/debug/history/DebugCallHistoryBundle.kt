@@ -33,12 +33,16 @@ internal object DebugCallHistoryBundle {
     /** Skipped 条目：`#3 skipped [3]: item limit`。 */
     private val SKIPPED_LINE = Regex("""^#(\d+) skipped (.*?): (.*)$""")
 
-    /** 仅当记录的 resultKind 为 bundle 时尝试还原。 */
-    fun parse(record: DebugCallRecord): DebugResultBundle? {
+    /**
+     * 已知正文时按记录元信息还原。UI 从 [DebugCallHistoryService.loadPayload]
+     * 拿回 [DebugCallPayload.resultText] 后走这个入口；[record] 只用于校验
+     * `resultKind == bundle`。
+     */
+    fun parse(record: DebugCallRecord, text: String): DebugResultBundle? {
         if (!record.resultKind.equals(RESULT_KIND, ignoreCase = true)) {
             return null
         }
-        return parse(record.resultText)
+        return parse(text)
     }
 
     /** 解析清单文本；任一非空行不符合格式或条目数与头部不一致时返回 null。 */

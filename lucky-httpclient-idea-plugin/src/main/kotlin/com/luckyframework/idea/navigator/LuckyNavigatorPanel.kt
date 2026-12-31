@@ -150,6 +150,7 @@ import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreeModel
 import javax.swing.tree.TreePath
 import javax.swing.tree.TreeSelectionModel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.Predicate
@@ -356,6 +357,15 @@ class LuckyNavigatorPanel(
 
     /** 后台解析目标、尚未展示到调试页的打开请求数；大于 0 时在调试页展示打开提示。 */
     private val pendingDebugOpens = AtomicInteger(0)
+
+    /**
+     * 调试目标 → 方法行的 Spring / Mybatis gutter 标记图标（见 [LuckyGutterIcons]）。
+     *
+     * 键与 [sessionKey] 同口径；在后台 read action 解析目标时登记，
+     * 标签创建时在 EDT 直接查表，渲染期不触碰 PSI；写读分属后台与 EDT，
+     * 用并发容器。图标是平台单例引用，量级只有方法数，不随标签关闭清理。
+     */
+    private val debugMethodIcons = ConcurrentHashMap<String, Icon>()
 
     /** 最近一次应用到调试页的统一左缩进；-1 表示尚未测量。 */
     private var appliedLeftInset = -1
@@ -1156,6 +1166,9 @@ class LuckyNavigatorPanel(
             }
             cur.pkg = pkg
         }
+        // 先自底向上把每个包段的组件总数算好挂到节点上，再渲染：
+        // 否则 buildPackageSegNode 会对合并链的每层子树重复递归统计（O(n·depth)）。
+        rootTrie.children.values.forEach { computeTotalCount(it) }
         rootTrie.children.values.forEach { parent.add(buildPackageSegNode(project, groupTitle, it)) }
     }
 
@@ -1183,7 +1196,7 @@ class LuckyNavigatorPanel(
                 groupTitle,
                 tail.fullPath,
                 displayName,
-                countPackageComponents(node)
+                node.totalCount
             )
         )
         tail.children.values.forEach { treeNode.add(buildPackageSegNode(project, groupTitle, it)) }
@@ -1191,14 +1204,23 @@ class LuckyNavigatorPanel(
         return treeNode
     }
 
-    /** 该包段子树（含自身包）内的组件总数，用于树形模式下的计数徽标。 */
-    private fun countPackageComponents(node: PkgTrieNode): Int =
-        (node.pkg?.components?.size ?: 0) + node.children.values.sumOf { countPackageComponents(it) }
+    /**
+     * 后序遍历把该包段子树（含自身包）的组件总数写入 [PkgTrieNode.totalCount] 并返回。
+     *
+     * 一次算完整棵树，替代渲染时逐节点重算，计数与原递归统计完全一致。
+     */
+    private fun computeTotalCount(node: PkgTrieNode): Int {
+        var total = node.pkg?.components?.size ?: 0
+        node.children.values.forEach { total += computeTotalCount(it) }
+        node.totalCount = total
+        return total
+    }
 
     /** 树形包名组织的临时前缀树节点：按段聚合共享前缀的包。 */
     private class PkgTrieNode(val segName: String, val fullPath: String) {
         val children = LinkedHashMap<String, PkgTrieNode>()
         var pkg: LuckyPackageNode? = null
+        var totalCount: Int = 0
     }
 
     private fun showMessage(text: String) {
@@ -1209,7 +1231,7 @@ class LuckyNavigatorPanel(
 
     private fun emptyMessage(): String = when {
         !LuckyHttpClientSettings.getInstance().isEnabled ->
-            "Lucky HttpClient is disabled. Enable it in Settings | Tools | Lucky HttpClient"
+            "Lucky is disabled. Enable it in Settings | Tools | Lucky"
 
         DumbService.isDumb(project) -> "Indexing in progress. The view will refresh automatically…"
         else -> "No Lucky components found in this project"
@@ -2429,9 +2451,9 @@ class LuckyNavigatorPanel(
             val result = runCatching {
                 containerService.start(
                     module,
-                    programArgs = DebugContainerService.programArgsFor(
+                    programArgs = DebugContainerService.webProgramArgs(
                         enabled = webConfig?.enabled == true,
-                        port = webConfig?.port ?: 0,
+                        configuredPort = webConfig?.port ?: 0,
                         contextPath = webConfig?.contextPath ?: ""
                     ),
                     extraJvmArgs = store.parseJvmArgs(webConfig),
@@ -2482,9 +2504,9 @@ class LuckyNavigatorPanel(
                     val webConfig = store.configOf(moduleName)
                     containerService.start(
                         module,
-                        programArgs = DebugContainerService.programArgsFor(
+                        programArgs = DebugContainerService.webProgramArgs(
                             enabled = webConfig?.enabled == true,
-                            port = webConfig?.port ?: 0,
+                            configuredPort = webConfig?.port ?: 0,
                             contextPath = webConfig?.contextPath ?: ""
                         ),
                         extraJvmArgs = store.parseJvmArgs(webConfig),
@@ -2971,12 +2993,41 @@ class LuckyNavigatorPanel(
     ): DebugPanelRequest? {
         val owner = ownerClass?.takeIf { it.isValid } ?: method.containingClass ?: return null
         val target = DebugTargetFactory.of(module, method, owner, beanName) ?: return null
+        rememberDebugMethodIcon(target, method)
         val siblings = siblingApiMethods(model, method, owner)
             .filter { it.isValid }
-            .mapNotNull { DebugTargetFactory.of(module, it, owner, beanName) }
+            .mapNotNull { sibling ->
+                DebugTargetFactory.of(module, sibling, owner, beanName)
+                    ?.also { rememberDebugMethodIcon(it, sibling) }
+            }
             .distinct()
         return DebugPanelRequest(target, siblings, prefill)
     }
+
+    /**
+     * 登记调试目标的方法行 gutter 标记图标，供标签在 EDT 上取用。
+     *
+     * 必须在 read action 中调用；没有 Spring / Mybatis 标记时不登记，
+     * 标签回退通用方法图标。
+     * 图标不进 [DebugTarget] 字段：data class 的 equals 会把每次新建的
+     * 呈现对象当成差异，同方法重复打开时误开新标签。
+     */
+    private fun rememberDebugMethodIcon(target: DebugTarget, method: PsiMethod) {
+        val icon = LuckyGutterIcons.iconOf(method) ?: return
+        debugMethodIcons[sessionKey(target)] = icon
+    }
+
+    /**
+     * 建模时登记的 Spring / Mybatis gutter 标记图标；没有登记时返回 null。
+     *
+     * 标签页与调试页地址栏共用同一份口径，两处不会显示不同图标。
+     */
+    private fun gutterIconOf(target: DebugTarget): Icon? =
+        debugMethodIcons[sessionKey(target)]
+
+    /** 调试标签图标：登记的 gutter 标记图标，未登记时回退通用方法图标。 */
+    private fun debugTabIcon(target: DebugTarget): Icon =
+        gutterIconOf(target) ?: AllIcons.Nodes.Method
 
     /**
      * 调用记录入口：按类名/方法名找回 PSI 方法，再复用调试页打开流程。
@@ -3115,11 +3166,13 @@ class LuckyNavigatorPanel(
             // 标题与关闭由标签页头承担，面板内部不再重复一行
             showTitleRow = false,
             restoredLayout = persisted,
-            onLayoutChanged = ::scheduleLayoutPersist
+            onLayoutChanged = ::scheduleLayoutPersist,
+            // 地址栏方法图标与标签页保持一致：编辑器 gutter 上的同一枚标记
+            methodGutterIcon = gutterIconOf(target)
         )
         val created = DebugTab(panel)
         tab = created
-        val info = tabInfo(panel.component, panel.tabTitle, AllIcons.Nodes.Method, target.displayName) {
+        val info = tabInfo(panel.component, panel.tabTitle, debugTabIcon(target), target.displayName) {
             closeDebugTab(created)
         }
         created.info = info
@@ -3265,9 +3318,13 @@ class LuckyNavigatorPanel(
             .findModuleByName(persisted.moduleName) ?: return null
         // beanName 非空时恢复容器单例模式（P4）；旧会话没有该字段，按代理目标重建
         val target = DebugTargetFactory.of(module, method, psiClass, persisted.beanName) ?: return null
+        rememberDebugMethodIcon(target, method)
         val siblings = siblingApiMethods(model, method, psiClass)
             .filter { it.isValid }
-            .mapNotNull { DebugTargetFactory.of(module, it, psiClass, persisted.beanName) }
+            .mapNotNull { sibling ->
+                DebugTargetFactory.of(module, sibling, psiClass, persisted.beanName)
+                    ?.also { rememberDebugMethodIcon(it, sibling) }
+            }
             .distinct()
         return DebugPanelRequest(target, siblings, persisted = persisted)
     }
@@ -3288,11 +3345,12 @@ class LuckyNavigatorPanel(
             onClose = { replacement?.let { closeDebugTab(it) } },
             showTitleRow = false,
             // 切换目标后原布局不再适用，不传 restoredLayout；布局变化仍需去抖持久化
-            onLayoutChanged = ::scheduleLayoutPersist
+            onLayoutChanged = ::scheduleLayoutPersist,
+            methodGutterIcon = gutterIconOf(next)
         )
         val created = DebugTab(panel)
         replacement = created
-        val info = tabInfo(panel.component, panel.tabTitle, AllIcons.Nodes.Method, next.displayName) {
+        val info = tabInfo(panel.component, panel.tabTitle, debugTabIcon(next), next.displayName) {
             closeDebugTab(created)
         }
         created.info = info
@@ -4665,10 +4723,10 @@ class LuckyNavigatorPanel(
         )
         group.add(Separator.getInstance())
         group.add(
-            platformAction("Lucky HttpClient Settings...") { openLuckyHttpClientSettings() }
+            platformAction("Lucky Settings...") { openLuckyHttpClientSettings() }
         )
         group.add(
-            platformAction("Lucky HttpClient Color Settings...") { openLuckyColorSettings() }
+            platformAction("Lucky Color Settings...") { openLuckyColorSettings() }
         )
         val popup = ActionManager.getInstance()
             .createActionPopupMenu(SETTINGS_POPUP_PLACE, group)
@@ -4696,7 +4754,7 @@ class LuckyNavigatorPanel(
         }
     }
 
-    /** 齿轮菜单「Lucky HttpClient Settings...」：打开 Settings | Tools | Lucky HttpClient。 */
+    /** 齿轮菜单「Lucky Settings...」：打开 Settings | Tools | Lucky。 */
     private fun openLuckyHttpClientSettings() {
         if (disposed || project.isDisposed) {
             return
@@ -4706,8 +4764,8 @@ class LuckyNavigatorPanel(
     }
 
     /**
-     * 齿轮菜单「Lucky HttpClient Color Settings...」：打开
-     * Settings | Editor | Color Scheme | Lucky HttpClient。
+     * 齿轮菜单「Lucky Color Settings...」：打开
+     * Settings | Editor | Color Scheme | Lucky。
      *
      * 颜色方案子页是平台 `ColorAndFontOptions` 的动态子配置项，不能按显示名
      * 打开：Tools 页与本页显示名相同，且 2024.1 按对象身份选中树节点，必须
@@ -4913,11 +4971,15 @@ class LuckyNavigatorPanel(
                     is LuckyItemNode.Api -> {
                         val signature = item.signature
                         if (signature != null) {
-                            icon = AllIcons.Nodes.Method
+                            // 方法图标取其他插件在方法行 gutter 上的标记（建模时采集）
+                            icon = item.icon ?: AllIcons.Nodes.Method
                             appendHighlighted(signature, REGULAR_ATTRIBUTES)
                             toolTipText = signature
                         } else {
-                            icon = LuckyIcons.httpMethod(item.httpMethod) ?: AllIcons.Nodes.Method
+                            // HTTP 徽标优先；非 HTTP 方法回退到 gutter/通用方法图标
+                            icon = LuckyIcons.httpMethod(item.httpMethod)
+                                ?: item.icon
+                                ?: AllIcons.Nodes.Method
                             appendHighlighted(item.name, REGULAR_ATTRIBUTES)
                             val path = item.path
                             if (path != null) {
@@ -4945,7 +5007,7 @@ class LuckyNavigatorPanel(
                     }
 
                     is LuckyItemNode.Function -> {
-                        icon = AllIcons.Nodes.Method
+                        icon = item.icon ?: AllIcons.Nodes.Method
                         appendHighlighted(item.name, REGULAR_ATTRIBUTES)
                         item.subtitle?.let {
                             append("  ", GRAYED_ATTRIBUTES)

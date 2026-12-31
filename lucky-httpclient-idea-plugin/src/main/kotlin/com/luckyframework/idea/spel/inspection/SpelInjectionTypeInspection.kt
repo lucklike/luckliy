@@ -4,6 +4,7 @@ import com.intellij.codeInspection.LocalInspectionTool
 import com.intellij.codeInspection.ProblemHighlightType
 import com.intellij.codeInspection.ProblemsHolder
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Key
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.JavaElementVisitor
 import com.intellij.psi.JavaPsiFacade
@@ -12,10 +13,15 @@ import com.intellij.psi.PsiArrayType
 import com.intellij.psi.PsiClassType
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiElementVisitor
+import com.intellij.psi.PsiFile
 import com.intellij.psi.PsiLiteralExpression
 import com.intellij.psi.PsiType
 import com.intellij.psi.PsiTypeParameter
 import com.intellij.psi.PsiVariable
+import com.intellij.psi.util.CachedValue
+import com.intellij.psi.util.CachedValueProvider
+import com.intellij.psi.util.CachedValuesManager
+import com.intellij.psi.util.PsiModificationTracker
 import com.intellij.psi.util.PsiTreeUtil
 import com.intellij.psi.util.TypeConversionUtil
 import com.luckyframework.idea.spel.activation.LuckyHttpClientPresence
@@ -138,7 +144,7 @@ class SpelInjectionTypeInspection : LocalInspectionTool() {
         } else {
             context.variables(injection.referenceName)
         }
-        val targetTypes = symbols.mapNotNull { symbolType(it) }
+        val targetTypes = symbols.mapNotNull { symbolType(it, literal.project, literal) }
         if (targetTypes.isNotEmpty()) {
             if (targetTypes.any { isCompatible(parameterType, it) }) {
                 return
@@ -289,9 +295,76 @@ class SpelInjectionTypeInspection : LocalInspectionTool() {
         )
     }
 
-    /** 符号类型：上下文推导的精确类型优先，其次声明元素自身的类型。 */
-    private fun symbolType(symbol: SpelSymbol): PsiType? =
-        symbol.resolvedType ?: (symbol.declaration as? PsiVariable)?.type
+    /**
+     * 符号类型：上下文推导的精确类型优先，其次声明元素自身的类型。
+     *
+     * BUILTIN 变量的 [SpelSymbol.declaration] 是 `public static final String`
+     * 名称常量字段，字段类型 String 不代表变量运行期值类型，不能直接回退。
+     * 改为从 [SpelSymbol.type]（`@SpelSymbol#typeExpression` 的短名）解析 PsiType：
+     * - "Object" 是框架兜底声明，无法做有意义的赋值检查，跳过；
+     * - 短名能解析到实际类时（如 Integer、String、Map）按真实类型检查；
+     * - 无法解析时（项目类不在当前 import 范围内）跳过，避免误报。
+     */
+    private fun symbolType(symbol: SpelSymbol, project: Project, anchor: PsiElement?): PsiType? {
+        symbol.resolvedType?.let { return it }
+        if (symbol.origin != SpelSymbolOrigin.BUILTIN) {
+            return (symbol.declaration as? PsiVariable)?.type
+        }
+        val typeText = symbol.type ?: return null
+        if (typeText == "Object" || typeText == "java.lang.Object") return null
+        // 同一文件内多个注入字面量共享解析作用域：把「短名 → 解析类型」缓存在宿主
+        // 文件上（CachedValuesManager），避免每次高亮都对每个字面量重复
+        // createTypeFromText + resolve（resolve 失败会遍历全部外部库，最贵）。
+        // 缓存随 PsiModificationTracker.MODIFICATION_COUNT 整体失效，跨文件改动
+        // （class/import 目标变化）也能及时反映；结果与逐次解析一致，不改判行为。
+        val file = anchor?.containingFile
+            ?: return resolveBuiltinType(project, anchor, typeText)
+        val cache = cachedBuiltinTypes(file)
+        // 缓存 map 在同一 PSI 修改代际内懒填充，同一 (file,typeText) 解析确定、幂等；
+        // 并发批量 Inspection 可能同时读写，故对 get/put 加锁。
+        synchronized(cache) {
+            if (cache.containsKey(typeText)) return cache[typeText]
+        }
+        val resolved = resolveBuiltinType(project, anchor, typeText)
+        synchronized(cache) { cache[typeText] = resolved }
+        return resolved
+    }
+
+    /** 从短名解析 PsiType；无法解析到实际类时返回 null（赋值判断不可靠，跳过）。 */
+    private fun resolveBuiltinType(project: Project, anchor: PsiElement?, typeText: String): PsiType? {
+        val psiType = JavaPsiFacade.getElementFactory(project)
+            .createTypeFromText(typeText, anchor)
+        return if (isResolvableType(psiType)) psiType else null
+    }
+
+    /**
+     * 取挂在宿主文件上的 BUILTIN 短名 → 类型缓存。
+     *
+     * provider 只新建空 map 并声明以 PsiModificationTracker.MODIFICATION_COUNT 失效，
+     * 不引用 inspection 实例（this）：本 Inspection 每次高亮都会被 new 出不同实例，
+     * provider 若捕获 this 会触发 CachedValuesManager 的
+     * "same CV with different captured context" PluginException。
+     */
+    private fun cachedBuiltinTypes(file: PsiFile): MutableMap<String, PsiType?> =
+        CachedValuesManager.getCachedValue(file, BUILTIN_TYPE_CACHE_KEY) {
+            CachedValueProvider.Result.create(
+                HashMap<String, PsiType?>(),
+                PsiModificationTracker.MODIFICATION_COUNT
+            )
+        }
+
+    /**
+     * 类型及其组件是否能解析到实际类。
+     *
+     * - [PsiPrimitiveType]（int、byte 等）无需解析，始终可用；
+     * - [PsiArrayType] 递归检查 componentType（如 "ResolvableType[]" 中的 ResolvableType）；
+     * - [PsiClassType] 检查 `resolve()`（泛型原始类，如 "Map<String, Object>" 中的 Map）。
+     */
+    private fun isResolvableType(type: PsiType): Boolean = when (type) {
+        is PsiArrayType -> isResolvableType(type.componentType)
+        is PsiClassType -> type.resolve() != null
+        else -> true
+    }
 
     /** 兼容判断：按 Java 可赋值转换判断，基本类型与包装类型之间的装箱/拆箱都已覆盖。 */
     private fun isCompatible(parameter: PsiType, target: PsiType): Boolean =
@@ -550,5 +623,12 @@ class SpelInjectionTypeInspection : LocalInspectionTool() {
     private companion object {
         /** 可与 Java 数值类型互转的文本：可选符号、小数与指数，允许类型后缀。 */
         val NUMBER_LITERAL = Regex("""[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?[lLfFdD]?""")
+
+        /**
+         * BUILTIN 短名 → 解析类型缓存（含 null：解析失败也记住，避免重复昂贵 resolve）。
+         * 挂在宿主文件上，随 PSI 修改整体失效。
+         */
+        val BUILTIN_TYPE_CACHE_KEY =
+            Key<CachedValue<MutableMap<String, PsiType?>>>("spel.builtin.typeCache")
     }
 }

@@ -104,6 +104,9 @@ class DebugContainerService(private val project: Project) : Disposable {
         data class MainClassMissing(val message: String, val candidates: List<String>) : StartResult
 
         data class IndexNotReady(val message: String) : StartResult
+
+        /** 启动过程中被用户主动停止（进程已销毁，不算失败）。 */
+        object Stopped : StartResult
     }
 
     private class Holder(val module: Module, onLogAppended: () -> Unit) {
@@ -131,6 +134,14 @@ class DebugContainerService(private val project: Project) : Disposable {
         var debugActive = false
         @Volatile
         var debugPort: Int? = null
+
+        /** 启动阶段已拉起但尚未就绪的子进程；供 stop 在持锁启动期间立即强杀。 */
+        @Volatile
+        var startingProcess: Process? = null
+
+        /** 用户在本轮启动完成前请求了停止；startLocked 据此以停止而非失败收尾。 */
+        @Volatile
+        var stopRequested = false
     }
 
     private sealed interface MainClassResolution {
@@ -180,6 +191,9 @@ class DebugContainerService(private val project: Project) : Disposable {
             // 解析主类也可能耗时；先清空旧日志并对外呈现 STARTING，
             // 避免 Logs 里残留上一次启动的失败堆栈。
             holder.logs.clear()
+            // 进入 STARTING 对外可见之前清除上一轮遗留的停止请求；此后用户新点的
+            // 停止会重新置 true，不会被这里覆盖（重置不能放到耗时的 startLocked 深处）。
+            holder.stopRequested = false
             holder.state = State.STARTING
             notifyChanged(module)
             // 解析主类、构建 classpath 等步骤也可能抛异常；一旦开始启动就必须
@@ -228,6 +242,16 @@ class DebugContainerService(private val project: Project) : Disposable {
 
     fun stop(module: Module) {
         val holder = holders[module] ?: return
+        // 启动过程中点停止：start() 正持有 holder.lock 且阻塞在编译 / launcher.launch，
+        // 若这里直接 withLock 只能等启动跑完才生效（表现为“点了停止没反应”）。
+        // 先无锁置取消标志并强杀正在启动的子进程，让阻塞的 startLocked 立即抛异常收尾，
+        // 再把 STOPPED 收敛交给随后拿到的锁内的 stopLocked。
+        holder.stopRequested = true
+        runCatching { holder.startingProcess?.destroyForcibly() }
+        if (holder.state == State.STARTING || holder.state == State.RESTARTING) {
+            holder.state = State.STOPPING
+            notifyChanged(module)
+        }
         holder.lock.withLock { stopLocked(holder) }
     }
 
@@ -426,8 +450,17 @@ class DebugContainerService(private val project: Project) : Disposable {
             jdwpArgument = DebugJdwpSupport.jdwpArgument(debugPort, javaMajorVersion(module)),
             workingDirectory = File(project.basePath ?: moduleContentRoot(module) ?: ".")
         )
+        // 新启动开始：停止请求的重置已上移到 start()/restartAutomatically 进入过渡态之前，
+        // 这里不再重置，避免覆盖启动等待期间用户新点下的停止。
         return try {
-            holder.handle = launcher.launch(spec, holder.logs)
+            holder.handle = launcher.launch(spec, holder.logs) { process ->
+                holder.startingProcess = process
+                // 进程刚拉起就已有停止请求（stop 在 startingProcess 赋值前触发）：立即强杀，
+                // awaitReady / readHandshake 下一轮就会因进程退出而抛异常收尾。
+                if (holder.stopRequested) {
+                    runCatching { process.destroyForcibly() }
+                }
+            }
             holder.debugPort = debugPort
             holder.debugActive = false
             holder.state = State.READY
@@ -437,9 +470,11 @@ class DebugContainerService(private val project: Project) : Disposable {
             fetchRuntimeBeans(holder)
             StartResult.Ready(snapshot(holder))
         } catch (e: ContainerStartException) {
-            failure(holder, e.message ?: "容器启动失败")
+            if (holder.stopRequested) cancelled(holder) else failure(holder, e.message ?: "容器启动失败")
         } catch (e: Throwable) {
-            failure(holder, e.message ?: e.javaClass.name)
+            if (holder.stopRequested) cancelled(holder) else failure(holder, e.message ?: e.javaClass.name)
+        } finally {
+            holder.startingProcess = null
         }
     }
 
@@ -496,6 +531,7 @@ class DebugContainerService(private val project: Project) : Disposable {
             holder.state = State.RESTARTING
             holder.debugActive = false
             holder.debugPort = null
+            holder.stopRequested = false
             notifyChanged(holder.module)
             runCatching { holder.handle?.close() }
             holder.handle = null
@@ -506,6 +542,10 @@ class DebugContainerService(private val project: Project) : Disposable {
             // 兜底，必须在这一层转成 FAILED，否则状态会停在 RESTARTING。
             val result = runCatching { startLocked(holder, verifyCompiled = true) }
                 .getOrElse { failure(holder, "自动重启异常：${it.message ?: it.javaClass.name}") }
+            // 重启期间用户主动停止：已收敛到 STOPPED，不计入熔断，也不重新监听构建
+            if (result === StartResult.Stopped) {
+                return
+            }
             // 自动重启失败后继续监听，下一次构建仍可重试
             CompilationWatcher.getInstance(project).watch(holder.module)
             val allowed = holder.guard.record(result is StartResult.Ready)
@@ -731,6 +771,20 @@ class DebugContainerService(private val project: Project) : Disposable {
         return StartResult.Failed(message, holder.logs.tail())
     }
 
+    /** 启动被用户主动停止：进程已销毁，收敛到 STOPPED 而非 FAILED，不计入失败/熔断。 */
+    private fun cancelled(holder: Holder): StartResult {
+        holder.handle = null
+        holder.startingProcess = null
+        holder.debugActive = false
+        holder.debugPort = null
+        holder.failure = null
+        RuntimeBeansService.getInstance(project).invalidate(holder.module.name)
+        CompilationWatcher.getInstance(project).unwatch(holder.module)
+        holder.state = State.STOPPED
+        notifyChanged(holder.module)
+        return StartResult.Stopped
+    }
+
     /**
      * 容器就绪后拉取运行期 Bean 清单（OP_BEANS）。
      *
@@ -799,18 +853,32 @@ class DebugContainerService(private val project: Project) : Disposable {
          *
          * [enabled] 为 false 时以非 Web 方式启动；为 true 时不注入
          * `web-application-type=none`，让项目自身的 Servlet 配置生效。
-         * [port] > 0 时覆盖 `server.port`；[contextPath] 非空时覆盖
-         * `server.servlet.context-path`；留空/0 则使用项目 application.yml 的配置。
+         * [port] 直接作为 `--server.port` 注入：> 0 用指定端口，0 交给 Spring 自行
+         * 挑选空闲端口；[contextPath] 非空时覆盖 `server.servlet.context-path`。
+         * 需要「随机空闲端口」时请先用 [webProgramArgs] 或 [DebugPortAllocator.resolve] 解析。
          */
         fun programArgsFor(enabled: Boolean, port: Int = 0, contextPath: String = ""): List<String> =
             if (!enabled) {
                 listOf("--spring.main.web-application-type=none")
             } else {
                 buildList {
-                    if (port > 0) add("--server.port=$port")
+                    add("--server.port=$port")
                     if (contextPath.isNotBlank()) add("--server.servlet.context-path=$contextPath")
                 }
             }
+
+        /**
+         * 组装 Web 启动参数，并在启用 Web 时把随机端口配置（0 / -1）解析为
+         * 一个当前空闲的端口。
+         *
+         * 端口探测会短暂绑定 socket，必须在后台线程调用（容器启动的调用方已在线程池里）。
+         * [configuredPort] 为具体端口时原样使用；为 0 / -1 时随机挑选空闲端口，
+         * 探不到则退回 0 交给 Spring 自行选择。
+         */
+        fun webProgramArgs(enabled: Boolean, configuredPort: Int, contextPath: String): List<String> {
+            val port = if (enabled) DebugPortAllocator.resolve(configuredPort) else configuredPort
+            return programArgsFor(enabled, port, contextPath)
+        }
 
         /** 旧接口兼容：仅传布尔开关，端口使用随机 0。 */
         @Deprecated("Use programArgsFor(enabled, port, contextPath) instead")

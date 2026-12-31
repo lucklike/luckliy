@@ -17,6 +17,7 @@ import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.AsyncProcessIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
@@ -29,9 +30,14 @@ import com.luckyframework.idea.debug.ui.ScriptTabIcon
 import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.BorderLayout
 import java.awt.CardLayout
+import java.awt.Component
 import java.awt.Dimension
+import java.awt.GridBagLayout
 import java.awt.GridLayout
 import java.awt.Point
+import java.awt.Rectangle
+import javax.swing.Box
+import javax.swing.BoxLayout
 import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JEditorPane
@@ -51,6 +57,9 @@ internal class DebugCallHistoryComparePanel(
     private val project: Project,
     private val parentDisposable: Disposable
 ) {
+
+    /** 对比页需反复读取外置正文，从服务取。服务内部带 LRU 缓存，同一批记录不会多次读盘。 */
+    private val historyService: DebugCallHistoryService = DebugCallHistoryService.getInstance(project)
 
     /** 顶部对照表：HTML 富文本，内容超出固定高度时自身滚动。 */
     private val header = JEditorPane().apply {
@@ -78,17 +87,20 @@ internal class DebugCallHistoryComparePanel(
 
     /** 非 Label 模式的整段 Args 页。 */
     private val wholeArgsTab = CompareTab { record ->
-        record.argumentsText to argumentsLanguage(record)
+        val text = historyService.loadPayload(record).argumentsText
+        text to argumentsLanguage(record, text)
     }
 
     private val wholeArgsDiff = DiffTab()
 
     private val resultTab = CompareTab { record ->
-        record.resultText to resultLanguage(record)
+        val text = historyService.loadPayload(record).resultText
+        text to DebugTextFormatDetector.detect(record.resultKind.orEmpty(), text)
     }
 
     private val scriptTab = CompareTab { record ->
-        (record.scriptSource?.takeIf { it.isNotBlank() } ?: NO_SCRIPT) to DebugTextFormat.JAVA
+        val script = historyService.loadPayload(record).scriptSource
+        (script?.takeIf { it.isNotBlank() } ?: NO_SCRIPT) to DebugTextFormat.JAVA
     }
 
     private val resultDiff = DiffTab()
@@ -104,6 +116,12 @@ internal class DebugCallHistoryComparePanel(
     /** 实际并排展示的记录（最多 [MAX_COMPARE_RECORDS] 条）。 */
     private var shownRecords: List<DebugCallRecord> = emptyList()
 
+    /** 面板是否已销毁；后台读盘回调据此放弃渲染，避免触碰失效编辑器。 */
+    private var disposed = false
+
+    /** 渲染代次：换选其它批次时作废进行中的后台读盘回调。 */
+    private var renderGeneration = 0
+
     /** 当前展示的对比方式；见 [COLUMNS_CARD] / [DIFF_CARD]。 */
     private var activeCard = COLUMNS_CARD
 
@@ -112,10 +130,54 @@ internal class DebugCallHistoryComparePanel(
         add(diffTabs, DIFF_CARD)
     }
 
+    /** 打开大记录后台读盘时，盖在正文区上方的加载遮罩（头部保持即时可见）。 */
+    private val bodyLoadingIcon = AsyncProcessIcon("Loading call compare").apply {
+        alignmentX = Component.CENTER_ALIGNMENT
+    }
+
+    /** 加载遮罩：不透明底色与正文一致，中央是平台转圈图标与提示。 */
+    private val bodyLoadingOverlay = JPanel(GridBagLayout()).apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+        isVisible = false
+        add(
+            JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                add(bodyLoadingIcon)
+                add(Box.createVerticalStrut(JBUI.scale(10)))
+                add(
+                    JBLabel("Loading…").apply {
+                        foreground = UIUtil.getLabelDisabledForeground()
+                        alignmentX = Component.CENTER_ALIGNMENT
+                    }
+                )
+            }
+        )
+    }
+
+    /** 正文叠层宿主：铺满 cards 与加载遮罩，遮罩恒在最上层，读盘时盖住空白正文。 */
+    private val bodyHost = object : JPanel() {
+        override fun doLayout() {
+            val bounds = Rectangle(0, 0, width, height)
+            cards.bounds = bounds
+            bodyLoadingOverlay.bounds = bounds
+        }
+
+        override fun getPreferredSize(): Dimension = cards.preferredSize
+    }.apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+        layout = null
+        add(cards)
+        add(bodyLoadingOverlay)
+        setComponentZOrder(bodyLoadingOverlay, 0)
+    }
+
     val component: JComponent = JPanel(BorderLayout()).apply {
         border = JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 0)
         add(headerScroll, BorderLayout.NORTH)
-        add(cards, BorderLayout.CENTER)
+        add(bodyHost, BorderLayout.CENTER)
     }
 
     /** 展示选中记录的对比；调用方保证至少两条。 */
@@ -125,9 +187,35 @@ internal class DebugCallHistoryComparePanel(
         }
         val limited = records.take(MAX_COMPARE_RECORDS)
         shownRecords = limited
+        // 顶部对照表只依赖记录元数据，先立即渲染，避免正文读盘期间整块空白
         header.text = DebugCallHistoryDetailRenderer.compareHeaderHtml(records, limited)
         header.caretPosition = 0
         headerScroll.viewport.viewPosition = Point(0, 0)
+        if (allPayloadsCached(limited) || ApplicationManager.getApplication().isUnitTestMode) {
+            // 命中缓存，或单测（invokeAndWait 后断言正文）：同步渲染
+            hideBodyLoading()
+            renderBody(records, limited)
+            return
+        }
+        // 首次展示且正文可能上百 MB：把每条记录的 payload 读盘预热到 LRU 缓存，
+        // 读回后仅当用户仍停留在同一批记录才渲染，避免在 EDT 上同步读盘冻结界面
+        showBodyLoading()
+        val generation = ++renderGeneration
+        ApplicationManager.getApplication().executeOnPooledThread {
+            limited.forEach { historyService.loadPayload(it) }
+            ApplicationManager.getApplication().invokeLater {
+                // 面板已销毁/项目已关闭/用户已换选其它批次 → 丢弃过期回调
+                if (disposed || project.isDisposed || generation != renderGeneration) {
+                    return@invokeLater
+                }
+                hideBodyLoading()
+                renderBody(records, limited)
+            }
+        }
+    }
+
+    /** 用已就绪（LRU 已缓存）的 payload 渲染对比正文；必须在 EDT 上调用。 */
+    private fun renderBody(records: List<DebugCallRecord>, limited: List<DebugCallRecord>) {
         // Label 模式每个参数独立一个标签页；其余模式仍是单页整段 Args
         val specs = buildArgumentSpecs(limited)
         argumentSpecs = specs
@@ -140,6 +228,36 @@ internal class DebugCallHistoryComparePanel(
         }
     }
 
+    /** 本批记录的 payload 是否已全部在 LRU 缓存中（决定能否跳过后台读盘直接渲染）。 */
+    private fun allPayloadsCached(records: List<DebugCallRecord>): Boolean =
+        records.all { historyService.peekCachedPayload(it) != null }
+
+    /** 正文加载遮罩显隐：进入后台读盘时点亮转圈，上屏或失效时收起。 */
+    private fun showBodyLoading() {
+        if (!bodyLoadingOverlay.isVisible) {
+            bodyLoadingOverlay.isVisible = true
+            bodyLoadingIcon.resume()
+        }
+    }
+
+    private fun hideBodyLoading() {
+        if (bodyLoadingOverlay.isVisible) {
+            bodyLoadingOverlay.isVisible = false
+            bodyLoadingIcon.suspend()
+        }
+    }
+
+    /**
+     * 面板销毁：置位后后台读盘回调不再触碰已失效的编辑器，并释放加载动效。
+     *
+     * 由父面板 [DebugCallHistoryPanel.dispose] 在组件销毁时联动调用。
+     */
+    fun dispose() {
+        disposed = true
+        bodyLoadingIcon.suspend()
+        bodyLoadingIcon.dispose()
+    }
+
     /** 两条记录：平台原生左右 diff，自带差异计数、布局切换与折叠。 */
     private fun showSideBySide(
         first: DebugCallRecord,
@@ -147,13 +265,17 @@ internal class DebugCallHistoryComparePanel(
         specs: List<ArgumentTabSpec>
     ) {
         val desired = ArrayList<Triple<String, Icon, JComponent>>()
+        val firstPayload = historyService.loadPayload(first)
+        val secondPayload = historyService.loadPayload(second)
         if (specs.isEmpty()) {
+            val firstArgs = firstPayload.argumentsText
+            val secondArgs = secondPayload.argumentsText
             wholeArgsDiff.show(
                 sideRequest(
-                    first.argumentsText,
-                    second.argumentsText,
-                    argumentsLanguage(first),
-                    argumentsLanguage(second),
+                    firstArgs,
+                    secondArgs,
+                    argumentsLanguage(first, firstArgs),
+                    argumentsLanguage(second, secondArgs),
                     first,
                     second
                 )
@@ -161,25 +283,28 @@ internal class DebugCallHistoryComparePanel(
             desired += Triple("Args", ArgsTabIcon, wholeArgsDiff.component)
         } else {
             specs.forEach { spec ->
-                val (firstText, firstLanguage) = argumentContent(first, spec.index)
-                val (secondText, secondLanguage) = argumentContent(second, spec.index)
+                val (firstText, firstLanguage) = argumentContent(first, firstPayload, spec.index)
+                val (secondText, secondLanguage) = argumentContent(second, secondPayload, spec.index)
                 val tab = argumentPairOf(spec.index).diff
                 tab.show(sideRequest(firstText, secondText, firstLanguage, secondLanguage, first, second))
                 desired += Triple(spec.title, formatIcon(spec.format), tab.component)
             }
         }
+        // 两条记录各拉一次正文，避免下方 sideRequest 重复读盘
+        val firstResultText = firstPayload.resultText
+        val secondResultText = secondPayload.resultText
         resultDiff.show(
             sideRequest(
-                first.resultText,
-                second.resultText,
-                resultLanguage(first),
-                resultLanguage(second),
+                firstResultText,
+                secondResultText,
+                DebugTextFormatDetector.detect(first.resultKind.orEmpty(), firstResultText),
+                DebugTextFormatDetector.detect(second.resultKind.orEmpty(), secondResultText),
                 first,
                 second
             )
         )
-        val firstScript = first.scriptSource?.takeIf { it.isNotBlank() }
-        val secondScript = second.scriptSource?.takeIf { it.isNotBlank() }
+        val firstScript = firstPayload.scriptSource?.takeIf { it.isNotBlank() }
+        val secondScript = secondPayload.scriptSource?.takeIf { it.isNotBlank() }
         if (firstScript != null || secondScript != null) {
             scriptDiff.show(
                 sideRequest(
@@ -200,31 +325,37 @@ internal class DebugCallHistoryComparePanel(
     /** 三条及以上：并排代码页，每列内标出差异片段。 */
     private fun showColumns(records: List<DebugCallRecord>, specs: List<ArgumentTabSpec>) {
         val desired = ArrayList<Triple<String, Icon, JComponent>>()
+        val payloads = records.associate { it.id to historyService.loadPayload(it) }
         if (specs.isEmpty()) {
-            wholeArgsTab.show(records, DebugCallHistoryDiff.ranges(records.map { it.argumentsText }))
+            wholeArgsTab.show(records, DebugCallHistoryDiff.ranges(records.map { payloads.getValue(it.id).argumentsText }))
             desired += Triple("Args", ArgsTabIcon, wholeArgsTab.component)
         } else {
             specs.forEach { spec ->
                 val tab = argumentPairOf(spec.index).columns
                 tab.show(
                     records,
-                    DebugCallHistoryDiff.ranges(records.map { argumentContent(it, spec.index).first })
+                    DebugCallHistoryDiff.ranges(
+                        records.map { argumentContent(it, payloads.getValue(it.id), spec.index).first }
+                    )
                 )
                 desired += Triple(spec.title, formatIcon(spec.format), tab.component)
             }
         }
-        val hasScript = records.any { !it.scriptSource.isNullOrBlank() }
+        val hasScript = records.any { !payloads.getValue(it.id).scriptSource.isNullOrBlank() }
         if (hasScript) {
             // 部分记录没有 Script 时该列显示占位文本，比较只会把整段脚本涂满；
             // 因此只有全部记录都有脚本时才做差异高亮
-            val scriptRanges = if (records.all { !it.scriptSource.isNullOrBlank() }) {
-                DebugCallHistoryDiff.ranges(records.map { it.scriptSource.orEmpty() })
+            val scriptRanges = if (records.all { !payloads.getValue(it.id).scriptSource.isNullOrBlank() }) {
+                DebugCallHistoryDiff.ranges(records.map { payloads.getValue(it.id).scriptSource.orEmpty() })
             } else {
                 List(records.size) { emptyList() }
             }
             scriptTab.show(records, scriptRanges)
         }
-        resultTab.show(records, DebugCallHistoryDiff.ranges(records.map { it.resultText }))
+        resultTab.show(
+            records,
+            DebugCallHistoryDiff.ranges(records.map { payloads.getValue(it.id).resultText })
+        )
         if (hasScript) {
             desired += Triple("Script", ScriptTabIcon, scriptTab.component)
         }
@@ -238,7 +369,9 @@ internal class DebugCallHistoryComparePanel(
      * 任一记录带 Label 参数快照就按参数拆页；非 Label 模式返回空列表。
      */
     private fun buildArgumentSpecs(records: List<DebugCallRecord>): List<ArgumentTabSpec> {
-        val perRecord = records.map { DebugCallHistoryArguments.labelArgumentsOf(it) }
+        val perRecord = records.map {
+            DebugCallHistoryArguments.labelArgumentsOf(it, historyService.loadPayload(it))
+        }
         if (perRecord.all { it.isEmpty() }) {
             return emptyList()
         }
@@ -260,8 +393,12 @@ internal class DebugCallHistoryComparePanel(
     }
 
     /** 单条记录在指定参数位的文本与编辑器语言；记录没有该参数时用占位文本。 */
-    private fun argumentContent(record: DebugCallRecord, index: Int): Pair<String, DebugTextFormat> {
-        val argument = DebugCallHistoryArguments.labelArgumentsOf(record)
+    private fun argumentContent(
+        record: DebugCallRecord,
+        payload: DebugCallPayload,
+        index: Int
+    ): Pair<String, DebugTextFormat> {
+        val argument = DebugCallHistoryArguments.labelArgumentsOf(record, payload)
             .firstOrNull { it.index == index }
             ?: return NO_ARGUMENT to DebugTextFormat.TEXT
         return argument.text to languageOf(argument.mode)
@@ -269,7 +406,7 @@ internal class DebugCallHistoryComparePanel(
 
     private fun argumentPairOf(index: Int): ArgumentPair = argumentTabs.getOrPut(index) {
         ArgumentPair(
-            columns = CompareTab { record -> argumentContent(record, index) },
+            columns = CompareTab { record -> argumentContent(record, historyService.loadPayload(record), index) },
             diff = DiffTab()
         )
     }
@@ -311,15 +448,24 @@ internal class DebugCallHistoryComparePanel(
         second: DebugCallRecord
     ): SimpleDiffRequest {
         val factory = DiffContentFactory.getInstance()
+        // 超大正文截断为有界前缀再喂给平台 diff：避免在 EDT 上对最多 100MB 建 diff 冻结界面
+        val firstOversized = DebugCallHistoryRenderGuard.isOversized(firstText)
+        val secondOversized = DebugCallHistoryRenderGuard.isOversized(secondText)
+        val firstDisplay = if (firstOversized) DebugCallHistoryRenderGuard.preview(firstText) else firstText
+        val secondDisplay = if (secondOversized) DebugCallHistoryRenderGuard.preview(secondText) else secondText
         val firstContent = factory.create(
             project,
-            firstText,
-            DebugCallHistoryCodeEditor.fileTypeOf(firstLanguage)
+            firstDisplay,
+            DebugCallHistoryCodeEditor.fileTypeOf(
+                if (firstOversized) DebugTextFormat.TEXT else firstLanguage
+            )
         )
         val secondContent = factory.create(
             project,
-            secondText,
-            DebugCallHistoryCodeEditor.fileTypeOf(secondLanguage)
+            secondDisplay,
+            DebugCallHistoryCodeEditor.fileTypeOf(
+                if (secondOversized) DebugTextFormat.TEXT else secondLanguage
+            )
         )
         return SimpleDiffRequest(
             null,
@@ -406,14 +552,11 @@ internal class DebugCallHistoryComparePanel(
     }
 
     /** Args 列的语言：JSON 模式固定 JSON，其余按内容识别（Label 模式可能是混合片段）。 */
-    private fun argumentsLanguage(record: DebugCallRecord): DebugTextFormat =
+    private fun argumentsLanguage(record: DebugCallRecord, argumentsText: String): DebugTextFormat =
         when (record.argumentMode) {
             DebugCallArgumentMode.JSON -> DebugTextFormat.JSON
-            else -> DebugTextFormatDetector.detect("", record.argumentsText)
+            else -> DebugTextFormatDetector.detect("", argumentsText)
         }
-
-    private fun resultLanguage(record: DebugCallRecord): DebugTextFormat =
-        DebugTextFormatDetector.detect(record.resultKind.orEmpty(), record.resultText)
 
     /**
      * 单个代码页：按记录横向并排。
@@ -550,15 +693,20 @@ internal class DebugCallHistoryComparePanel(
         ) {
             title.text = DebugCallHistoryDetailRenderer.compareColumnTitleHtml(current, index)
             val (text, format) = content
+            // 超大正文只装载有界前缀：避免在 EDT 上把最多 100MB 一次性 setText 冻结界面
+            val oversized = DebugCallHistoryRenderGuard.isOversized(text)
+            val display = if (oversized) DebugCallHistoryRenderGuard.preview(text) else text
+            // 截断预览强制纯文本、不建 PSI：半截结构化正文的高亮/折叠只会误导
+            val renderFormat = if (oversized) DebugTextFormat.TEXT else format
             // 正文大小决定渲染载体；跨阈值时也要重建，避免大文本复用 PSI 文档
-            val wantsPsi = text.length <= DebugRenderLimits.MAX_RENDERED_CHARS
-            if (field == null || language != format || psiEnabled != wantsPsi) {
+            val wantsPsi = !oversized && display.length <= DebugRenderLimits.MAX_RENDERED_CHARS
+            if (field == null || language != renderFormat || psiEnabled != wantsPsi) {
                 // 重建后旧编辑器连同高亮器一起作废
                 highlighters.clear()
                 editor = null
                 val created = DebugCallHistoryCodeEditor.create(
                     project,
-                    format,
+                    renderFormat,
                     enablePsi = wantsPsi
                 )
                 // 编辑器由平台按需创建：创建时捕获实例并补装差异高亮
@@ -571,7 +719,7 @@ internal class DebugCallHistoryComparePanel(
                 editorHost.revalidate()
                 editorHost.repaint()
                 field = created
-                language = format
+                language = renderFormat
                 psiEnabled = wantsPsi
             }
             val currentField = field ?: return
@@ -580,11 +728,12 @@ internal class DebugCallHistoryComparePanel(
             runInWriteSafeContext {
                 val existing = currentField.getEditor(false)
                 if (existing?.isDisposed == true) return@runInWriteSafeContext
-                if (currentField.text != text) {
-                    currentField.text = text
+                if (currentField.text != display) {
+                    currentField.text = display
                 }
-                textLength = text.length
-                ranges = diffRanges
+                textLength = display.length
+                // 截断预览时差异区间按全文计算，偏移对不上截断后的正文，跳过高亮
+                ranges = if (oversized) emptyList() else diffRanges
                 captureEditor(currentField.getEditor(false) as? EditorEx)
                 applyHighlights()
             }

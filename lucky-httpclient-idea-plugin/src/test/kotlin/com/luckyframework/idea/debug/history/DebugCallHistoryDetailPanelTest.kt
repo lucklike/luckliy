@@ -21,13 +21,27 @@ import java.awt.datatransfer.StringSelection
 
 /**
  * 详情代码页：Arguments/Result/Script 使用只读编辑器，带高亮文件类型与折叠。
+ *
+ * 大字段全部外置后，测试需要先经 [DebugCallHistoryService.record] 落盘 payload，
+ * 再拿回带 `payloadFile` 的记录喂给 `panel.show(...)`；`loadPayload` 会走缓存或
+ * 读盘还原内容，与真实使用路径一致。
  */
 class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
+
+    override fun setUp() {
+        super.setUp()
+        // 项目级 service 与 system path 上的 payload 文件都会跨用例复用，
+        // 这里统一清一次，避免上一例同 id 不同 fingerprint 的记录抢同
+        // 一份 `<id>.payload`，导致下一例 loadPayload 拿到脏数据。
+        val service = DebugCallHistoryService.getInstance(project)
+        service.clear()
+        DebugCallHistoryBlobStore.forProject(project).clearAll()
+    }
 
     fun testShowsCodeEditorsWithSyntaxHighlightingFileTypes() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record())
+            showOn(panel, record())
 
             assertEquals(
                 listOf("Args", "Script", "Result"),
@@ -55,7 +69,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testScriptTabHiddenWithoutScript() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record(script = null))
+            showOn(panel, record(script = null))
 
             assertEquals(listOf("Args", "Result"), panel.tabTitlesForTest())
             assertNull(panel.editorTextForTest("Script"))
@@ -65,25 +79,24 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testOpenButtonOpensCurrentRecord() {
         var opened: DebugCallRecord? = null
         val panel = DebugCallHistoryDetailPanel(project) { opened = it }
-        val record = record()
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record)
+            val persisted = showOn(panel, record())
             assertTrue(panel.openButtonEnabledForTest())
             panel.clickOpenForTest()
-            assertEquals(record, opened)
+            assertEquals(persisted, opened)
 
             // 无选中记录时按钮禁用，点击不会触发跳转
             panel.show(null)
             assertFalse(panel.openButtonEnabledForTest())
             panel.clickOpenForTest()
-            assertEquals(record, opened)
+            assertEquals(persisted, opened)
         }
     }
 
     fun testLabelArgumentsShowOneTabPerParameter() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(labelRecord())
+            showOn(panel, labelRecord())
 
             // 每个方法参数一枚胶囊，参数名而不是平铺的代码块
             assertEquals(listOf("request", "handler"), panel.argumentTabTitlesForTest())
@@ -106,7 +119,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testLabelArgumentsOfDifferentModesUseTheirOwnEditors() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(labelRecord())
+            showOn(panel, labelRecord())
             val first = panel.editorTextForTest("Args")
 
             panel.selectArgumentTabForTest("handler")
@@ -123,11 +136,11 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
             // 旧版本历史没有 parameterNames/parameterTypes，只能从快照说明行还原
-            panel.show(
-                labelRecord().copy(
-                    parameterNames = emptyList(),
-                    parameterTypes = emptyList()
-                )
+            showOn(
+                panel,
+                labelRecord().let {
+                    DebugCallRecordFactory.Result(it.record.copy(parameterNames = emptyList(), parameterTypes = emptyList()), it.payload)
+                }
             )
 
             assertEquals(listOf("request", "handler"), panel.argumentTabTitlesForTest())
@@ -138,7 +151,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testJsonArgumentsUseSingleEditorWithoutParameterTabs() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record())
+            showOn(panel, record())
 
             assertFalse(panel.argumentTabBarVisibleForTest())
             assertTrue(panel.argumentTabTitlesForTest().isEmpty())
@@ -153,7 +166,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
             var toolbarOnRight = false
             var formatEnabled: Boolean? = null
             ApplicationManager.getApplication().invokeAndWait {
-                panel.show(record())
+                showOn(panel, record())
                 val field = panel.codeFieldForTest("Result")
                 field?.setDisposedWith(disposable)
                 // 强制创建编辑器：折叠区在编辑器创建后由设置回调安装
@@ -180,8 +193,9 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         val disposable = Disposer.newDisposable()
         try {
             ApplicationManager.getApplication().invokeAndWait {
-                panel.show(
-                    record().copy(
+                showOn(
+                    panel,
+                    record(
                         jsonArguments = MULTILINE_JSON,
                         argumentsText = MULTILINE_JSON
                     )
@@ -208,7 +222,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
             var before = ""
             var after = ""
             ApplicationManager.getApplication().invokeAndWait {
-                panel.show(record().copy(resultText = COMPACT_JSON))
+                showOn(panel, record(resultText = COMPACT_JSON))
                 val field = panel.codeFieldForTest("Result")
                 field?.setDisposedWith(disposable)
                 field?.getEditor(true)
@@ -228,7 +242,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testPlainTextResultHasNoFormatEntry() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record().copy(resultKind = "text", resultText = "just a single line"))
+            showOn(panel, record(resultKind = "text", resultText = "just a single line"))
 
             assertEquals("PLAIN_TEXT", panel.fileTypeNameForTest("Result"))
             assertEquals(false, panel.formatEnabledForTest("Result"))
@@ -240,7 +254,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         val disposable = Disposer.newDisposable()
         try {
             ApplicationManager.getApplication().invokeAndWait {
-                panel.show(record().copy(resultKind = "", resultText = MULTILINE_XML))
+                showOn(panel, record(resultKind = "", resultText = MULTILINE_XML))
                 val field = panel.codeFieldForTest("Result")
                 field?.setDisposedWith(disposable)
                 field?.getEditor(true)
@@ -265,7 +279,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         try {
             ApplicationManager.getApplication().invokeAndWait {
                 // 测试模式同步准备 HTML 虚拟 PSI，不经过后台线程
-                panel.show(record().copy(resultKind = "", resultText = MULTILINE_HTML))
+                showOn(panel, record(resultKind = "", resultText = MULTILINE_HTML))
                 val field = panel.codeFieldForTest("Result")
                 field?.setDisposedWith(disposable)
                 field?.getEditor(true)
@@ -287,7 +301,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testBundleResultShowsStructuredItemsAndFileActions() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundleRecord())
+            showOn(panel, bundleRecord())
 
             // bundle 清单可还原时 Result 页切换到结构化条目视图
             assertTrue(panel.resultShowsBundleForTest())
@@ -345,7 +359,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testEmptyBundleShowsEmptyState() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundleRecord().copy(resultText = "Bundle result: <empty>"))
+            showOn(panel, bundleRecord(resultText = "Bundle result: <empty>"))
 
             assertTrue(panel.resultShowsBundleForTest())
             assertEquals("Bundle · 0 items", panel.bundleSummaryForTest())
@@ -361,7 +375,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
             // 旧格式或无法识别的 bundle 文本：不丢内容，退回只读代码页
-            panel.show(bundleRecord().copy(resultText = "legacy bundle output"))
+            showOn(panel, bundleRecord(resultText = "legacy bundle output"))
 
             assertFalse(panel.resultShowsBundleForTest())
             assertNull(panel.bundleSummaryForTest())
@@ -375,10 +389,10 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testRegularResultAfterBundleShowsCodeEditorAgain() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundleRecord())
+            showOn(panel, bundleRecord())
             assertTrue(panel.resultShowsBundleForTest())
 
-            panel.show(record())
+            showOn(panel, record())
             assertFalse(panel.resultShowsBundleForTest())
             assertNull(panel.bundleSummaryForTest())
             assertNull(panel.bundleDetailForTest())
@@ -391,13 +405,12 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
 
     fun testRepeatedShowOfSameBundleRecordKeepsSelectedItem() {
         val panel = DebugCallHistoryDetailPanel(project) {}
-        val record = bundleRecord()
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(record)
+            val persisted = showOn(panel, bundleRecord())
             panel.selectBundleItemForTest(1)
 
             // 同一条记录重复展示（服务刷新、主题切换）时保留选中条目
-            panel.show(record)
+            panel.show(persisted)
             assertEquals(1, panel.selectedBundleItemIndexForTest())
             assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
             assertTrue(panel.bundleDetailForTest().orEmpty().contains("Path: /tmp/lucky/report.pdf"))
@@ -411,9 +424,9 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         }.getOrNull()
         try {
             val panel = DebugCallHistoryDetailPanel(project) {}
-            val record = bundleRecord()
+            val result = bundleRecord()
             ApplicationManager.getApplication().invokeAndWait {
-                panel.show(record)
+                showOn(panel, result)
                 val action = panel.bundleCopyActionForTest()
                 assertNotNull(action)
                 val event = TestActionEvent.createTestEvent(action!!)
@@ -422,7 +435,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
                 assertTrue(event.presentation.isEnabled)
                 action.actionPerformed(event)
                 assertEquals(
-                    record.resultText,
+                    result.payload.resultText,
                     clipboard.getContents(DataFlavor.stringFlavor) as? String
                 )
             }
@@ -437,12 +450,12 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testSwitchingToAnotherBundleRecordResetsSelection() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundleRecord(id = 1))
+            showOn(panel, bundleRecord(id = 1))
             panel.selectBundleItemForTest(1)
             assertEquals(1, panel.selectedBundleItemIndexForTest())
 
             // 不同 bundle 记录不复用上一条的选中项，回到第一项并重建动作
-            panel.show(bundleRecord(id = 2))
+            showOn(panel, bundleRecord(id = 2))
             assertEquals(0, panel.selectedBundleItemIndexForTest())
             assertTrue(panel.bundleDetailForTest().orEmpty().contains("#0  [0]"))
             assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
@@ -452,11 +465,11 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     fun testNonEmptyBundleToEmptyClearsActionsAndDetail() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundleRecord(id = 1))
+            showOn(panel, bundleRecord(id = 1))
             panel.selectBundleItemForTest(1)
             assertEquals(listOf("Open", "Show in Folder"), panel.bundleItemActionTextsForTest())
 
-            panel.show(bundleRecord(id = 2, resultText = "Bundle result: <empty>"))
+            showOn(panel, bundleRecord(id = 2, resultText = "Bundle result: <empty>"))
             assertTrue(panel.resultShowsBundleForTest())
             assertEquals("Bundle · 0 items", panel.bundleSummaryForTest())
             assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
@@ -471,7 +484,7 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         val panel = DebugCallHistoryDetailPanel(project) {}
         ApplicationManager.getApplication().invokeAndWait {
             // 截断快照无法完整还原：回退只读代码页，原文不丢
-            panel.show(bundleRecord(resultText = truncated))
+            showOn(panel, bundleRecord(resultText = truncated))
 
             assertFalse(panel.resultShowsBundleForTest())
             assertNull(panel.bundleSummaryForTest())
@@ -483,19 +496,18 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
 
     fun testLeavingBundleViewClearsBundleState() {
         val panel = DebugCallHistoryDetailPanel(project) {}
-        val bundle = bundleRecord()
         ApplicationManager.getApplication().invokeAndWait {
-            panel.show(bundle)
+            val bundlePersisted = showOn(panel, bundleRecord())
             panel.selectBundleItemForTest(1)
 
             // 切到普通记录：bundle 视图状态清空
-            panel.show(record())
+            showOn(panel, record())
             assertFalse(panel.resultShowsBundleForTest())
             assertFalse(panel.bundleHasRetainedStateForTest())
             assertTrue(panel.bundleItemActionTextsForTest().isEmpty())
 
             // 回到原 bundle 记录：不再沿用离开前的选中项
-            panel.show(bundle)
+            panel.show(bundlePersisted)
             assertTrue(panel.resultShowsBundleForTest())
             assertEquals(0, panel.selectedBundleItemIndexForTest())
 
@@ -510,13 +522,29 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
         }
     }
 
-    private fun labelRecord(): DebugCallRecord = record().copy(
+    /**
+     * 把工厂产物落盘，然后把带 `payloadFile` 的记录喂给面板；
+     * 返回快照记录以便断言 open 回调等场景。
+     */
+    private fun showOn(
+        panel: DebugCallHistoryDetailPanel,
+        result: DebugCallRecordFactory.Result
+    ): DebugCallRecord {
+        val service = DebugCallHistoryService.getInstance(project)
+        service.record(result.record, result.payload)
+        val persisted = service.snapshot().first { it.id == result.record.id }
+        panel.show(persisted)
+        return persisted
+    }
+
+    private fun labelRecord(): DebugCallRecordFactory.Result = record(
         argumentMode = DebugCallArgumentMode.LABEL,
         parameterTypes = listOf(
             "io.github.demo.MockRequest",
             "com.luckyframework.httpclient.proxy.handle.ResultHandler"
         ),
         parameterNames = listOf("request", "handler"),
+        jsonArguments = null,
         labelArguments = listOf(
             DebugLabelInput(0, DebugLabelMode.JSON, """{"id": "1"}"""),
             DebugLabelInput(1, DebugLabelMode.JAVA, "public class LuckyDebugArg1 { ... }")
@@ -531,45 +559,75 @@ class DebugCallHistoryDetailPanelTest : BasePlatformTestCase() {
     )
 
     private fun bundleRecord(
-        id: Long = 1,
+        id: Long = 100,
         resultText: String = BUNDLE_TEXT
-    ): DebugCallRecord = record().copy(
+    ): DebugCallRecordFactory.Result = record(
         id = id,
+        methodName = "download",
+        argumentsText = """{"path":"/tmp/lucky"}""",
+        jsonArguments = """{"path":"/tmp/lucky"}""",
         returnType = "java.util.List<byte[]>",
         resultKind = "bundle",
         resultText = resultText
     )
 
-    private fun record(script: String? = "return result;"): DebugCallRecord = DebugCallRecord(
-        id = 1,
-        timestampMillis = 1_700_000_000_000,
-        moduleName = "demo",
-        className = "demo.Api",
-        methodName = "call",
-        parameterTypes = emptyList(),
-        httpMethod = "POST",
-        requestPath = "/api/users",
-        argumentMode = DebugCallArgumentMode.JSON,
-        jsonArguments = """{"id": 1, "nested": {"ok": true}}""",
-        argumentsText = """{"id": 1, "nested": {"ok": true}}""",
-        scriptSource = script,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 140,
-        returnType = "demo.Result",
-        resultKind = "json",
-        resultText = """
+    private fun record(
+        id: Long = 1,
+        script: String? = "return result;",
+        argumentMode: DebugCallArgumentMode = DebugCallArgumentMode.JSON,
+        parameterTypes: List<String> = emptyList(),
+        parameterNames: List<String> = emptyList(),
+        methodName: String = "call",
+        returnType: String? = "demo.Result",
+        resultKind: String? = "json",
+        jsonArguments: String? = """{"id": 1, "nested": {"ok": true}}""",
+        argumentsText: String = """{"id": 1, "nested": {"ok": true}}""",
+        labelArguments: List<DebugLabelInput> = emptyList(),
+        resultText: String = DEFAULT_RESULT_TEXT
+    ): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload(
+            argumentsText = argumentsText,
+            jsonArguments = jsonArguments,
+            scriptSource = script,
+            labelArguments = labelArguments,
+            resultText = resultText
+        )
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = 1_700_000_000_000,
+            moduleName = "demo",
+            className = "demo.Api",
+            methodName = methodName,
+            parameterTypes = parameterTypes,
+            parameterNames = parameterNames,
+            httpMethod = "POST",
+            requestPath = "/api/users",
+            argumentMode = argumentMode,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 140,
+            returnType = returnType,
+            resultKind = resultKind,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    private companion object {
+        /** 默认 Result 页展示的 JSON 正文。 */
+        val DEFAULT_RESULT_TEXT = """
             {
               "ok": true,
               "data": {
                 "id": 1
               }
             }
-        """.trimIndent(),
-        truncated = false
-    )
+        """.trimIndent()
 
-    private companion object {
         /** 典型 bundle 清单：Binary + 存在 File + 缺失 File + Skipped。 */
         val BUNDLE_TEXT = """
             Bundle result: 4 items (1 skipped)

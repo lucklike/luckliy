@@ -42,8 +42,9 @@ internal class ContainerSettingsDialog(
 
     private val portField = JBTextField().apply {
         columns = 12
-        emptyText.text = "default (from project config)"
-        if (initialPort > 0) text = initialPort.toString()
+        emptyText.text = "0 or -1 = random free port"
+        toolTipText = "Enter a specific port, or 0 / -1 to pick a random free port on start."
+        if (initialPort != 0) text = initialPort.toString()
     }
 
     private val contextPathField = JBTextField().apply {
@@ -67,7 +68,7 @@ internal class ContainerSettingsDialog(
     val enabled: Boolean
         get() = enabledCheckBox.isSelected
 
-    /** 用户确认后的端口值；0 表示不覆盖。 */
+    /** 用户确认后的端口值；0（含留空）或 -1 表示启动时随机挑选空闲端口。 */
     val port: Int
         get() = portField.text.trim().toIntOrNull() ?: 0
 
@@ -127,8 +128,12 @@ internal class ContainerSettingsDialog(
         if (text.isNotEmpty()) {
             val value = text.toIntOrNull()
                 ?: return ValidationInfo("Port must be a number.", portField)
-            if (value !in 1..65535) {
-                return ValidationInfo("Port must be between 1 and 65535.", portField)
+            // 0 / -1 为随机端口哨兵；其余必须是合法端口号
+            if (value != 0 && value != -1 && value !in 1..65535) {
+                return ValidationInfo(
+                    "Port must be 0 or -1 (random), or between 1 and 65535.",
+                    portField
+                )
             }
         }
         val path = contextPathField.text.trim()

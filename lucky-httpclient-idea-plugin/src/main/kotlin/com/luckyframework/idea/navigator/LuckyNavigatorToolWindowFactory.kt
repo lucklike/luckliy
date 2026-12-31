@@ -69,6 +69,6 @@ class LuckyNavigatorToolWindowFactory : ToolWindowFactory, DumbAware {
 
     private companion object {
         /** 导航栏标题与插件名保持一致，右侧 stripe 按钮也使用该名称。 */
-        private const val TOOL_WINDOW_TITLE = "Lucky HttpClient"
+        private const val TOOL_WINDOW_TITLE = "Lucky"
     }
 }

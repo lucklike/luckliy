@@ -60,7 +60,7 @@ class SpelColorSettingsPage : ColorSettingsPage {
 
     companion object {
 
-        const val DISPLAY_NAME = "Lucky HttpClient"
+        const val DISPLAY_NAME = "Lucky"
 
         private val HIGHLIGHT_TAGS: Map<String, TextAttributesKey> = mapOf(
             "comment" to DefaultLanguageHighlighterColors.LINE_COMMENT,

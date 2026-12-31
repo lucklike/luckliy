@@ -16,9 +16,9 @@ class DebugCallHistoryPanelGroupingTest : BasePlatformTestCase() {
     fun testGroupsModulesAndDaysAndTogglesCollapse() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, "lucky-client"))
-        service.record(record(2, "lucky-client"))
-        service.record(record(3, "other"))
+        service.recordPair(record(1, "lucky-client"))
+        service.recordPair(record(2, "lucky-client"))
+        service.recordPair(record(3, "other"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -73,8 +73,8 @@ class DebugCallHistoryPanelGroupingTest : BasePlatformTestCase() {
     fun testGroupTitlesIncludeFullDateAndCount() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, "lucky-client"))
-        service.record(record(2, "lucky-client"))
+        service.recordPair(record(1, "lucky-client"))
+        service.recordPair(record(2, "lucky-client"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -98,8 +98,8 @@ class DebugCallHistoryPanelGroupingTest : BasePlatformTestCase() {
     fun testDeleteSelectedRecord() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, "module-a"))
-        service.record(record(2, "module-a"))
+        service.recordPair(record(1, "module-a"))
+        service.recordPair(record(2, "module-a"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -129,23 +129,32 @@ class DebugCallHistoryPanelGroupingTest : BasePlatformTestCase() {
         }
     }
 
-    private fun record(id: Long, module: String): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = module,
-        className = "demo.Api",
-        methodName = "call$id",
-        parameterTypes = emptyList(),
-        httpMethod = null,
-        requestPath = null,
-        argumentsText = "",
-        scriptSource = null,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = "",
-        truncated = false
-    )
+    private fun record(id: Long, module: String): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload()
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = module,
+            className = "demo.Api",
+            methodName = "call$id",
+            parameterTypes = emptyList(),
+            httpMethod = null,
+            requestPath = null,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    private fun DebugCallHistoryService.recordPair(result: DebugCallRecordFactory.Result) {
+        record(result.record, result.payload)
+    }
 }

@@ -212,6 +212,9 @@ sealed class LuckyItemNode {
      * 调试目标、baseUrl 与 YAML 配置都要回到组件类而不是声明类。
      * [declaredIn] 是继承方法的声明类简称，用于行内标注来源；自身声明的
      * 方法为 null。[beanName] 从所属组件继承：非空时调试页按容器单例执行。
+     * [icon] 是方法行在编辑器 gutter 上的 Spring / Mybatis 标记图标
+     * （Spring 优先，见 [LuckyGutterIcons]），建模时在 read action 中采集；
+     * 两类标记都没有时为 null，视图层回退通用方法图标。
      */
     data class Api(
         override val name: String,
@@ -223,15 +226,17 @@ sealed class LuckyItemNode {
         val path: LuckyPathPresentation? = null,
         val declaredIn: String? = null,
         override val comment: LuckyComment? = null,
-        val beanName: String? = null
+        val beanName: String? = null,
+        val icon: javax.swing.Icon? = null
     ) : LuckyItemNode()
 
-    /** SpEL 函数：灰色文字是方法签名或返回类型。 */
+    /** SpEL 函数：灰色文字是方法签名或返回类型。[icon] 规则同 [Api.icon]。 */
     data class Function(
         override val name: String,
         override val subtitle: String?,
         override val element: PsiElement,
-        override val comment: LuckyComment? = null
+        override val comment: LuckyComment? = null,
+        val icon: javax.swing.Icon? = null
     ) : LuckyItemNode()
 }
 
@@ -815,8 +820,11 @@ class LuckyNavigatorModelBuilder {
      *
      * `@StdHttpClient` 接口的所有方法都会被代理成请求，请求方法按运行期规则
      * 取值（见 [httpMethodOf]）。路径优先取方法上的注解 URL，其次回退到 YAML
-     * 中的 `method-configs.<apiId>.path`，都没有时显示 `/`。HTTP 方法固定排在
-     * 非 HTTP 方法前面（同一组内保持声明顺序）。
+     * 中的 `method-configs.<apiId>.path`，都没有时显示 `/`。端点行固定排在
+     * 普通方法前面（同一组内保持声明顺序）。
+     *
+     * Spring Bean 的 controller 方法没有 Lucky 注解，按 [LuckySpringEndpoints]
+     * 解析 `@RequestMapping` 族，展示口径与 Lucky 组件一致（方法名 + 路径）。
      */
     private fun apiItemsOf(
         project: Project,
@@ -828,23 +836,37 @@ class LuckyNavigatorModelBuilder {
         return LuckyApiMethods.of(psiClass)
             .map { method ->
                 val apiId = apiIdByMethod[method] ?: method.name
-                val httpMethod = LuckyRequestInfo.httpMethodOf(method, entry, apiId)
-                val path = LuckyRequestInfo.pathPresentationOf(method, entry, apiId, httpMethod)
+                var httpMethod = LuckyRequestInfo.httpMethodOf(method, entry, apiId)
+                var path = LuckyRequestInfo.pathPresentationOf(method, entry, apiId, httpMethod)
+                if (httpMethod == null && path == null) {
+                    // 框架注解没有命中时再看 Spring MVC 声明
+                    LuckySpringEndpoints.of(method, psiClass)?.let { spring ->
+                        httpMethod = spring.httpMethod
+                        path = spring.path
+                    }
+                }
                 LuckyItemNode.Api(
                     name = method.name,
                     httpMethod = httpMethod,
                     subtitle = path?.text,
-                    signature = if (httpMethod == null) methodSignatureOf(method, psiClass) else null,
+                    // 有路径就是对外端点，即使 Spring 没限定请求方法也按接口行展示
+                    signature = if (httpMethod == null && path == null) {
+                        methodSignatureOf(method, psiClass)
+                    } else {
+                        null
+                    },
                     element = method,
                     ownerClass = psiClass,
                     path = path,
                     declaredIn = method.containingClass?.takeIf { it != psiClass }?.name,
                     comment = methodCommentOf(project, psiClass, method),
-                    beanName = beanName
+                    beanName = beanName,
+                    icon = gutterIconOf(method)
                 )
             }
-            // sortedBy 是稳定排序：两组内部保持方法声明顺序
-            .sortedBy { it.httpMethod == null }
+            // sortedBy 是稳定排序：两组内部保持方法声明顺序。端点行（有 path）
+            // 在前，Spring 的 `@RequestMapping` 不限定请求方法时也属于端点
+            .sortedBy { it.path == null }
     }
 
     /**
@@ -869,10 +891,20 @@ class LuckyNavigatorModelBuilder {
                     signature = methodSignatureOf(method, psiClass),
                     element = method,
                     ownerClass = psiClass,
-                    beanName = beanName
+                    beanName = beanName,
+                    icon = gutterIconOf(method)
                 )
             }
 
+
+    /**
+     * 方法行的 Spring / Mybatis gutter 标记图标（见 [LuckyGutterIcons]）。
+     *
+     * 必须在建模的 read action 中调用，渲染期不再触碰 PSI；非方法声明
+     * 或两类标记都没有时返回 null，由视图层回退通用方法图标。
+     */
+    private fun gutterIconOf(element: PsiElement): javax.swing.Icon? =
+        (element as? PsiMethod)?.let { LuckyGutterIcons.iconOf(it) }
 
     /**
      * 非 HTTP 方法的完整签名，格式与 Structure 视图一致：
@@ -1056,7 +1088,8 @@ class LuckyNavigatorModelBuilder {
                     name = symbol.name,
                     subtitle = symbol.signature ?: symbol.type ?: NO_PATH,
                     element = declaration,
-                    comment = (declaration as? PsiMethod)?.let { methodCommentOf(project, psiClass, it) }
+                    comment = (declaration as? PsiMethod)?.let { methodCommentOf(project, psiClass, it) },
+                    icon = gutterIconOf(declaration)
                 )
             }
         }
@@ -1072,7 +1105,8 @@ class LuckyNavigatorModelBuilder {
                         ?.let { LuckyGenericTypes.substitute(it, substitutor) }
                         ?.presentableText ?: NO_PATH,
                     element = method,
-                    comment = methodCommentOf(project, psiClass, method)
+                    comment = methodCommentOf(project, psiClass, method),
+                    icon = gutterIconOf(method)
                 )
             }
     }

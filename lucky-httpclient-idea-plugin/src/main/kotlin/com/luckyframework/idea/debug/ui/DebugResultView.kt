@@ -216,6 +216,23 @@ internal fun bundlePopupVisibleRows(
 }
 
 /**
+ * Result 页加载卡片上「取消/停止」按钮的模式。
+ *
+ * 方法调用与容器启动都展示加载动画，但可执行的操作语义不同：
+ * 调用只停止等待（Cancel），容器启动要终止正在拉起的进程（Stop）。
+ */
+internal enum class LoadingCancel {
+    /** 不显示按钮。 */
+    NONE,
+
+    /** 取消正在等待的方法调用。 */
+    CANCEL_INVOKE,
+
+    /** 停止正在进行的容器启动/重启。 */
+    STOP_CONTAINER
+}
+
+/**
  * Result 页的只读结果视图。
  *
  * 正文不再用 `JTextArea` 渲染，而是换成与 Logs 相同的平台编辑器：
@@ -243,7 +260,9 @@ internal class DebugResultView(
     /** 当前调试页对应的接口目标；由导航面板提供，用于生成实体类时定位接口与替换返回值。 */
     private val targetProvider: () -> DebugTarget? = { null },
     /** 加载卡片里取消按钮的动作；由导航面板取消正在等待的调用。 */
-    private val onCancelInvoke: () -> Unit = {}
+    private val onCancelInvoke: () -> Unit = {},
+    /** 加载卡片里“停止”按钮的动作；由导航面板终止正在进行的容器启动/重启。 */
+    private val onStopContainer: () -> Unit = {}
 ) : Disposable {
 
     private val disposable = Disposer.newDisposable("lucky.debug.result")
@@ -985,18 +1004,21 @@ internal class DebugResultView(
     }
 
     /**
-     * 取消按钮：只在调用方法时出现。
+     * 加载卡片底部的取消/停止按钮。
      *
-     * 启动容器、重启等不可取消的加载态隐藏它；点击后立即禁用，
-     * 避免取消到卡片切换之间重复触发。
+     * 文案、悬停提示与点击动作由 [showLoading] 的 [LoadingCancel] 模式决定：
+     * 方法调用显示 Cancel，容器启动显示 Stop，其它加载态隐藏。
+     * 点击后立即禁用自己，避免到卡片切换之间重复触发。
      */
+    /** 当前加载按钮绑定的动作；随 [showLoading] 的取消模式在“取消调用”与“停止容器”间切换。 */
+    private var pendingCancelAction: (() -> Unit)? = null
+
     private val cancelInvokeButton = JButton("Cancel").apply {
         alignmentX = Component.CENTER_ALIGNMENT
-        toolTipText = "Stop waiting for this invocation; the running method gets interrupted"
         isVisible = false
         addActionListener {
             isEnabled = false
-            onCancelInvoke()
+            pendingCancelAction?.invoke()
         }
     }
 
@@ -3513,11 +3535,15 @@ internal class DebugResultView(
      * 执行中：清空上一次结果，正文区展示居中的加载动画。
      *
      * [title] 是正在执行的动作，[detail] 是方法全名或模块名，
-     * [cancellable] 为真时在副文案下方给出取消按钮。
+     * [cancel] 决定副文案下方是否给出按钮及其语义（取消调用 / 停止容器）。
      * 旧的正文、状态胶囊、类型下拉与表达式栈一起清掉，
      * 结果回来后再由 [showSuccess]/[showFailure]/[showMessage] 覆盖。
      */
-    fun showLoading(title: String, detail: String? = null, cancellable: Boolean = false) {
+    fun showLoading(
+        title: String,
+        detail: String? = null,
+        cancel: LoadingCancel = LoadingCancel.NONE
+    ) {
         resetResultState()
         clearEditors()
         metaPanel.isVisible = false
@@ -3526,8 +3552,29 @@ internal class DebugResultView(
         loadingDetailLabel.text = fitLoadingDetail(detailText)
         loadingDetailLabel.toolTipText = detailText.takeIf { it.length > LOADING_DETAIL_MAX_CHARS }
         loadingDetailLabel.isVisible = detailText.isNotEmpty()
-        cancelInvokeButton.isVisible = cancellable
-        cancelInvokeRow.isVisible = cancellable
+        when (cancel) {
+            LoadingCancel.NONE -> {
+                pendingCancelAction = null
+                cancelInvokeButton.isVisible = false
+                cancelInvokeRow.isVisible = false
+            }
+            LoadingCancel.CANCEL_INVOKE -> {
+                cancelInvokeButton.text = "Cancel"
+                cancelInvokeButton.toolTipText =
+                    "Stop waiting for this invocation; the running method gets interrupted"
+                pendingCancelAction = onCancelInvoke
+                cancelInvokeButton.isVisible = true
+                cancelInvokeRow.isVisible = true
+            }
+            LoadingCancel.STOP_CONTAINER -> {
+                cancelInvokeButton.text = "Stop"
+                cancelInvokeButton.toolTipText =
+                    "Stop starting the container; the launching process gets terminated"
+                pendingCancelAction = onStopContainer
+                cancelInvokeButton.isVisible = true
+                cancelInvokeRow.isVisible = true
+            }
+        }
         cancelInvokeButton.isEnabled = true
         loadingBox.revalidate()
         loadingBox.repaint()
@@ -5836,8 +5883,11 @@ internal class DebugResultView(
     /** 加载动画是否在运行。 */
     internal fun loadingAnimationRunningForTest(): Boolean = loadingSpinner.isRunning()
 
-    /** 加载卡片是否给出取消按钮。 */
+    /** 加载卡片是否给出取消/停止按钮。 */
     internal fun loadingCancellableForTest(): Boolean = cancelInvokeButton.isVisible
+
+    /** 加载卡片上按钮的当前文案（Cancel / Stop）。 */
+    internal fun loadingCancelLabelForTest(): String = cancelInvokeButton.text
 
     /** 取消按钮是否可点击；点击后立刻禁用，避免重复取消。 */
     internal fun cancelInvokeEnabledForTest(): Boolean = cancelInvokeButton.isEnabled

@@ -18,9 +18,9 @@ class DebugCallHistoryPanelTieredSearchTest : BasePlatformTestCase() {
     fun testCommittedConditionsNarrowResults() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, className = "demo.Api", methodName = "list", argumentsText = "id=1"))
-        service.record(record(2, className = "demo.Api", methodName = "get", argumentsText = "id=2"))
-        service.record(record(3, className = "demo.Other", methodName = "list", argumentsText = "id=3"))
+        service.recordPair(record(1, className = "demo.Api", methodName = "list", argumentsText = "id=1"))
+        service.recordPair(record(2, className = "demo.Api", methodName = "get", argumentsText = "id=2"))
+        service.recordPair(record(3, className = "demo.Other", methodName = "list", argumentsText = "id=3"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -62,7 +62,7 @@ class DebugCallHistoryPanelTieredSearchTest : BasePlatformTestCase() {
     fun testSingleCommittedConditionHidesHiddenArgumentMatches() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(
+        service.recordPair(
             record(
                 1,
                 className = "demo.TdiProfileKeypointDBAPI",
@@ -70,7 +70,7 @@ class DebugCallHistoryPanelTieredSearchTest : BasePlatformTestCase() {
                 argumentsText = "query (demo.TdiProfileKeypointQuery) [SIMPLE]\n{}"
             )
         )
-        service.record(
+        service.recordPair(
             record(
                 2,
                 className = "demo.TdiProfileKeypointDBAPI",
@@ -98,7 +98,7 @@ class DebugCallHistoryPanelTieredSearchTest : BasePlatformTestCase() {
     fun testManyCommittedConditionsFoldEarlierOnes() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
+        service.recordPair(record(1))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -146,23 +146,32 @@ class DebugCallHistoryPanelTieredSearchTest : BasePlatformTestCase() {
         className: String = "demo.Api",
         methodName: String = "call$id",
         argumentsText: String = ""
-    ): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = "module-a",
-        className = className,
-        methodName = methodName,
-        parameterTypes = emptyList(),
-        httpMethod = null,
-        requestPath = null,
-        argumentsText = argumentsText,
-        scriptSource = null,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = "",
-        truncated = false
-    )
+    ): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload(argumentsText = argumentsText)
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = "module-a",
+            className = className,
+            methodName = methodName,
+            parameterTypes = emptyList(),
+            httpMethod = null,
+            requestPath = null,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    private fun DebugCallHistoryService.recordPair(result: DebugCallRecordFactory.Result) {
+        record(result.record, result.payload)
+    }
 }

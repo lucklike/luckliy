@@ -20,10 +20,10 @@ internal data class DebugHistoryArgument(
 /**
  * 从历史记录还原 Label 模式的参数区块。
  *
- * 新记录直接使用持久化的参数名与类型；旧版本历史没有 [DebugCallRecord.parameterNames]，
- * 从展示快照 [DebugCallRecord.argumentsText] 的参数说明行
- * （`name (type) [MODE]`）中补全。说明行由 [DebugCallRecordFactory.describeArguments]
- * 生成，顺序与参数顺序一致，因此只有说明行数量与参数输入数量相同时才按位置采用。
+ * 记录本体只存元数据，参数输入与展示快照都在 [DebugCallPayload] 里，
+ * 调用方从 [DebugCallHistoryService.loadPayload] 拿回后传入。旧记录没有
+ * [DebugCallRecord.parameterNames]，从 [DebugCallPayload.argumentsText] 的参数
+ * 说明行（`name (type) [MODE]`）中补全。
  */
 internal object DebugCallHistoryArguments {
 
@@ -37,16 +37,16 @@ internal object DebugCallHistoryArguments {
      * Label 模式返回每个参数的区块，非 Label 模式返回空列表（Args 页仍用
      * 整段编辑器展示）。
      */
-    fun labelArgumentsOf(record: DebugCallRecord): List<DebugHistoryArgument> {
+    fun labelArgumentsOf(record: DebugCallRecord, payload: DebugCallPayload): List<DebugHistoryArgument> {
         if (record.argumentMode != DebugCallArgumentMode.LABEL) {
             return emptyList()
         }
-        val inputs = record.labelArguments.sortedBy { it.index }
+        val inputs = payload.labelArguments.sortedBy { it.index }
         if (inputs.isEmpty()) {
             return emptyList()
         }
         // 旧记录没有参数名/类型字段，只能从展示快照的说明行中还原
-        val headers = parsedHeaders(record.argumentsText)
+        val headers = parsedHeaders(payload.argumentsText)
             .takeIf { it.size == inputs.size }
             .orEmpty()
         return inputs.mapIndexed { position, input ->

@@ -204,15 +204,13 @@ class DebugCallHistorySearchTest {
 
     @Test
     fun `single and multi query both match only row visible information`() {
-        // 参数与结果只在详情面板展示，不能作为单条件或多条件的命中依据
+        // 参数与结果只在详情面板展示，列表过滤不能命中它们（现在也不存在 record 上了）
         val mockApi = record().copy(
             className = "org.example.api.MockApi",
             methodName = "handler",
             httpMethod = "POST",
             requestPath = "/handler",
-            baseUrl = "http://localhost:8080",
-            argumentsText = "@Value(\"\${lucky.http-client.standard-client-configs.StdBaiduApi.url}\")",
-            resultText = "StdBaiduApi result"
+            baseUrl = "http://localhost:8080"
         )
         assertFalse(DebugCallHistorySearch.matches(mockApi, "StdBaiduApi"))
         assertFalse(DebugCallHistorySearch.matches(mockApi, listOf("StdBaiduApi")))
@@ -276,14 +274,15 @@ class DebugCallHistorySearchTest {
         parameterTypes = emptyList(),
         httpMethod = "GET",
         requestPath = "/users",
-        argumentsText = """{"name":"lucky"}""",
-        scriptSource = null,
         success = true,
         status = "SUCCESS",
         elapsedMs = 140,
         returnType = "void",
         resultKind = "void",
-        resultText = "done",
-        truncated = false
+        truncated = false,
+        payloadFile = "",
+        argumentFingerprint = 0,
+        scriptFingerprint = 0,
+        resultSizeChars = 0
     )
 }

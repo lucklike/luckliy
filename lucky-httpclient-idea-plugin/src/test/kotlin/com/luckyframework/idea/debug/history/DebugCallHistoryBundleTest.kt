@@ -204,18 +204,11 @@ class DebugCallHistoryBundleTest {
 
     @Test
     fun `record parse only accepts bundle kind`() {
-        assertNotNull(
-            DebugCallHistoryBundle.parse(record("bundle", "Bundle result: <empty>"))
-        )
-        assertNotNull(
-            DebugCallHistoryBundle.parse(record("BUNDLE", "Bundle result: <empty>"))
-        )
-        assertNull(
-            DebugCallHistoryBundle.parse(record("json", "Bundle result: <empty>"))
-        )
-        assertNull(
-            DebugCallHistoryBundle.parse(record(null, "Bundle result: <empty>"))
-        )
+        val text = "Bundle result: <empty>"
+        assertNotNull(DebugCallHistoryBundle.parse(record("bundle"), text))
+        assertNotNull(DebugCallHistoryBundle.parse(record("BUNDLE"), text))
+        assertNull(DebugCallHistoryBundle.parse(record("json"), text))
+        assertNull(DebugCallHistoryBundle.parse(record(null), text))
     }
 
     @Test
@@ -258,7 +251,11 @@ class DebugCallHistoryBundleTest {
         )
     }
 
-    private fun record(resultKind: String?, resultText: String): DebugCallRecord =
+    /**
+     * 只为验证 resultKind 分支而构造的元数据 record；
+     * 大字段已经全部外置，parse 正文由调用方单独传入。
+     */
+    private fun record(resultKind: String?): DebugCallRecord =
         DebugCallRecord(
             id = 1,
             timestampMillis = 1_000L,
@@ -269,14 +266,15 @@ class DebugCallHistoryBundleTest {
             httpMethod = null,
             requestPath = null,
             argumentMode = DebugCallArgumentMode.JSON,
-            argumentsText = "<no arguments>",
-            scriptSource = null,
             success = true,
             status = "SUCCESS",
             elapsedMs = 1,
             returnType = "byte[][]",
             resultKind = resultKind,
-            resultText = resultText,
-            truncated = false
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = 0,
+            scriptFingerprint = 0,
+            resultSizeChars = 0
         )
 }

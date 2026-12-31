@@ -27,7 +27,7 @@ class DebugCallRecordFactoryTest {
 
     @Test
     fun `successful json call records request and result`() {
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             jsonArguments = """{"id":"42"}""",
             outcome = DebugCallOutcome.Success(
@@ -50,21 +50,21 @@ class DebugCallRecordFactoryTest {
         // baseUrl 一并保存，历史详情与 tooltip 可以还原完整地址
         assertEquals("http://localhost:8080", record.baseUrl)
         assertEquals("http://localhost:8080/users/1", record.fullRequestUrl)
-        assertEquals("""{"id":"42"}""", record.argumentsText)
-        assertEquals("""{"name":"lucky"}""", record.resultText)
+        assertEquals("""{"id":"42"}""", payload.argumentsText)
+        assertEquals("""{"name":"lucky"}""", payload.resultText)
         assertEquals("demo.User", record.returnType)
         assertFalse(record.truncated)
-        assertNull(record.scriptSource)
-        // 原始输入用于历史回填，与展示文本一并保存
+        assertNull(payload.scriptSource)
+        // 原始输入用于历史回填，与展示文本一并外置
         assertEquals(DebugCallArgumentMode.JSON, record.argumentMode)
-        assertEquals("""{"id":"42"}""", record.jsonArguments)
-        assertTrue(record.formValues.isEmpty())
-        assertTrue(record.labelArguments.isEmpty())
+        assertEquals("""{"id":"42"}""", payload.jsonArguments)
+        assertTrue(payload.formValues.isEmpty())
+        assertTrue(payload.labelArguments.isEmpty())
     }
 
     @Test
     fun `label arguments list each parameter with mode`() {
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             labelArguments = listOf(
                 DebugLabelInput(0, DebugLabelMode.SIMPLE, "42"),
@@ -82,18 +82,18 @@ class DebugCallRecordFactoryTest {
         assertEquals(
             "id (java.lang.String) [SIMPLE]\n42\n\n" +
                 "request (demo.Request) [JSON]\n{\"enabled\":true}",
-            record.argumentsText
+            payload.argumentsText
         )
-        assertTrue(record.resultText.contains("void"))
+        assertTrue(payload.resultText.contains("void"))
         assertEquals(DebugCallArgumentMode.LABEL, record.argumentMode)
         // 参数名随快照保存，历史详情按参数分页展示时直接使用
         assertEquals(listOf("id", "request"), record.parameterNames)
         assertEquals(
             listOf(DebugLabelMode.SIMPLE, DebugLabelMode.JSON),
-            record.labelArguments.map { it.mode }
+            payload.labelArguments.map { it.mode }
         )
-        assertEquals("42", record.labelArguments[0].text)
-        assertNull(record.jsonArguments)
+        assertEquals("42", payload.labelArguments[0].text)
+        assertNull(payload.jsonArguments)
     }
 
     @Test
@@ -117,7 +117,7 @@ class DebugCallRecordFactoryTest {
 
     @Test
     fun `form call keeps raw values for refill`() {
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             formValues = mapOf("id" to "42"),
             outcome = DebugCallOutcome.Success(
@@ -130,14 +130,14 @@ class DebugCallRecordFactoryTest {
         )
 
         assertEquals(DebugCallArgumentMode.FORM, record.argumentMode)
-        assertEquals(mapOf("id" to "42"), record.formValues)
-        assertNull(record.jsonArguments)
-        assertTrue(record.labelArguments.isEmpty())
+        assertEquals(mapOf("id" to "42"), payload.formValues)
+        assertNull(payload.jsonArguments)
+        assertTrue(payload.labelArguments.isEmpty())
     }
 
     @Test
     fun `failure records error code message and detail`() {
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             jsonArguments = "{}",
             outcome = DebugCallOutcome.Failure(
@@ -152,7 +152,7 @@ class DebugCallRecordFactoryTest {
         assertFalse(record.success)
         assertEquals("TIMEOUT", record.status)
         assertEquals(30_000L, record.elapsedMs)
-        assertEquals("执行超时\n\n堆栈第一行", record.resultText)
+        assertEquals("执行超时\n\n堆栈第一行", payload.resultText)
         assertNull(record.returnType)
     }
 
@@ -183,7 +183,7 @@ class DebugCallRecordFactoryTest {
 
     @Test
     fun `bundle results describe each item without binary content`() {
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             outcome = DebugCallOutcome.Success(
                 returnType = "java.util.List<byte[]>",
@@ -211,7 +211,7 @@ class DebugCallRecordFactoryTest {
                 "#1 binary data.bin (2 bytes)\n" +
                 "#2 file /tmp/a.txt (12 bytes, missing)\n" +
                 "#3 skipped [3]: item limit",
-            record.resultText
+            payload.resultText
         )
 
         val empty = DebugCallRecordFactory.describeResult(
@@ -229,7 +229,7 @@ class DebugCallRecordFactoryTest {
     @Test
     fun `large texts are kept as is`() {
         val large = "x".repeat(30_000)
-        val record = DebugCallRecordFactory.create(
+        val (record, payload) = DebugCallRecordFactory.create(
             target = target(),
             jsonArguments = large,
             outcome = DebugCallOutcome.Success(
@@ -241,11 +241,11 @@ class DebugCallRecordFactoryTest {
             id = 3
         )
 
-        // 参数与结果原样保留：不截断、不追加截断标记、不置 truncated
+        // 未超硬上限：参数与结果原样保留，不置 truncated
         assertFalse(record.truncated)
-        assertEquals(large, record.jsonArguments)
-        assertEquals(large, record.argumentsText)
-        assertEquals(large, record.resultText)
+        assertEquals(large, payload.jsonArguments)
+        assertEquals(large, payload.argumentsText)
+        assertEquals(large, payload.resultText)
     }
 
     @Test
@@ -260,7 +260,7 @@ class DebugCallRecordFactoryTest {
                 elapsedMs = 1
             ),
             id = 4
-        )
+        ).record
 
         assertTrue(DebugCallHistorySearch.matches(record, "demo.userapi#getuser"))
         assertTrue(DebugCallHistorySearch.matches(record, "get /users/1"))
@@ -283,7 +283,7 @@ class DebugCallRecordFactoryTest {
                 elapsedMs = 1
             ),
             id = 8
-        )
+        ).record
         // 非脚本调用存组件视角：声明视角的 E 不能出现在历史详情里
         assertEquals("java.util.List<demo.User>", record.returnType)
 
@@ -297,7 +297,7 @@ class DebugCallRecordFactoryTest {
                 scripted = true
             ),
             id = 9
-        )
+        ).record
         // 脚本结果与 API 声明无关，保留 launcher 回传的类型
         assertEquals("java.util.List<E>", scripted.returnType)
     }
@@ -317,7 +317,7 @@ class DebugCallRecordFactoryTest {
                 encodeMs = 4
             ),
             id = 10
-        )
+        ).record
         // 总耗时包含首次容器初始化，阶段拆分必须随记录一起保存
         assertEquals(1738L, success.elapsedMs)
         assertEquals(1426L, success.prepareMs)
@@ -335,7 +335,7 @@ class DebugCallRecordFactoryTest {
                 executeMs = 10_000
             ),
             id = 11
-        )
+        ).record
         assertEquals(20_000L, failure.prepareMs)
         assertEquals(10_000L, failure.executeMs)
         assertEquals(-1L, failure.encodeMs)
@@ -353,7 +353,7 @@ class DebugCallRecordFactoryTest {
                 elapsedMs = 5
             ),
             id = 12
-        )
+        ).record
         // 未回传阶段耗时时保持 -1，UI 据此回退为只显示总耗时
         assertEquals(-1L, record.prepareMs)
         assertEquals(-1L, record.executeMs)
@@ -377,7 +377,7 @@ class DebugCallRecordFactoryTest {
             ),
             id = 13,
             startupMs = 12_400
-        )
+        ).record
         // 启动后自动执行的首次调用：启动耗时独立于方法耗时保存
         assertEquals(12_400L, record.startupMs)
         assertEquals(1730L, record.elapsedMs)

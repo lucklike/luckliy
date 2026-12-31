@@ -57,6 +57,7 @@ import com.luckyframework.idea.debug.invoke.DebugValidationKind
 import com.luckyframework.idea.debug.invoke.DebugValidationRule
 import com.luckyframework.idea.debug.protocol.DebugErrorCode
 import com.luckyframework.idea.debug.protocol.DebugProtocol
+import com.luckyframework.idea.spel.LuckyIcons
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import java.awt.BorderLayout
 import java.awt.Color
@@ -74,6 +75,7 @@ import java.nio.file.Files
 import javax.imageio.ImageIO
 import java.io.File
 import java.util.Base64
+import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JMenuItem
 import javax.swing.SwingConstants
@@ -5937,6 +5939,28 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         }
     }
 
+    /** 地址栏方法维度用 gutter 标记图标，与导航树/调试标签同一口径。 */
+    fun `test header method dimension uses the gutter marker icon`() {
+        val gutter = AllIcons.Gutter.ImplementedMethod
+        val panel = panel(
+            parameter("token", "java.lang.String", DebugParameterKind.STRING),
+            methodGutterIcon = gutter
+        )
+        try {
+            assertSame(gutter, panel.headerIconForTest())
+        } finally {
+            Disposer.dispose(panel)
+        }
+
+        // 没有 Spring / Mybatis 标记时保持原有组件图标回退
+        val plain = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
+        try {
+            assertSame(LuckyIcons.Component, plain.headerIconForTest())
+        } finally {
+            Disposer.dispose(plain)
+        }
+    }
+
     fun `test title row shows class name and hosts the close button`() {
         val panel = panel(parameter("token", "java.lang.String", DebugParameterKind.STRING))
         try {
@@ -6257,7 +6281,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
         baseUrl: String? = null,
         requestPath: String? = null,
         showTitleRow: Boolean = true,
-        restoredLayout: DebugSessionStore.PersistedDebugTab? = null
+        restoredLayout: DebugSessionStore.PersistedDebugTab? = null,
+        methodGutterIcon: Icon? = null
     ): DebugNavigatorPanel {
         val module = ModuleManager.getInstance(project).modules.first()
         val target = DebugTarget(
@@ -6276,7 +6301,8 @@ class DebugNavigatorPanelTest : BasePlatformTestCase() {
             target,
             siblings = listOf(target) + siblings,
             showTitleRow = showTitleRow,
-            restoredLayout = restoredLayout
+            restoredLayout = restoredLayout,
+            methodGutterIcon = methodGutterIcon
         )
     }
 

@@ -77,14 +77,15 @@ class DebugCallHistoryDetailRendererTest : BasePlatformTestCase() {
         parameterTypes = emptyList(),
         httpMethod = "POST",
         requestPath = "/api/users",
-        argumentsText = """{"name":"<lucky>"}""",
-        scriptSource = "return result;",
         success = true,
         status = "SUCCESS",
         elapsedMs = 140,
         returnType = "java.lang.String",
         resultKind = "json",
-        resultText = """{"ok":true}""",
-        truncated = false
+        truncated = false,
+        payloadFile = "",
+        argumentFingerprint = 0L,
+        scriptFingerprint = 0L,
+        resultSizeChars = 0
     )
 }

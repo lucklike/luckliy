@@ -226,14 +226,15 @@ class DebugCallHistoryGroupingTest {
         parameterTypes = emptyList(),
         httpMethod = null,
         requestPath = null,
-        argumentsText = "",
-        scriptSource = null,
         success = true,
         status = "SUCCESS",
         elapsedMs = 1,
         returnType = null,
         resultKind = null,
-        resultText = "",
-        truncated = false
+        truncated = false,
+        payloadFile = "",
+        argumentFingerprint = 0L,
+        scriptFingerprint = 0L,
+        resultSizeChars = 0
     )
 }

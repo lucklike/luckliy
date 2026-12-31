@@ -33,7 +33,7 @@
              类引用 YAML PSI，只能在本可选配置文件中注册 -->
         <localInspection shortName="SpelConfigTypeMismatch"
                          displayName="SpEL 配置值类型不匹配"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="WARNING"
                          language="yaml"

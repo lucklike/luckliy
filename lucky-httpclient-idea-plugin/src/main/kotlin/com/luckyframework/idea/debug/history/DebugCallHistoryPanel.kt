@@ -1498,6 +1498,10 @@ class DebugCallHistoryPanel(
     override fun dispose() {
         disposed = true
         service.removeListener(historyListener)
+        // 详情面板的后台读盘回调需随本面板一同停止，避免渲染到已销毁编辑器
+        detailPanel.dispose()
+        // 对比面板同样有后台读盘回调与加载动效，一并释放
+        comparePanel.dispose()
         // 面板销毁时只断开引用；已打开的弹窗由平台在项目/IDE 关闭时自行回收
         detailDialog = null
     }

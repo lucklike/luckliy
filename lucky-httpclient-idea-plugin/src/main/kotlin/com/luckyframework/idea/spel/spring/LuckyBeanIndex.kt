@@ -18,7 +18,7 @@ import com.intellij.psi.util.PsiModificationTracker
 import java.beans.Introspector
 
 /**
- * Lucky HttpClient 组件（`@HttpClient` / `@LuckyComponent`）的 Bean 索引。
+ * Lucky 组件（`@HttpClient` / `@LuckyComponent`）的 Bean 索引。
  *
  * Spring 插件只把「直接标注 `@Component` 的具体类」当作 Bean：Lucky 的
  * `@HttpClient` 通过 `@HttpClientComponent` 间接带 `@Component`，且组件必须是

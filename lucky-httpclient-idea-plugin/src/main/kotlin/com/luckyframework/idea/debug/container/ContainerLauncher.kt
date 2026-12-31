@@ -90,8 +90,15 @@ class ContainerLauncher {
         }
     }
 
-    fun launch(spec: Spec, logs: DebugLogBuffer = DebugLogBuffer()): Started {
+    fun launch(
+        spec: Spec,
+        logs: DebugLogBuffer = DebugLogBuffer(),
+        onProcessStarted: (Process) -> Unit = {}
+    ): Started {
         val process = startProcess(spec)
+        // 进程一起来就回调给调用方：启动等待期间（握手 / awaitReady）用户点停止
+        // 需要能拿到这个 Process 立即 destroyForcibly，否则只能等启动结束才响应。
+        onProcessStarted(process)
         val stdout = BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8))
         val stderr = BufferedReader(InputStreamReader(process.errorStream, StandardCharsets.UTF_8))
         drain(stderr, logs, "LuckyDebugStderr", stderr = true)

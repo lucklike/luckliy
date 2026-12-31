@@ -34,11 +34,11 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
     fun testMethodFilterKeepsOnlyCallsOfTargetMethod() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
-        service.record(record(2))
+        service.recordPair(record(1))
+        service.recordPair(record(2))
         // 同类不同方法、同名方法不同类都不应命中
-        service.record(record(3, methodName = "get"))
-        service.record(record(4, className = "demo.OtherApi"))
+        service.recordPair(record(3, methodName = "get"))
+        service.recordPair(record(4, className = "demo.OtherApi"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -157,8 +157,8 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
     fun testScriptTabAppearsWhenAnyComparedCallHasScript() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, scriptSource = "return result;"))
-        service.record(record(2))
+        service.recordPair(record(1, scriptSource = "return result;"))
+        service.recordPair(record(2))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -249,9 +249,9 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
     fun testIdenticalArgumentsKeepArgsUnhighlighted() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1, argumentsText = "id=1", resultText = "{\"ok\":true}"))
-        service.record(record(2, argumentsText = "id=1", resultText = "{\"ok\":false}"))
-        service.record(record(3, argumentsText = "id=1", resultText = "{\"ok\":true}"))
+        service.recordPair(record(1, argumentsText = "id=1", resultText = "{\"ok\":true}"))
+        service.recordPair(record(2, argumentsText = "id=1", resultText = "{\"ok\":false}"))
+        service.recordPair(record(3, argumentsText = "id=1", resultText = "{\"ok\":true}"))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -277,9 +277,9 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
         service.clear()
         val withOne = "{\n  \"id\": 1\n}"
         val withTwo = "{\n  \"id\": 2\n}"
-        service.record(record(1, argumentsText = withOne))
-        service.record(record(2, argumentsText = withTwo))
-        service.record(record(3, argumentsText = withTwo))
+        service.recordPair(record(1, argumentsText = withOne))
+        service.recordPair(record(2, argumentsText = withTwo))
+        service.recordPair(record(3, argumentsText = withTwo))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -313,15 +313,15 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
     private fun prepareRecords(count: Int) {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        (1..count).forEach { service.record(record(it.toLong())) }
+        (1..count).forEach { service.recordPair(record(it.toLong())) }
     }
 
     /** Label 模式对比：Args 按参数拆成独立标签页，不再整段拼在一页。 */
     fun testLabelModeComparisonSplitsArgsIntoPerParameterTabs() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(labelRecord(1))
-        service.record(labelRecord(2))
+        service.recordPair(labelRecord(1))
+        service.recordPair(labelRecord(2))
 
         try {
             ApplicationManager.getApplication().invokeAndWait {
@@ -353,31 +353,38 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
         }
     }
 
-    private fun labelRecord(id: Long): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = "module-a",
-        className = "demo.Api",
-        methodName = "chat",
-        parameterTypes = listOf("java.lang.Object", "java.lang.String"),
-        parameterNames = listOf("request", "handler"),
-        httpMethod = null,
-        requestPath = null,
-        argumentMode = DebugCallArgumentMode.LABEL,
-        labelArguments = listOf(
-            DebugLabelInput(0, DebugLabelMode.JAVA, "class Arg$id { }"),
-            DebugLabelInput(1, DebugLabelMode.SIMPLE, "handler-$id")
-        ),
-        argumentsText = "request (java.lang.Object) [JAVA]\nhandler (java.lang.String) [SIMPLE]",
-        scriptSource = null,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = "",
-        truncated = false
-    )
+    private fun labelRecord(id: Long): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload(
+            argumentsText = "request (java.lang.Object) [JAVA]\nhandler (java.lang.String) [SIMPLE]",
+            labelArguments = listOf(
+                DebugLabelInput(0, DebugLabelMode.JAVA, "class Arg$id { }"),
+                DebugLabelInput(1, DebugLabelMode.SIMPLE, "handler-$id")
+            )
+        )
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = "module-a",
+            className = "demo.Api",
+            methodName = "chat",
+            parameterTypes = listOf("java.lang.Object", "java.lang.String"),
+            parameterNames = listOf("request", "handler"),
+            httpMethod = null,
+            requestPath = null,
+            argumentMode = DebugCallArgumentMode.LABEL,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
 
     private fun disposePanel() {
         ApplicationManager.getApplication().invokeAndWait {
@@ -402,25 +409,38 @@ class DebugCallHistoryPanelCompareTest : BasePlatformTestCase() {
         argumentsText: String = "id=$id",
         scriptSource: String? = null,
         resultText: String = ""
-    ): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = "module-a",
-        className = className,
-        methodName = methodName,
-        parameterTypes = emptyList(),
-        httpMethod = null,
-        requestPath = null,
-        // 参数取值必须各不相同：服务按「方法 + 参数 + 脚本」去重，相同输入只保留最新一条
-        formValues = mapOf("id" to id.toString()),
-        argumentsText = argumentsText,
-        scriptSource = scriptSource,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = resultText,
-        truncated = false
-    )
+    ): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload(
+            argumentsText = argumentsText,
+            scriptSource = scriptSource,
+            resultText = resultText,
+            // 参数取值必须各不相同：服务按「方法 + 参数 + 脚本」去重，相同输入只保留最新一条
+            formValues = mapOf("id" to id.toString())
+        )
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = "module-a",
+            className = className,
+            methodName = methodName,
+            parameterTypes = emptyList(),
+            httpMethod = null,
+            requestPath = null,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    private fun DebugCallHistoryService.recordPair(result: DebugCallRecordFactory.Result) {
+        record(result.record, result.payload)
+    }
 }

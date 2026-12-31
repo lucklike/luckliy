@@ -108,8 +108,8 @@ class DebugCallHistoryPanelRowStyleTest : BasePlatformTestCase() {
     private fun prepareRecords() {
         val service = DebugCallHistoryService.getInstance(project)
         service.clear()
-        service.record(record(1))
-        service.record(record(2))
+        service.recordPair(record(1))
+        service.recordPair(record(2))
     }
 
     private fun disposePanel() {
@@ -120,23 +120,33 @@ class DebugCallHistoryPanelRowStyleTest : BasePlatformTestCase() {
         }
     }
 
-    private fun record(id: Long): DebugCallRecord = DebugCallRecord(
-        id = id,
-        timestampMillis = id,
-        moduleName = "module-a",
-        className = "demo.Api",
-        methodName = "call$id",
-        parameterTypes = emptyList(),
-        httpMethod = null,
-        requestPath = null,
-        argumentsText = "",
-        scriptSource = null,
-        success = true,
-        status = "SUCCESS",
-        elapsedMs = 1,
-        returnType = null,
-        resultKind = null,
-        resultText = "",
-        truncated = false
-    )
+    private fun record(id: Long): DebugCallRecordFactory.Result {
+        val payload = DebugCallPayload()
+        val record = DebugCallRecord(
+            id = id,
+            timestampMillis = id,
+            moduleName = "module-a",
+            className = "demo.Api",
+            methodName = "call$id",
+            parameterTypes = emptyList(),
+            httpMethod = null,
+            requestPath = null,
+            success = true,
+            status = "SUCCESS",
+            elapsedMs = 1,
+            returnType = null,
+            resultKind = null,
+            truncated = false,
+            payloadFile = "",
+            argumentFingerprint = payload.argumentFingerprint(),
+            scriptFingerprint = payload.scriptFingerprint(),
+            resultSizeChars = payload.resultText.length
+        )
+        return DebugCallRecordFactory.Result(record, payload)
+    }
+
+    /** 一次传入工厂产出的 record + payload 两元组。 */
+    private fun DebugCallHistoryService.recordPair(result: DebugCallRecordFactory.Result) {
+        record(result.record, result.payload)
+    }
 }

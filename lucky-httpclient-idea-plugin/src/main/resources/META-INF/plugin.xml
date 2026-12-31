@@ -1,12 +1,12 @@
 <idea-plugin>
     <id>com.luckyframework.idea.httpclient</id>
-    <name>Lucky HttpClient</name>
+    <name>Lucky</name>
     <vendor>luckyframework</vendor>
     <description><![CDATA[
-        Lucky HttpClient 是面向 Lucklike/lucky-httpclient 的 IntelliJ IDEA 插件：
+        Lucky 是面向 Lucklike 框架（lucky-httpclient 等组件）的 IntelliJ IDEA 插件：
         为 SpEL（Spring Expression Language）注解与配置提供语法高亮、上下文感知补全、
         符号跳转、悬停文档、静态检查与受控求值，为 @LuckyComponent 组件类显示可识别的
-        品牌图标。组件图标可在「Settings | Tools | Lucky HttpClient」中关闭，或指定
+        品牌图标，并支持 Lucky 组件与 Spring Bean 的调试。组件图标可在「Settings | Tools | Lucky」中关闭，或指定
         本地 SVG/PNG/JPG 文件。插件仅在依赖 lucky-httpclient 的模块中生效，不影响其他项目。
     ]]></description>
 
@@ -164,7 +164,7 @@
                 implementation="com.luckyframework.idea.debug.breakpoint.DebugCodePositionManagerFactory"/>
         <applicationConfigurable parentId="tools"
                                  id="lucky.httpclient.spel.settings"
-                                 displayName="Lucky HttpClient"
+                                 displayName="Lucky"
                                  instance="com.luckyframework.idea.spel.settings.LuckyHttpClientConfigurable"/>
         <postStartupActivity implementation="com.luckyframework.idea.spel.activation.LuckyHttpClientProjectActivity"/>
         <!-- 收藏成功等轻量操作结果提示：右下角气泡通知，不打断当前页面 -->
@@ -181,55 +181,55 @@
         <fileIconProvider implementation="com.luckyframework.idea.spel.component.LuckyComponentFileIconProvider"/>
         <localInspection shortName="UnresolvedSpelSymbol"
                          displayName="未解析的 SpEL 符号"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="WARNING"
                          implementationClass="com.luckyframework.idea.spel.inspection.UnresolvedSpelSymbolInspection"/>
         <localInspection shortName="SpelFunctionCall"
                          displayName="SpEL 函数调用参数"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelFunctionCallInspection"/>
         <localInspection shortName="SpelMemberAccess"
                          displayName="SpEL 成员访问"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelMemberAccessInspection"/>
         <localInspection shortName="SpelSelectionCondition"
                          displayName="SpEL 条件表达式类型"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelSelectionConditionInspection"/>
         <localInspection shortName="SpelUnresolvedType"
                          displayName="未解析的 SpEL 类型"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelUnresolvedTypeInspection"/>
         <localInspection shortName="SpelImportFormat"
                          displayName="SpEL 导入声明格式"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelImportFormatInspection"/>
         <localInspection shortName="SpelLifecycleMisuse"
                          displayName="SpEL 生命周期误用"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="WARNING"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelLifecycleMisuseInspection"/>
         <localInspection shortName="SpelInjectionType"
                          displayName="参数注入类型"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.spel.inspection.SpelInjectionTypeInspection"/>
         <localInspection shortName="AsyncExecutorPool"
                          displayName="未定义的备用线程池"
-                         groupName="Lucky HttpClient"
+                         groupName="Lucky"
                          enabledByDefault="true"
                          level="ERROR"
                          implementationClass="com.luckyframework.idea.async.AsyncExecutorPoolInspection"/>

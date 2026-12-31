@@ -2,6 +2,7 @@ package com.luckyframework.idea.navigator
 
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiAnnotationMemberValue
+import com.intellij.psi.PsiArrayInitializerMemberValue
 import com.intellij.psi.PsiField
 import com.intellij.psi.PsiLiteralExpression
 import com.intellij.psi.PsiModifierListOwner
@@ -166,7 +167,7 @@ object LuckyHttpAnnotations {
     }
 
     /** `RequestMethod.GET` 一类的枚举值取最后一段；`NON` 代表未设置。 */
-    private fun methodName(value: PsiAnnotationMemberValue?): String? {
+    internal fun methodName(value: PsiAnnotationMemberValue?): String? {
         if (value == null) {
             return null
         }
@@ -179,10 +180,20 @@ object LuckyHttpAnnotations {
             .takeIf { it.isNotEmpty() && it != "NON" }
     }
 
-    /** 使用处显式声明的属性值；未书写或为空返回 null。 */
-    private fun attributeSourceOf(annotation: PsiAnnotation, attribute: String): HttpValue? {
-        val value = annotation.findDeclaredAttributeValue(attribute) ?: return null
+    /**
+     * 使用处显式声明的属性值；未书写或为空返回 null，数组属性取第一个元素。
+     *
+     * 供 [LuckySpringEndpoints] 复用同一套字面量/常量解析，避免另写一份。
+     */
+    internal fun attributeSourceOf(annotation: PsiAnnotation, attribute: String): HttpValue? {
+        val value = declaredValueOf(annotation, attribute) ?: return null
         return valueOf(value)?.takeIf { it.text.isNotBlank() }
+    }
+
+    /** 注解上显式书写的属性；数组写法取第一个元素。 */
+    internal fun declaredValueOf(annotation: PsiAnnotation, attribute: String): PsiAnnotationMemberValue? {
+        val declared = annotation.findDeclaredAttributeValue(attribute) ?: return null
+        return (declared as? PsiArrayInitializerMemberValue)?.initializers?.firstOrNull() ?: declared
     }
 
     /** 字符串字面量或编译期常量；常量解析失败时回退初始化表达式。 */

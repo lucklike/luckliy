@@ -1,5 +1,7 @@
 package com.luckyframework.idea.debug.history
 
+import com.google.gson.GsonBuilder
+import com.google.gson.JsonParser
 import com.intellij.icons.AllIcons
 import com.intellij.ide.highlighter.JavaFileType
 import com.intellij.json.JsonFileType
@@ -11,6 +13,7 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.PlainTextFileType
@@ -26,6 +29,8 @@ import com.intellij.ui.EditorTextField
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.AsyncProcessIcon
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import com.luckyframework.idea.debug.DebugRenderLimits
@@ -43,15 +48,20 @@ import com.luckyframework.idea.debug.ui.runInWriteSafeContext
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Color
+import java.awt.Component
 import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
+import java.awt.GridBagLayout
 import java.awt.Point
+import java.awt.Rectangle
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ItemEvent
 import java.io.File
 import java.util.Locale
+import javax.swing.Box
+import javax.swing.BoxLayout
 import javax.swing.DefaultComboBoxModel
 import javax.swing.Icon
 import javax.swing.JButton
@@ -76,6 +86,9 @@ internal class DebugCallHistoryDetailPanel(
     private val project: Project,
     private val onOpenRecord: (DebugCallRecord) -> Unit
 ) {
+
+    /** 历史服务：打开详情时从这里按需拉回 payload（参数/脚本/结果均外置）。 */
+    private val historyService: DebugCallHistoryService = DebugCallHistoryService.getInstance(project)
 
     private val cards = JPanel(CardLayout())
 
@@ -153,9 +166,56 @@ internal class DebugCallHistoryDetailPanel(
 
     private var currentRecord: DebugCallRecord? = null
 
+    /** 面板是否已销毁；后台读盘回调据此放弃渲染，避免触碰失效编辑器。 */
+    private var disposed = false
+
+    /** 打开大记录后台读盘时，盖在正文区上方的加载遮罩（头部保持即时可见）。 */
+    private val bodyLoadingIcon = AsyncProcessIcon("Loading call detail").apply {
+        alignmentX = Component.CENTER_ALIGNMENT
+    }
+
+    /** 加载遮罩：不透明底色与正文一致，中央是平台转圈图标与提示。 */
+    private val bodyLoadingOverlay = JPanel(GridBagLayout()).apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+        isVisible = false
+        add(
+            JPanel().apply {
+                isOpaque = false
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                add(bodyLoadingIcon)
+                add(Box.createVerticalStrut(JBUI.scale(10)))
+                add(
+                    JBLabel("Loading…").apply {
+                        foreground = UIUtil.getLabelDisabledForeground()
+                        alignmentX = Component.CENTER_ALIGNMENT
+                    }
+                )
+            }
+        )
+    }
+
+    /** 正文叠层宿主：铺满 tabs 与加载遮罩，遮罩恒在最上层，读盘时盖住空白正文。 */
+    private val bodyHost = object : JPanel() {
+        override fun doLayout() {
+            val bounds = Rectangle(0, 0, width, height)
+            tabs.bounds = bounds
+            bodyLoadingOverlay.bounds = bounds
+        }
+
+        override fun getPreferredSize(): Dimension = tabs.preferredSize
+    }.apply {
+        isOpaque = true
+        background = JBColor.PanelBackground
+        layout = null
+        add(tabs)
+        add(bodyLoadingOverlay)
+        setComponentZOrder(bodyLoadingOverlay, 0)
+    }
+
     private val detailCard = JPanel(BorderLayout()).apply {
         add(headerArea, BorderLayout.NORTH)
-        add(tabs, BorderLayout.CENTER)
+        add(bodyHost, BorderLayout.CENTER)
     }
 
     val component: JComponent = cards.apply {
@@ -178,28 +238,90 @@ internal class DebugCallHistoryDetailPanel(
         if (record == null) {
             resultShowsBundle = false
             bundleSection.clear()
+            hideBodyLoading()
             (cards.layout as CardLayout).show(cards, EMPTY_CARD)
             return
         }
+        // 头部只依赖元数据，先立即渲染，避免正文读盘期间整块空白
         header.text = DebugCallHistoryDetailRenderer.headerHtml(record)
         header.caretPosition = 0
         headerScroll.viewport.viewPosition = Point(0, 0)
+        (cards.layout as CardLayout).show(cards, DETAIL_CARD)
+        val cached = historyService.peekCachedPayload(record)
+        if (cached != null || ApplicationManager.getApplication().isUnitTestMode) {
+            // 命中缓存，或单测（invokeAndWait 内 show 后立即断言正文）：同步渲染
+            hideBodyLoading()
+            renderBody(record, cached ?: historyService.loadPayload(record))
+            return
+        }
+        // 首次展示且正文可能上百 MB：payload 的 Files.readAllBytes + 解码放到后台线程，
+        // 读回后仅当用户仍停留在该记录才渲染，避免冻结 EDT
+        // 读盘期间用加载遮罩盖住正文（头部已即时渲染），避免正文空白或残留上一条
+        showBodyLoading()
+        val targetId = record.id
+        ApplicationManager.getApplication().executeOnPooledThread {
+            val payload = historyService.loadPayload(record)
+            ApplicationManager.getApplication().invokeLater {
+                // 面板已销毁/项目已关闭 → 编辑器已失效，不能再渲染；
+                // 用户已换选其它记录（id 单调递增不复用）→ 丢弃过期回调
+                if (disposed || project.isDisposed || currentRecord?.id != targetId) {
+                    return@invokeLater
+                }
+                hideBodyLoading()
+                renderBody(record, payload)
+            }
+        }
+    }
 
-        argumentsPage.show(record)
-        showResult(record)
+    /** 正文加载遮罩显隐：进入后台读盘时点亮转圈，上屏或失效时收起。 */
+    private fun showBodyLoading() {
+        if (!bodyLoadingOverlay.isVisible) {
+            bodyLoadingOverlay.isVisible = true
+            bodyLoadingIcon.resume()
+        }
+    }
 
-        val script = record.scriptSource?.takeIf { it.isNotBlank() }
+    private fun hideBodyLoading() {
+        if (bodyLoadingOverlay.isVisible) {
+            bodyLoadingOverlay.isVisible = false
+            bodyLoadingIcon.suspend()
+        }
+    }
+
+    /** 用已就绪的 payload 渲染 Args / Result / Script 正文；必须在 EDT 上调用。 */
+    private fun renderBody(record: DebugCallRecord, payload: DebugCallPayload) {
+        // 一次性拉回 payload，同屏内 Args/Result/Script 共用，服务内部有 LRU
+        argumentsPage.show(record, payload)
+        showResult(record, payload)
+
+        val script = payload.scriptSource?.takeIf { it.isNotBlank() }
         ensureScriptTab(script != null)
         if (script != null) {
             scriptSection.show(script, DebugTextFormat.JAVA)
         }
-        (cards.layout as CardLayout).show(cards, DETAIL_CARD)
         cards.revalidate()
         cards.repaint()
     }
 
     /** 主题切换后重新渲染头部 HTML（编辑器由平台自行跟随主题）。 */
     fun refreshTheme() = show(currentRecord)
+
+    /**
+     * 面板销毁：置位后后台读盘回调不再触碰已失效的编辑器。
+     *
+     * 由父面板 [DebugCallHistoryPanel.dispose] 在组件销毁时调用；本面板不是
+     * Disposable，靠此标志防止 executeOnPooledThread 的回调打到已释放组件。
+     */
+    fun dispose() {
+        disposed = true
+        bodyLoadingIcon.suspend()
+        bodyLoadingIcon.dispose()
+        // 各代码页的格式化动效同样显式释放，与 bodyLoadingIcon 对齐：
+        // 后台美化回调已靠 disposed 作废，这里停止残留的转圈定时器
+        argumentsPage.dispose()
+        resultSection.dispose()
+        scriptSection.dispose()
+    }
 
     private fun ensureScriptTab(present: Boolean) {
         val index = tabs.indexOfComponent(scriptSection.component)
@@ -211,12 +333,10 @@ internal class DebugCallHistoryDetailPanel(
         }
     }
 
-    private fun resultLanguage(record: DebugCallRecord): DebugTextFormat =
-        DebugTextFormatDetector.detect(record.resultKind.orEmpty(), record.resultText)
-
     /** 展示 Result 页：能还原出 bundle 清单时切换到条目视图，否则回退只读代码页。 */
-    private fun showResult(record: DebugCallRecord) {
-        val bundle = DebugCallHistoryBundle.parse(record)
+    private fun showResult(record: DebugCallRecord, payload: DebugCallPayload) {
+        val text = payload.resultText
+        val bundle = DebugCallHistoryBundle.parse(record, text)
         if (bundle != null) {
             bundleSection.show(record, bundle)
             resultShowsBundle = true
@@ -224,7 +344,10 @@ internal class DebugCallHistoryDetailPanel(
         } else {
             // 离开 bundle 视图时清空旧记录/条目/动作，避免切回旧记录时沿用过期选中项
             bundleSection.clear()
-            resultSection.show(record.resultText, resultLanguage(record))
+            resultSection.show(
+                text,
+                DebugTextFormatDetector.detect(record.resultKind.orEmpty(), text)
+            )
             resultShowsBundle = false
             (resultCards.layout as CardLayout).show(resultCards, RESULT_CODE_CARD)
         }
@@ -329,16 +452,16 @@ internal class DebugCallHistoryDetailPanel(
             cards.add(singleSection.component, SINGLE_CARD)
         }
 
-        fun show(record: DebugCallRecord) {
+        fun show(record: DebugCallRecord, payload: DebugCallPayload) {
             // 同一条记录重复展示（服务刷新、主题切换）时保留编辑器状态；
             // 头部 HTML 由外层面板另行重绘
             if (record.id == shownRecordId) {
                 return
             }
             shownRecordId = record.id
-            arguments = DebugCallHistoryArguments.labelArgumentsOf(record)
+            arguments = DebugCallHistoryArguments.labelArgumentsOf(record, payload)
             if (arguments.isEmpty()) {
-                showWholeArguments(record)
+                showWholeArguments(record, payload.argumentsText)
             } else {
                 showParameterArguments()
             }
@@ -348,6 +471,12 @@ internal class DebugCallHistoryDetailPanel(
 
         /** 当前显示在 Args 页上的编辑器；用于测试与文件类型查询。 */
         fun currentField(): EditorTextField? = currentSection()?.fieldForTest()
+
+        /** 释放本参数页所有代码页（整段 + 逐参数）的格式化动效。 */
+        fun dispose() {
+            singleSection.dispose()
+            parameterSections.values.forEach { it.dispose() }
+        }
 
         /** 当前显示在 Args 页上的代码页；无选中参数时为空。 */
         fun currentSection(): CodeSection? = when {
@@ -367,12 +496,12 @@ internal class DebugCallHistoryDetailPanel(
 
         fun typeHintText(): String? = typeHint.text.takeIf { typeHint.isVisible }
 
-        private fun showWholeArguments(record: DebugCallRecord) {
+        private fun showWholeArguments(record: DebugCallRecord, argumentsText: String) {
             header.isVisible = false
             parameterBar.removeAll()
             parameterTabs.clear()
             selectedIndex = null
-            singleSection.show(record.argumentsText, wholeArgumentsLanguage(record))
+            singleSection.show(argumentsText, wholeArgumentsLanguage(record, argumentsText))
             showCard(SINGLE_CARD)
         }
 
@@ -428,11 +557,11 @@ internal class DebugCallHistoryDetailPanel(
             cards.repaint()
         }
 
-        private fun wholeArgumentsLanguage(record: DebugCallRecord): DebugTextFormat =
+        private fun wholeArgumentsLanguage(record: DebugCallRecord, argumentsText: String): DebugTextFormat =
             when (record.argumentMode) {
                 DebugCallArgumentMode.JSON -> DebugTextFormat.JSON
                 // Label 但没有参数快照（极旧记录）时退回内容识别
-                else -> DebugTextFormatDetector.detect("", record.argumentsText)
+                else -> DebugTextFormatDetector.detect("", argumentsText)
             }
 
         /** 单个参数的编辑器语言由当时的传参方式决定。 */
@@ -495,6 +624,36 @@ internal class DebugCallHistoryDetailPanel(
         /** 是否使用虚拟 PSI 文档；超大正文退回普通文档，不再折叠/格式化。 */
         private var psiEnabled = true
 
+        /** 完整正文（未截断）：Copy 取全文，而非截断后的编辑器内容。 */
+        private var fullText: String = ""
+
+        /** 大正文后台美化期间的转圈图标与遮罩（盖住编辑器，避免用户以为无响应）。 */
+        private val formatIcon = AsyncProcessIcon("Formatting").apply {
+            alignmentX = Component.CENTER_ALIGNMENT
+        }
+        private val formatOverlay = JPanel(GridBagLayout()).apply {
+            isOpaque = true
+            background = JBColor.PanelBackground
+            isVisible = false
+            add(
+                JPanel().apply {
+                    isOpaque = false
+                    layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                    add(formatIcon)
+                    add(Box.createVerticalStrut(JBUI.scale(10)))
+                    add(
+                        JBLabel("Formatting…").apply {
+                            foreground = UIUtil.getLabelDisabledForeground()
+                            alignmentX = Component.CENTER_ALIGNMENT
+                        }
+                    )
+                }
+            )
+        }
+
+        /** 格式化代次：重新展示或再次格式化时作废进行中的后台美化回调。 */
+        private var formatGeneration = 0
+
         private val copyAction = object : AnAction(
             "Copy",
             "Copy the text to the clipboard",
@@ -505,7 +664,8 @@ internal class DebugCallHistoryDetailPanel(
             override fun actionPerformed(e: AnActionEvent) = copyText()
 
             override fun update(e: AnActionEvent) {
-                e.presentation.isEnabled = (field?.document?.textLength ?: 0) > 0
+                // 用 fullText 判断：截断预览时编辑器只有前缀，但完整正文仍可复制
+                e.presentation.isEnabled = fullText.isNotEmpty()
             }
         }
 
@@ -559,10 +719,19 @@ internal class DebugCallHistoryDetailPanel(
             (holder.layout as? BorderLayout)?.getLayoutComponent(BorderLayout.EAST) === toolbar.component
 
         fun show(text: String, language: DebugTextFormat) {
-            // 正文大小决定渲染载体：超过阈值时退回普通文档，不构建 PSI
-            val psiEnabled = text.length <= DebugRenderLimits.MAX_RENDERED_CHARS
-            if (field == null || this.language != language || this.psiEnabled != psiEnabled) {
-                rebuild(language, psiEnabled)
+            // 重新展示：作废进行中的后台美化，收起可能残留的格式化遮罩
+            formatGeneration++
+            hideFormatOverlay()
+            // 记住完整正文供 Copy 使用；截断预览只影响编辑器装载的内容
+            fullText = text
+            val oversized = DebugCallHistoryRenderGuard.isOversized(text)
+            // 超大正文只装载有界前缀：避免在 EDT 上把最多 100MB 一次性 setText 冻结界面
+            val display = if (oversized) DebugCallHistoryRenderGuard.preview(text) else text
+            // 截断预览强制纯文本、不建 PSI：半截结构化正文的高亮/折叠/格式化只会误导
+            val renderLanguage = if (oversized) DebugTextFormat.TEXT else language
+            val psiEnabled = !oversized && display.length <= DebugRenderLimits.MAX_RENDERED_CHARS
+            if (field == null || this.language != renderLanguage || this.psiEnabled != psiEnabled) {
+                rebuild(renderLanguage, psiEnabled)
             }
             val current = field ?: return
             // 主题切换（LafManagerListener）、服务通知等非用户活动路径也会走到这里，
@@ -570,8 +739,10 @@ internal class DebugCallHistoryDetailPanel(
             runInWriteSafeContext {
                 val editor = current.getEditor(false)
                 if (editor?.isDisposed == true) return@runInWriteSafeContext
-                current.text = text
-                editor?.let { DebugResultEditorFolding.install(it, project, language) }
+                current.text = display
+                if (!oversized) {
+                    editor?.let { DebugResultEditorFolding.install(it, project, renderLanguage) }
+                }
                 toolbar.updateActionsAsync()
             }
         }
@@ -582,7 +753,7 @@ internal class DebugCallHistoryDetailPanel(
                 toolbar.updateActionsAsync()
             }
             holder.removeAll()
-            holder.add(created, BorderLayout.CENTER)
+            holder.add(wrapWithOverlay(created), BorderLayout.CENTER)
             holder.add(toolbar.component, BorderLayout.EAST)
             holder.revalidate()
             holder.repaint()
@@ -592,8 +763,28 @@ internal class DebugCallHistoryDetailPanel(
             toolbar.updateActionsAsync()
         }
 
+        /** 把编辑器与格式化遮罩叠成一层：遮罩恒在最上层，格式化时盖住编辑器。 */
+        private fun wrapWithOverlay(editorField: JComponent): JComponent =
+            object : JPanel() {
+                override fun doLayout() {
+                    val bounds = Rectangle(0, 0, width, height)
+                    editorField.bounds = bounds
+                    formatOverlay.bounds = bounds
+                }
+
+                override fun getPreferredSize(): Dimension = editorField.preferredSize
+            }.apply {
+                isOpaque = true
+                background = JBColor.PanelBackground
+                layout = null
+                add(editorField)
+                add(formatOverlay)
+                setComponentZOrder(formatOverlay, 0)
+            }
+
         private fun copyText() {
-            val text = field?.text.orEmpty()
+            // 取完整正文而非编辑器内容：截断预览时编辑器只有有界前缀
+            val text = fullText
             if (text.isEmpty()) {
                 return
             }
@@ -609,6 +800,49 @@ internal class DebugCallHistoryDetailPanel(
             if (document.textLength == 0) {
                 return
             }
+            // 大 JSON 的生产格式化：Gson 纯文本美化是纯计算，放后台线程跑，
+            // 期间转圈遮罩持续播放且不冻 EDT；小正文与其它语言仍走平台格式化器。
+            // 单测保持同步（invokeAndWait 后断言正文），不后台、不叠遮罩。
+            val text = document.text
+            if (!ApplicationManager.getApplication().isUnitTestMode &&
+                currentLanguage == DebugTextFormat.JSON &&
+                text.length > SYNC_FORMAT_CHARS
+            ) {
+                formatJsonInBackground(current, text)
+                return
+            }
+            formatWithPlatform(editor, document)
+        }
+
+        /** 大 JSON 后台纯文本美化：解析/序列化在后台，回 EDT 写正文并重建折叠。 */
+        private fun formatJsonInBackground(current: EditorTextField, source: String) {
+            showFormatOverlay()
+            val generation = ++formatGeneration
+            AppExecutorUtil.getAppExecutorService().execute {
+                val pretty = runCatching {
+                    PRETTY_JSON.toJson(JsonParser.parseString(source))
+                }.getOrNull()
+                runInWriteSafeContext {
+                    // 期间换选/切页/再次格式化会推进 generation，作废过期回调
+                    if (disposed || generation != formatGeneration) {
+                        hideFormatOverlay()
+                        return@runInWriteSafeContext
+                    }
+                    hideFormatOverlay()
+                    if (pretty != null && pretty != source && current == field) {
+                        current.text = pretty
+                        current.getEditor(false)?.let {
+                            DebugResultEditorFolding.install(it, project, DebugTextFormat.JSON)
+                        }
+                    }
+                    toolbar.updateActionsAsync()
+                }
+            }
+        }
+
+        /** 平台格式化器重排正文（小正文与其它语言）；与调试页一致地静默降级。 */
+        private fun formatWithPlatform(editor: Editor, document: Document) {
+            val currentLanguage = language ?: return
             val psiManager = PsiDocumentManager.getInstance(project)
             val psiFile = ApplicationManager.getApplication().runReadAction(
                 Computable { psiManager.getPsiFile(document) }
@@ -629,6 +863,26 @@ internal class DebugCallHistoryDetailPanel(
                 DebugResultEditorFolding.install(editor, project, currentLanguage)
             }
             toolbar.updateActionsAsync()
+        }
+
+        private fun showFormatOverlay() {
+            if (!formatOverlay.isVisible) {
+                formatOverlay.isVisible = true
+                formatIcon.resume()
+            }
+        }
+
+        private fun hideFormatOverlay() {
+            if (formatOverlay.isVisible) {
+                formatOverlay.isVisible = false
+                formatIcon.suspend()
+            }
+        }
+
+        /** 面板销毁时显式停止并释放格式化动效，与 bodyLoadingIcon 对齐。 */
+        fun dispose() {
+            formatIcon.suspend()
+            formatIcon.dispose()
         }
 
         /** 只有结构化格式且文档能对应到 PsiFile 时才能格式化。 */
@@ -714,7 +968,8 @@ internal class DebugCallHistoryDetailPanel(
             override fun actionPerformed(e: AnActionEvent) = copyText()
 
             override fun update(e: AnActionEvent) {
-                e.presentation.isEnabled = record?.resultText?.isNotEmpty() == true
+                // 用 resultSizeChars 判断是否有内容，避免每次 update 都触发文件读取
+                e.presentation.isEnabled = (record?.resultSizeChars ?: 0) > 0
             }
         }
 
@@ -1002,7 +1257,8 @@ internal class DebugCallHistoryDetailPanel(
         }
 
         private fun copyText() {
-            val text = record?.resultText.orEmpty()
+            val rec = record ?: return
+            val text = historyService.loadPayload(rec).resultText
             if (text.isEmpty()) {
                 return
             }
@@ -1177,6 +1433,12 @@ internal class DebugCallHistoryDetailPanel(
     }
 
     private companion object {
+        /** 生产环境超过该字符数的 JSON 走后台纯文本美化（与调试页一致），避免平台格式化冻 EDT。 */
+        private const val SYNC_FORMAT_CHARS = 20_000
+
+        /** 纯文本 JSON 美化器：不建 PSI、不触发平台格式化。 */
+        private val PRETTY_JSON = GsonBuilder().setPrettyPrinting().create()
+
         private const val EMPTY_CARD = "empty"
         private const val DETAIL_CARD = "detail"
         /** 非 Label 模式整段编辑器在 Args 卡片中的名字。 */

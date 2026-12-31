@@ -175,7 +175,8 @@ import kotlin.math.abs
  * 顶部是两行头部：第一行标题行（左侧当前类名，右侧收起按钮），第二行是
  * 方法展示输入条——编辑器底色 + 中性 1px 描边（不做选中态填充），圆角与
  * Result/Logs 标签页一致（[SelectedTabStyle.arc]）；最左端是候选方法三角与
- * 组件/方法图标，中间展示当前维度内容，右端依次是执行与更多，签名等细节
+ * 方法图标（优先取其他插件画在方法行 gutter 上的 Spring / Mybatis 标记），
+ * 中间展示当前维度内容，右端依次是执行与更多，签名等细节
  * 放在 tooltip。
  * 展示维度（由“更多”菜单切换、随设置持久化）：默认方法维度为方法图标 +
  * 全限定方法路径，URL 维度为 HTTP 方法徽标 + 完整地址。
@@ -191,7 +192,14 @@ class DebugNavigatorPanel(
     /** 会话恢复的布局快照（已开页 + 分屏树）；常规打开为 null。 */
     private val restoredLayout: DebugSessionStore.PersistedDebugTab? = null,
     /** 分屏布局变化回调；导航层据此去抖持久化会话。 */
-    private val onLayoutChanged: (() -> Unit)? = null
+    private val onLayoutChanged: (() -> Unit)? = null,
+    /**
+     * 方法行在编辑器 gutter 上的 Spring / Mybatis 标记图标。
+     *
+     * 导航层在 read action 里采集（见 LuckyGutterIcons），这里只在 EDT 取用；
+     * 为 null 时地址栏保持原有回退。
+     */
+    private val methodGutterIcon: Icon? = null
 ) : Disposable {
 
     /** 标签页标题：只展示方法名，类名与完整签名放在 tooltip。 */
@@ -292,7 +300,8 @@ class DebugNavigatorPanel(
 
     /**
      * 请求方法徽标：URL 维度按请求方法着色并放大到与行内按钮同高；
-     * 方法维度换成绿色组件图标（原尺寸 16px 同样与按钮同高，切换不跳行高）。
+     * 方法维度优先用方法行的 Spring / Mybatis gutter 标记图标（与导航树、
+     * 调试标签同一口径），没有时回退绿色组件图标。
      */
     private val methodIcon = JBLabel().apply {
         toolTipText = target.displayName
@@ -1845,7 +1854,8 @@ class DebugNavigatorPanel(
         project,
         moduleProvider = { module },
         targetProvider = { target },
-        onCancelInvoke = { cancelInvoke() }
+        onCancelInvoke = { cancelInvoke() },
+        onStopContainer = { stopContainerStartup() }
     )
 
     /** Result 页：只读结果视图；容器未启动时由执行按钮自动启动，不再单独提示。 */
@@ -3454,6 +3464,9 @@ class DebugNavigatorPanel(
 
     /** 头部当前是否使用 HTTP 方法徽标；方法维度为 false。 */
     internal fun headerUsesHttpMethodIconForTest(): Boolean = headerShowsHttpMethodIcon
+
+    /** 头部左侧当前显示的图标。 */
+    internal fun headerIconForTest(): Icon? = methodIcon.icon
 
     internal fun switchHeaderMethodPathForTest(methodPath: Boolean) = setHeaderShowsMethodPath(methodPath)
 
@@ -5735,7 +5748,11 @@ class DebugNavigatorPanel(
         openResultPage(DebugResultTabs.RESULT)
         // 执行期间清空上一次结果并展示加载动画，结果回来后覆盖；
         // 加载卡片带 Cancel 按钮，长耗时调用不用一直干等
-        resultView.showLoading("Invoking method…", target.displayName, cancellable = true)
+        resultView.showLoading(
+            "Invoking method…",
+            target.displayName,
+            cancel = LoadingCancel.CANCEL_INVOKE
+        )
         AppExecutorUtil.getAppExecutorService().execute {
             try {
                 val outcome = executor.invoke(
@@ -5808,6 +5825,20 @@ class DebugNavigatorPanel(
         service.statuses().firstOrNull { it.moduleName == target.moduleName }?.state
 
     /**
+     * 用户在 Result 页点击“停止”：终止正在进行的容器启动/重启。
+     *
+     * service.stop 末尾要等待 start() 释放 holder 锁，可能阻塞到编译/启动收尾，
+     * 因此放到后台线程执行，不冻结 EDT（与导航树电源按钮的停止入口一致）。
+     * 停止后正在阻塞的 service.start 返回 Stopped，由 startContainer 回调撤掉加载卡片。
+     */
+    private fun stopContainerStartup() {
+        val current = module ?: return
+        AppExecutorUtil.getAppExecutorService().execute {
+            runCatching { service.stop(current) }
+        }
+    }
+
+    /**
      * 容器未就绪时点击执行：先启动容器，启动成功后直接运行当前方法。
      */
     private fun startContainerAndRun(current: Module) {
@@ -5852,16 +5883,16 @@ class DebugNavigatorPanel(
         val webContextPath = webConfig?.contextPath ?: ""
         openResultPage(DebugResultTabs.RESULT)
         setBusy(true, message)
-        resultView.showLoading(message, current.name)
+        resultView.showLoading(message, current.name, cancel = LoadingCancel.STOP_CONTAINER)
         AppExecutorUtil.getAppExecutorService().execute {
             // 用户感知的“启动容器”包含停旧容器、编译与 Spring 启动，整段计时
             val startedNs = System.nanoTime()
             val result = try {
                 service.start(
                     current,
-                    programArgs = DebugContainerService.programArgsFor(
+                    programArgs = DebugContainerService.webProgramArgs(
                         enabled = webEnabled,
-                        port = webPort,
+                        configuredPort = webPort,
                         contextPath = webContextPath
                     ),
                     extraJvmArgs = store.parseJvmArgs(webConfig),
@@ -5875,12 +5906,18 @@ class DebugNavigatorPanel(
                 setBusy(false, "")
                 refreshSnapshot()
                 openResultPage(DebugResultTabs.RESULT)
-                if (result is DebugContainerService.StartResult.Ready) {
-                    // 启动成功后直接运行当前方法；启动耗时随这次调用写入历史
-                    pendingStartupMs = startupMs
-                    execute()
-                } else {
-                    resultView.showMessage(describeStartFailure(result))
+                when {
+                    result is DebugContainerService.StartResult.Ready -> {
+                        // 启动成功后直接运行当前方法；启动耗时随这次调用写入历史
+                        pendingStartupMs = startupMs
+                        execute()
+                    }
+                    // 用户在启动过程中主动停止：容器已回到停止态，不弹“启动失败”，
+                    // 但必须用中性提示撤掉 showLoading 起的“启动中”转圈，否则 Result 页一直空转
+                    result == DebugContainerService.StartResult.Stopped ->
+                        resultView.showMessage("Container stopped.")
+
+                    else -> resultView.showMessage(describeStartFailure(result))
                 }
             }
         }
@@ -5888,6 +5925,8 @@ class DebugNavigatorPanel(
 
     private fun describeStartFailure(result: DebugContainerService.StartResult): String = when (result) {
         is DebugContainerService.StartResult.Ready -> ""
+
+        DebugContainerService.StartResult.Stopped -> ""
 
         is DebugContainerService.StartResult.Failed ->
             buildString {
@@ -5935,18 +5974,17 @@ class DebugNavigatorPanel(
         if (disposed) {
             return
         }
-        historyService.record(
-            DebugCallRecordFactory.create(
-                target = target,
-                formValues = formValues,
-                jsonArguments = jsonArguments,
-                labelArguments = labelArguments,
-                scriptSource = scriptSource,
-                outcome = outcome,
-                id = historyService.newRecordId(),
-                startupMs = startupMs
-            )
+        val historyResult = DebugCallRecordFactory.create(
+            target = target,
+            formValues = formValues,
+            jsonArguments = jsonArguments,
+            labelArguments = labelArguments,
+            scriptSource = scriptSource,
+            outcome = outcome,
+            id = historyService.newRecordId(),
+            startupMs = startupMs
         )
+        historyService.record(historyResult.record, historyResult.payload)
     }
 
     /**
@@ -6051,20 +6089,21 @@ class DebugNavigatorPanel(
             argumentMode = mode
             switchArgumentMode()
         }
+        val payload = historyService.loadPayload(record)
         when (record.argumentMode) {
             DebugCallArgumentMode.FORM -> target.parameters.forEach { parameter ->
-                record.formValues[parameter.name]?.let { value ->
+                payload.formValues[parameter.name]?.let { value ->
                     writeParameter(parameter, value)
                 }
             }
 
-            DebugCallArgumentMode.JSON -> record.jsonArguments?.let { jsonActions.setText(it) }
+            DebugCallArgumentMode.JSON -> payload.jsonArguments?.let { jsonActions.setText(it) }
 
-            DebugCallArgumentMode.LABEL -> record.labelArguments.forEach { input ->
+            DebugCallArgumentMode.LABEL -> payload.labelArguments.forEach { input ->
                 labelPages[input.index]?.applyHistoryInput(input.mode, input.text)
             }
         }
-        record.scriptSource?.takeIf { it.isNotBlank() }?.let(::applyHistoryScript)
+        payload.scriptSource?.takeIf { it.isNotBlank() }?.let(::applyHistoryScript)
     }
 
     /** 历史回填脚本：编辑器已创建时直接覆盖，否则写入项目存储供下次创建时读取。 */
@@ -6201,9 +6240,10 @@ class DebugNavigatorPanel(
      * 按当前展示维度刷新头部：
      *
      * - URL 维度：HTTP 方法徽标 + baseUrl/path 两段着色的完整地址；
-     * - 方法维度：组件图标 + 全限定方法路径（className.methodName(简单类型)）。
+     * - 方法维度：gutter 标记图标（没有时绿色组件图标）+ 全限定方法路径
+     *   （className.methodName(简单类型)）。
      *
-     * 两种维度的图标高度都接近行内按钮尺寸，切换时头部行高不跳动。
+     * 图标行高由右侧按钮撑开，HTTP 徽标、gutter 标记与组件图标之间切换不会跳行高。
      */
     private fun applyHeaderDimension() {
         val methodPath = settings.isDebugHeaderShowsMethodPath
@@ -6211,6 +6251,7 @@ class DebugNavigatorPanel(
         headerShowsHttpMethodIcon = httpIcon != null
         methodIcon.icon = httpIcon
             ?.let { IconUtil.scale(it, null, METHOD_BADGE_SCALE) }
+            ?: methodGutterIcon
             ?: LuckyIcons.Component
         if (methodPath) {
             urlLabel.baseText = ""

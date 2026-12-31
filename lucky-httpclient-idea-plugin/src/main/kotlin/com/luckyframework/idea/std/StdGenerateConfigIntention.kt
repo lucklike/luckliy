@@ -20,7 +20,7 @@ class StdGenerateConfigIntention : IntentionAction, LowPriorityAction {
 
     override fun getText(): String = "生成 StdHttpClient 配置"
 
-    override fun getFamilyName(): String = "Lucky HttpClient"
+    override fun getFamilyName(): String = "Lucky"
 
     override fun startInWriteAction(): Boolean = false
 

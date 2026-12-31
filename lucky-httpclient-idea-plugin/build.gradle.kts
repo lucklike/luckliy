@@ -146,7 +146,7 @@ intellijPlatform {
 
     pluginConfiguration {
         id = "com.luckyframework.idea.httpclient"
-        name = "Lucky HttpClient"
+        name = "Lucky"
         version = "0.1.0"
         ideaVersion {
             sinceBuild = "241"
