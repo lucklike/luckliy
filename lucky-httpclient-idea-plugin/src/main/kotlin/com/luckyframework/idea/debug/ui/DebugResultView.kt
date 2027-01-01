@@ -135,6 +135,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -268,25 +269,30 @@ internal class DebugResultView(
     private val disposable = Disposer.newDisposable("lucky.debug.result")
 
     /**
-     * 结果 JSON 背后的虚拟 PSI 文件。
+     * 各结果格式背后的虚拟 PSI 文件。
      *
-     * 折叠区域由 JSON folding builder 基于 PSI 构建；纯 document 没有 PsiFile，
-     * 编辑器只会高亮、不会出现折叠箭头。面板在 EDT 上构建，PSI 创建统一放进读操作。
+     * 折叠区域与字段文档都要基于 PSI 构建；纯 document 没有 PsiFile，
+     * 编辑器只会高亮、不会出现折叠箭头。虚拟文件创建涉及语言替换与 VFS 查询，
+     * 不能在 EDT 构造期同步执行：编辑器先挂普通文档展示正文，结果展示时再按需
+     * 在后台准备 PSI，就绪后热切换文档并重建折叠/注释（见 [ensureResultPsiReady]）。
+     * 测试环境保留同步准备，让折叠/文档断言可立即使用。
      */
-    private val jsonPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
-        Computable {
-            PsiFileFactory.getInstance(project)
-                .createFileFromText(
-                    JSON_FILE_NAME,
-                    JsonFileType.INSTANCE,
-                    "",
-                    System.currentTimeMillis(),
-                    // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
-                    // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
-                    true
-                )
-        }
-    )
+    @Volatile
+    private var jsonPsiFile: PsiFile? = null
+    @Volatile
+    private var xmlPsiFile: PsiFile? = null
+    @Volatile
+    private var htmlPsiFile: PsiFile? = null
+    @Volatile
+    private var yamlPsiFile: PsiFile? = null
+    @Volatile
+    private var propertiesPsiFile: PsiFile? = null
+    @Volatile
+    private var javaPsiFile: PsiFile? = null
+    @Volatile
+    private var sqlPsiFile: PsiFile? = null
+    @Volatile
+    private var markdownPsiFile: PsiFile? = null
 
     private val jsonFoldingBuilder = JsonFoldingBuilder()
 
@@ -350,141 +356,131 @@ internal class DebugResultView(
         }
     }
 
+    /** 正在后台或已排队准备 PSI 的语言集合，避免重复提交。 */
+    private val preparingResultPsi: MutableSet<ResultLanguage> =
+        Collections.synchronizedSet(HashSet())
+
+    /** 编辑器先用普通文档承接正文，PSI 就绪后再热切换。 */
+    private fun emptyResultDocument(): Document = EditorFactory.getInstance().createDocument("")
+
+    /** 各语言虚拟 PSI 的文件名与文件类型；TEXT 没有虚拟文件。 */
+    private fun resultPsiSpec(language: ResultLanguage): Pair<String, FileType>? = when (language) {
+        ResultLanguage.JSON -> JSON_FILE_NAME to JsonFileType.INSTANCE
+        ResultLanguage.XML -> XML_FILE_NAME to xmlFileType
+        ResultLanguage.HTML -> HTML_FILE_NAME to htmlFileType
+        ResultLanguage.YAML -> YAML_FILE_NAME to yamlFileType
+        ResultLanguage.PROPERTIES -> PROPERTIES_FILE_NAME to propertiesFileType
+        ResultLanguage.JAVA -> JAVA_FILE_NAME to JavaFileType.INSTANCE
+        ResultLanguage.SQL -> SQL_FILE_NAME to sqlFileType
+        ResultLanguage.MARKDOWN -> MARKDOWN_FILE_NAME to markdownFileType
+        ResultLanguage.TEXT -> null
+    }
+
     /**
-     * XML 结果背后的虚拟 PSI 文件：平台折叠 builder 只能基于 PSI 计算折叠区。
-     * 与 JSON 一样显式开启事件系统，否则 2026.3 中取不到 virtualFile。
-     */
-    private val xmlPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
-        Computable {
-            PsiFileFactory.getInstance(project).createFileFromText(
-                XML_FILE_NAME, xmlFileType, "", System.currentTimeMillis(), true
-            )
-        }
-    )
-    /**
-     * HTML 结果背后的虚拟 PSI 文件：改到后台线程创建，不在面板构造期同步建。
+     * 按需准备结果虚拟 PSI，就绪后热切换到对应编辑器。
      *
-     * 创建 HTML PSI 会触发平台的语言替换（WebFrameworkHtmlLanguageSubstitutor →
-     * PolyContext），后者要沿虚拟文件所在目录向上查找 angular.json / package.json
-     * 等上下文文件，属于 VFS 慢操作；在 EDT 上同步执行会冻结 UI
-     * （SlowOperations 报 slow operation may freeze UI）。
-     * 因此延后到后台创建，编辑器先挂普通文档，就绪后再热切换成 PSI 文档。
-     */
-    @Volatile
-    private var htmlPsiFile: PsiFile? = null
-
-    /** HTML PSI 是否已在后台排队创建，避免重复提交。 */
-    @Volatile
-    private var htmlPsiPreparing = false
-    private val yamlPsiFile: PsiFile = createResultPsiFile(YAML_FILE_NAME, yamlFileType)
-    private val propertiesPsiFile: PsiFile =
-        createResultPsiFile(PROPERTIES_FILE_NAME, propertiesFileType)
-    private val javaPsiFile: PsiFile = createResultPsiFile(JAVA_FILE_NAME, JavaFileType.INSTANCE)
-    private val sqlPsiFile: PsiFile = createResultPsiFile(SQL_FILE_NAME, sqlFileType)
-    private val markdownPsiFile: PsiFile = createResultPsiFile(MARKDOWN_FILE_NAME, markdownFileType)
-
-    /** 结果编辑器用的虚拟 PSI 文件；事件系统开启后才能提交文档与构建折叠区。 */
-    private fun createResultPsiFile(name: String, fileType: FileType): PsiFile =
-        ApplicationManager.getApplication().runReadAction(
-            Computable {
-                PsiFileFactory.getInstance(project).createFileFromText(
-                    name, fileType, "", System.currentTimeMillis(), true
-                )
-            }
-        )
-
-    /**
-     * 后台准备 HTML 虚拟 PSI，就绪后热切换到 HTML 编辑器。
-     *
-     * 创建 HTML PSI 会触发语言替换并扫描 VFS 找 Web 框架上下文文件（慢操作），
-     * 只能放在后台读操作里做；完成后在 EDT 上把编辑器从普通文档换成 PSI 文档，
-     * 正文随之迁移，折叠与格式化重新生效。
+     * 创建虚拟 PSI 会触发语言替换（如 HTML 的 Web 框架上下文扫描）与 VFS 查询，
+     * 属于慢操作，只能放到后台读操作里执行；完成后在 EDT 上把编辑器从普通文档
+     * 换成 PSI 文档，正文随之迁移，折叠、注释与格式化重新生效。
      * 测试环境没有 UI 冻结风险，保留同步创建，让折叠/格式化断言可立即使用。
      */
-    private fun ensureHtmlPsiReady() {
-        if (htmlPsiFile != null || htmlPsiPreparing) {
+    private fun ensureResultPsiReady(language: ResultLanguage) {
+        if (language == ResultLanguage.TEXT || psiFileOf(language) != null) {
             return
         }
+        if (!preparingResultPsi.add(language)) {
+            return
+        }
+        // 在 EDT 上取当前正文快照：同步测试直接以该正文建 PSI；后台准备期间正文
+        // 若被更新，热切换时再补一次迁移
+        val textSnapshot = fieldOf(language)?.document?.text.orEmpty()
         if (ApplicationManager.getApplication().isUnitTestMode) {
-            val prepared = createHtmlPsi() ?: return
-            htmlPsiFile = prepared.first
-            applyHtmlPsi(prepared.second)
+            val prepared = runCatching { createResultPsi(language, textSnapshot) }.getOrNull()
+            preparingResultPsi.remove(language)
+            if (prepared != null) {
+                storeResultPsi(language, prepared.first)
+                applyResultPsi(language, prepared)
+            }
             return
         }
-        htmlPsiPreparing = true
         AppExecutorUtil.getAppExecutorService().execute {
             if (disposed || project.isDisposed) {
-                htmlPsiPreparing = false
+                preparingResultPsi.remove(language)
                 return@execute
             }
-            val prepared = runCatching { createHtmlPsi() }.getOrNull()
+            val prepared = runCatching { createResultPsi(language, textSnapshot) }.getOrNull()
             if (prepared == null) {
-                // 创建失败（如项目已关闭）：释放标记，后续展示 HTML 结果时再试
-                htmlPsiPreparing = false
+                // 创建失败（如项目已关闭）：释放标记，后续展示结果时再试
+                preparingResultPsi.remove(language)
                 return@execute
             }
             ApplicationManager.getApplication().invokeLater {
-                if (disposed || project.isDisposed) {
+                preparingResultPsi.remove(language)
+                if (disposed || project.isDisposed || psiFileOf(language) != null) {
                     return@invokeLater
                 }
-                htmlPsiPreparing = false
-                htmlPsiFile = prepared.first
-                applyHtmlPsi(prepared.second)
+                storeResultPsi(language, prepared.first)
+                applyResultPsi(language, prepared)
             }
         }
     }
 
-    /** 读操作里创建 HTML 虚拟 PSI 与它的文档；调用方负责决定放在哪个线程。 */
-    private fun createHtmlPsi(): Pair<PsiFile, Document>? =
-        ApplicationManager.getApplication().runReadAction(
+    /** 读操作里创建虚拟 PSI 与它的文档；调用方负责决定放在哪个线程。 */
+    private fun createResultPsi(language: ResultLanguage, text: String): Pair<PsiFile, Document>? {
+        val (name, fileType) = resultPsiSpec(language) ?: return null
+        return ApplicationManager.getApplication().runReadAction(
             Computable {
                 val psiFile = PsiFileFactory.getInstance(project).createFileFromText(
-                    HTML_FILE_NAME, htmlFileType, "", System.currentTimeMillis(), true
+                    name,
+                    fileType,
+                    text,
+                    System.currentTimeMillis(),
+                    // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
+                    // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
+                    true
                 )
                 psiFile.viewProvider.document?.let { psiFile to it }
             }
         )
+    }
 
-    /** HTML 编辑器从普通文档热切换到 PSI 文档，正文随之迁移，折叠与格式化恢复。 */
-    private fun applyHtmlPsi(document: Document) {
-        // 普通文档上的正文迁移到 PSI 文档，切换后折叠/格式化都以 PSI 为准
-        val text = htmlField.document.text
-        htmlField.setNewDocumentAndFileType(htmlFileType, document)
-        if (text.isNotEmpty()) {
-            htmlField.setText(text)
-            scheduleFoldRegions(htmlField.getEditor(false), ResultLanguage.HTML)
+    /** 保存虚拟 PSI 并挂上 JSON 字段文档；挂载点始终读取最新字段结构。 */
+    private fun storeResultPsi(language: ResultLanguage, psiFile: PsiFile) {
+        when (language) {
+            ResultLanguage.JSON -> {
+                jsonPsiFile = psiFile
+                DebugJsonDocumentation.attachFields(psiFile, jsonFieldsRoot)
+            }
+            ResultLanguage.XML -> xmlPsiFile = psiFile
+            ResultLanguage.HTML -> htmlPsiFile = psiFile
+            ResultLanguage.YAML -> yamlPsiFile = psiFile
+            ResultLanguage.PROPERTIES -> propertiesPsiFile = psiFile
+            ResultLanguage.JAVA -> javaPsiFile = psiFile
+            ResultLanguage.SQL -> sqlPsiFile = psiFile
+            ResultLanguage.MARKDOWN -> markdownPsiFile = psiFile
+            ResultLanguage.TEXT -> Unit
+        }
+    }
+
+    /** 编辑器从普通文档热切换到 PSI 文档，迁移当前正文并恢复折叠/注释。 */
+    private fun applyResultPsi(language: ResultLanguage, prepared: Pair<PsiFile, Document>) {
+        if (disposed) {
+            return
+        }
+        val field = fieldOf(language) ?: return
+        val fileType = resultPsiSpec(language)?.second ?: return
+        // 切换前的最新正文迁移到 PSI 文档，避免后台准备期间写入/格式化的内容丢失
+        val text = field.document.text
+        field.setNewDocumentAndFileType(fileType, prepared.second)
+        if (prepared.second.text != text) {
+            field.setText(text)
+        }
+        if (languageOfCard(currentCard) == language) {
+            scheduleFoldRegions(field.getEditor(false), language)
+            refreshComments()
         }
         toolbar.updateActionsAsync()
     }
-
-    /**
-     * 三个虚拟文件的文档。
-     *
-     * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
-     * `InternalPsiVersioning.assertReadAccessOrVersionedEnvironment`）；
-     * 面板在 EDT 上构建时没有读锁，必须先在读操作里取出文档再交给编辑器。
-     */
-    private val jsonDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { jsonPsiFile.viewProvider.document }
-    )
-    private val xmlDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { xmlPsiFile.viewProvider.document }
-    )
-    private val yamlDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { yamlPsiFile.viewProvider.document }
-    )
-    private val propertiesDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { propertiesPsiFile.viewProvider.document }
-    )
-    private val javaDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { javaPsiFile.viewProvider.document }
-    )
-    private val sqlDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { sqlPsiFile.viewProvider.document }
-    )
-    private val markdownDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { markdownPsiFile.viewProvider.document }
-    )
 
     /** 折叠重建是否已排队；连续请求只保留最后一个待处理项。 */
     private val foldingScheduled = AtomicBoolean(false)
@@ -546,7 +542,7 @@ internal class DebugResultView(
     private var tableMode = false
 
     private val jsonField = object : DebugEditorTextField(
-        jsonDocument,
+        emptyResultDocument(),
         project,
         JsonFileType.INSTANCE
     ) {
@@ -566,7 +562,7 @@ internal class DebugResultView(
     }.apply { configureEditor() }
 
     private val xmlField = object : DebugEditorTextField(
-        xmlDocument,
+        emptyResultDocument(),
         project,
         xmlFileType
     ) {
@@ -584,11 +580,11 @@ internal class DebugResultView(
     /**
      * HTML 源码编辑器：先挂普通文档，语法高亮按文件类型构建、不依赖 PSI。
      *
-     * HTML 的虚拟 PSI 要等 [ensureHtmlPsiReady] 在后台建好后才能用，
-     * 就绪时编辑器热切换到 PSI 文档，折叠与格式化随之可用。
+     * HTML 的虚拟 PSI 在结果展示时按需后台准备，就绪时编辑器热切换到 PSI 文档，
+     * 折叠与格式化随之可用。
      */
     private val htmlField = object : DebugEditorTextField(
-        EditorFactory.getInstance().createDocument(""),
+        emptyResultDocument(),
         project,
         htmlFileType
     ) {
@@ -602,7 +598,7 @@ internal class DebugResultView(
     }.apply { configureEditor() }
 
     private val yamlField = object : DebugEditorTextField(
-        yamlDocument,
+        emptyResultDocument(),
         project,
         yamlFileType
     ) {
@@ -618,7 +614,7 @@ internal class DebugResultView(
     }.apply { configureEditor() }
 
     private val propertiesField = object : DebugEditorTextField(
-        propertiesDocument,
+        emptyResultDocument(),
         project,
         propertiesFileType
     ) {
@@ -634,7 +630,7 @@ internal class DebugResultView(
     }.apply { configureEditor() }
 
     private val javaField = object : DebugEditorTextField(
-        javaDocument,
+        emptyResultDocument(),
         project,
         JavaFileType.INSTANCE
     ) {
@@ -648,7 +644,7 @@ internal class DebugResultView(
     }.apply { configureEditor() }
 
     private val sqlField = object : DebugEditorTextField(
-        sqlDocument,
+        emptyResultDocument(),
         project,
         sqlFileType
     ) {
@@ -666,7 +662,7 @@ internal class DebugResultView(
      * 平台 builder；插件缺失时文件类型退化为纯文本，正文照样可读可复制。
      */
     private val markdownField = object : DebugEditorTextField(
-        markdownDocument,
+        emptyResultDocument(),
         project,
         markdownFileType
     ) {
@@ -952,6 +948,16 @@ internal class DebugResultView(
 
     /** 返回类型字段树：作为表达式补全的静态回退模型。 */
     private var originalReturnFields: DebugParameter? = null
+
+    /** 当前挂在 JSON 虚拟文件上的字段文档结构；PSI 尚未就绪时先记住，就绪后补挂。 */
+    @Volatile
+    private var jsonFieldsRoot: DebugParameter? = null
+
+    /** 更新字段文档结构；虚拟 PSI 就绪后由 [storeResultPsi] 补挂最新结构。 */
+    private fun setJsonFieldsRoot(fields: DebugParameter?) {
+        jsonFieldsRoot = fields
+        jsonPsiFile?.let { DebugJsonDocumentation.attachFields(it, fields) }
+    }
 
     private var expressionBusy = false
 
@@ -1649,8 +1655,6 @@ internal class DebugResultView(
         markdownField.setDisposedWith(disposable)
         plainField.setDisposedWith(disposable)
         Disposer.register(disposable, expressionBar)
-        // HTML 虚拟 PSI 的创建会扫 VFS 找 Web 框架上下文文件，放到后台，避免阻塞 EDT
-        ensureHtmlPsiReady()
     }
 
     /**
@@ -1733,10 +1737,7 @@ internal class DebugResultView(
         resetExpressions()
         // 悬停字段 key 的文档与行尾注释共用同一份返回类型字段索引；
         // 纯文本渲染时没有 JSON 编辑器，不再挂字段文档
-        DebugJsonDocumentation.attachFields(
-            jsonPsiFile,
-            if (!rawDisplay && language == ResultLanguage.JSON) fields else null
-        )
+        setJsonFieldsRoot(if (!rawDisplay && language == ResultLanguage.JSON) fields else null)
         showBody(resolution.body, language)
         refreshMeta()
     }
@@ -1869,7 +1870,7 @@ internal class DebugResultView(
         originalJsonBody = resolution.dataJson
         originalReturnFields = null
         resetExpressions()
-        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+        setJsonFieldsRoot(null)
         showBody(resolution.body, language)
         refreshKindControl()
         refreshMeta()
@@ -1888,7 +1889,7 @@ internal class DebugResultView(
         originalJsonBody = null
         originalReturnFields = null
         resetExpressions()
-        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+        setJsonFieldsRoot(null)
     }
 
     /** 图片卡片：图片宽度跟随 Result 视口，按比例缩放并在窗口变化时重绘。 */
@@ -3650,7 +3651,7 @@ internal class DebugResultView(
         fileLoadGeneration++
         clearAttachment()
         resetExpressions()
-        DebugJsonDocumentation.attachFields(jsonPsiFile, null)
+        setJsonFieldsRoot(null)
     }
 
     fun clear() = showMessage("")
@@ -3905,8 +3906,7 @@ internal class DebugResultView(
 
     /** 表达式结果与返回类型字段不对应：应用期间移除 key 的悬停文档。 */
     private fun updateJsonDocumentation() {
-        DebugJsonDocumentation.attachFields(
-            jsonPsiFile,
+        setJsonFieldsRoot(
             if (!rawDisplay && displayLanguage == ResultLanguage.JSON && appliedExpressions.isEmpty()) {
                 originalReturnFields
             } else {
@@ -4090,8 +4090,7 @@ internal class DebugResultView(
         originalJsonBody = resolution.dataJson
         resetExpressions()
         // 悬停 key 的字段文档只对 JSON 正文有效；纯文本渲染没有 JSON 编辑器
-        DebugJsonDocumentation.attachFields(
-            jsonPsiFile,
+        setJsonFieldsRoot(
             originalReturnFields.takeIf { !rawDisplay && effective == ResultLanguage.JSON }
         )
         refreshKindControl()
@@ -4269,6 +4268,9 @@ internal class DebugResultView(
                 refreshComments()
             }
         }
+        // 正文落到编辑器后再按需准备虚拟 PSI：创建时携带当前正文，后台就绪后
+        // 热切换文档并重建折叠/注释；纯文本与超阈值降级渲染不需要 PSI
+        ensureResultPsiReady(language)
         (cards.layout as CardLayout).show(cards, currentCard)
         // 新结果从第一行开始阅读；编辑器延迟创建时由 onEditorAdded 负责定位
         val editor = cardField(currentCard)?.getEditor(false)
@@ -5267,17 +5269,22 @@ internal class DebugResultView(
         else -> (cardField(currentCard)?.document?.textLength ?: 0) > 0
     }
 
-    /** 当前卡片能否格式化：只限 JSON/XML/HTML 源码卡片，且正文非空。 */
+    /** 当前卡片能否格式化：只限结构化源码卡片，且正文非空。 */
     private fun formatAvailable(): Boolean {
         val language = languageOfCard(currentCard)
         if (!isEditorCard() || !supportsFormatting(language)) {
             return false
         }
-        // HTML 虚拟 PSI 还在后台准备：先置灰，就绪后工具栏刷新自动启用
-        if (language == ResultLanguage.HTML && htmlPsiFile == null) {
+        if ((cardField(currentCard)?.document?.textLength ?: 0) <= 0) {
             return false
         }
-        return (cardField(currentCard)?.document?.textLength ?: 0) > 0
+        // 超过展示阈值的纯文本降级渲染不构建 PSI：JSON 走纯文本美化，
+        // 其余语言点击后升级为完整渲染；入口保持可用，与完整渲染前一致
+        if (rawDisplay) {
+            return true
+        }
+        // 虚拟 PSI 还在后台按需准备：就绪前置灰，就绪后工具栏刷新自动启用
+        return psiFileOf(language) != null
     }
 
     /**
@@ -5323,17 +5330,21 @@ internal class DebugResultView(
             formatAndRenderRaw(displayLanguage)
             return
         }
-        when (languageOfCard(currentCard)) {
-            ResultLanguage.JSON -> formatJsonResult(cardField(currentCard))
-            ResultLanguage.XML -> formatWithPlatform(xmlPsiFile)
-            // HTML PSI 在后台创建，未就绪时跳过（入口此时置灰）
-            ResultLanguage.HTML -> htmlPsiFile?.let { formatWithPlatform(it) } ?: ensureHtmlPsiReady()
-            ResultLanguage.YAML -> formatWithPlatform(yamlPsiFile)
-            ResultLanguage.PROPERTIES -> formatWithPlatform(propertiesPsiFile)
-            ResultLanguage.JAVA -> formatWithPlatform(javaPsiFile)
-            ResultLanguage.SQL -> formatWithPlatform(sqlPsiFile)
-            ResultLanguage.MARKDOWN, ResultLanguage.TEXT -> Unit
+        val language = languageOfCard(currentCard)
+        if (language == ResultLanguage.JSON) {
+            formatJsonResult(cardField(currentCard))
+            return
         }
+        if (language == ResultLanguage.MARKDOWN || language == ResultLanguage.TEXT) {
+            return
+        }
+        val psiFile = psiFileOf(language)
+        if (psiFile == null) {
+            // 虚拟 PSI 尚未就绪（入口此时置灰）：触发准备，就绪后工具栏自动启用
+            ensureResultPsiReady(language)
+            return
+        }
+        formatWithPlatform(psiFile)
     }
 
     /**
@@ -5350,7 +5361,12 @@ internal class DebugResultView(
             return
         }
         if (text.length <= SYNC_FORMAT_CHARS) {
-            formatWithPlatform(jsonPsiFile, target)
+            val psiFile = jsonPsiFile
+            if (psiFile == null) {
+                ensureResultPsiReady(ResultLanguage.JSON)
+                return
+            }
+            formatWithPlatform(psiFile, target)
             return
         }
         val pretty = prettyJson(text) ?: return
@@ -5927,7 +5943,10 @@ internal class DebugResultView(
         cardField(currentCard)?.getEditor(true)?.let { JsonFieldComments.count(it) } ?: 0
 
     /** 结果 JSON 背后的虚拟 PSI 文件；用于验证悬停 key 的字段文档。 */
-    internal fun jsonPsiFileForTest(): PsiFile = jsonPsiFile
+    internal fun jsonPsiFileForTest(): PsiFile {
+        ensureResultPsiReady(ResultLanguage.JSON)
+        return requireNotNull(jsonPsiFile) { "JSON PSI is not ready" }
+    }
 
     /** 正文工具条是否竖排在编辑器右侧。 */
     internal fun toolbarOnRightForTest(): Boolean =

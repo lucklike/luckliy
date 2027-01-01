@@ -101,6 +101,13 @@ internal object SpringBeanModelBridge {
         withRuntimeCorrection(module, beansOf(module))
 
     /**
+     * 兜底索引是否可见 Bean：导航骨架的轻量探针，只查索引，不触发
+     * Spring 模型的重扫描；探针为真不代表一定有 Bean。
+     */
+    fun hasIndexBeans(module: Module): Boolean =
+        runCatching { fallbackBeansOf(module).isNotEmpty() }.getOrDefault(false)
+
+    /**
      * 运行期清单对静态 PSI 扫描的校正：真实容器数据覆盖静态结果。
      *
      * - 静态 Bean 的名字（主名或任一别名）出现在运行期清单里才保留：

@@ -9,6 +9,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.psi.PsiAnnotation
 import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiMethod
+import java.util.concurrent.ConcurrentHashMap
 import javax.swing.Icon
 
 /**
@@ -163,22 +164,33 @@ internal object LuckyGutterIcons {
     }.getOrNull()
 
     /**
+     * provider 类 → 图标类别的缓存。
+     *
+     * [PluginManagerCore.getPluginByClassName] 会遍历全部插件类加载器做
+     * native 的已加载类查找，单个 provider 类结果恒定，但每个 API 项都会
+     * 重查一次，后台建模时是主要的耗时来源（冻结转储中整棵树的构建都卡
+     * 在这条栈上），因此按类缓存。
+     */
+    private val priorityCache = ConcurrentHashMap<Class<*>, Int>()
+
+    /**
      * provider 所属的图标类别，不采集的返回 [UNSUPPORTED]。
      *
      * 按插件 ID 判定；[PluginManagerCore.getPluginByClassName] 在测试与
      * 动态插件环境下会对未命中集合抛 NoSuchElementException，查不到时
      * 退化为按类名判定，两者都不认识即不采集，避免误收平台结构标记。
      */
-    private fun priorityOf(provider: LineMarkerProvider): Int {
-        val pluginId = runCatching {
-            PluginManagerCore.getPluginByClassName(provider.javaClass.name)?.idString
-        }.getOrNull()
-        val identity = (pluginId ?: provider.javaClass.name).lowercase()
-        return when {
-            identity == THIS_PLUGIN || identity == "com.intellij" || identity == "com.intellij.java" -> UNSUPPORTED
-            identity.startsWith("com.intellij.spring") -> SPRING
-            identity.contains("mybatis") -> MYBATIS
-            else -> UNSUPPORTED
+    private fun priorityOf(provider: LineMarkerProvider): Int =
+        priorityCache.getOrPut(provider.javaClass) {
+            val pluginId = runCatching {
+                PluginManagerCore.getPluginByClassName(provider.javaClass.name)?.idString
+            }.getOrNull()
+            val identity = (pluginId ?: provider.javaClass.name).lowercase()
+            when {
+                identity == THIS_PLUGIN || identity == "com.intellij" || identity == "com.intellij.java" -> UNSUPPORTED
+                identity.startsWith("com.intellij.spring") -> SPRING
+                identity.contains("mybatis") -> MYBATIS
+                else -> UNSUPPORTED
+            }
         }
-    }
 }

@@ -139,6 +139,22 @@ class StdHttpClientIndex(private val project: Project) {
         cache = null
     }
 
+    /**
+     * 仅在快照已过期或上次扫描未激活（注解/依赖未就绪）时清空缓存。
+     *
+     * 工具窗显示、退出 dumb 等环境事件复用仍然有效的非空快照，避免每次都
+     * 触发全项目注解与配置扫描。
+     */
+    fun invalidateIfStaleOrEmpty() {
+        val current = cache ?: return
+        val stamp = LuckyModificationTrackers.structure(project).modificationCount
+        val configStamp = LuckyModificationTrackers.configFiles(project).modificationCount
+        val rootsStamp = LuckyModificationTrackers.roots(project)
+        if (!current.matches(stamp, configStamp, rootsStamp) || !current.snapshot.active) {
+            cache = null
+        }
+    }
+
     private fun build(): StdClientIndexSnapshot {
         val annotation = JavaPsiFacade.getInstance(project)
             .findClass(STD_HTTP_CLIENT, GlobalSearchScope.allScope(project))

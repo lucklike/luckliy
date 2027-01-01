@@ -18,6 +18,7 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
@@ -556,38 +557,19 @@ class DebugNavigatorPanel(
      * 折叠区域由 JSON 语言的 folding builder 基于 PSI 构建；
      * 纯文本 document 没有 PsiFile，编辑器只会高亮、不会出现折叠箭头。
      * 字段文档索引也挂在这个文件上，悬停 key 时由平台文档链读取。
-     * 面板在 EDT 上构建，PSI 创建统一放进读操作（见 [jsonPsiDocument]）。
+     * 虚拟 PSI 创建涉及 PSI 解析与语言初始化，不在 EDT 构造期同步执行：
+     * 编辑器先挂普通文档展示模板，切到 JSON 模式或需要时再在后台准备，
+     * 就绪后热切换文档并重建折叠/校验/注释（见 [ensureJsonPsiReady]）。
+     * 测试环境保留同步准备，让文档/折叠断言可立即使用。
      */
-    private val jsonPsiFile: PsiFile = ApplicationManager.getApplication().runReadAction(
-        Computable {
-            PsiFileFactory.getInstance(project)
-                .createFileFromText(
-                    JSON_EDITOR_FILE_NAME,
-                    JsonFileType.INSTANCE,
-                    initialJsonTemplate,
-                    System.currentTimeMillis(),
-                    // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
-                    // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
-                    true
-                )
-                .also {
-                    DebugJsonDocumentation.attach(it, target.parameters)
-                    // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
-                    DebugJsonPsiCopySupport.bindOriginalFile(it)
-                }
-        }
-    )
+    @Volatile
+    private var jsonPsiFile: PsiFile? = null
 
-    /**
-     * JSON 编辑器背后的文档。
-     *
-     * 2026.3 起 `FileDocumentManager.getDocument` 要求读访问（内部走
-     * `InternalPsiVersioning.assertReadAccessOrVersionedEnvironment`）；
-     * 面板在 EDT 上构建时没有读锁，必须先在读操作里取出文档再交给编辑器。
-     */
-    private val jsonPsiDocument: Document? = ApplicationManager.getApplication().runReadAction(
-        Computable { jsonPsiFile.viewProvider.document }
-    )
+    /** JSON 虚拟 PSI 是否已在后台排队创建，避免重复提交。 */
+    private val jsonPsiPreparing = AtomicBoolean(false)
+
+    /** 文档热切换期间抑制迁移触发的折叠/持久化监听，避免中间态写入。 */
+    private var suppressJsonDocumentEvents = false
 
     /** JSON 参数编辑器软换行；与 Result/Logs 一致，默认单行横向滚动。 */
     private var jsonWrapLines = false
@@ -612,7 +594,7 @@ class DebugNavigatorPanel(
      * 平台不会替它跑折叠更新。
      */
     private val jsonEditor = object : DebugEditorTextField(
-        jsonPsiDocument,
+        initialJsonTemplate,
         project,
         JsonFileType.INSTANCE
     ) {
@@ -661,11 +643,105 @@ class DebugNavigatorPanel(
         // 文档变化后重建折叠区域；新建的对象/数组才会出现新的折叠箭头
         addDocumentListener(object : DocumentListener {
             override fun documentChanged(event: DocumentEvent) {
+                if (suppressJsonDocumentEvents) {
+                    return
+                }
                 scheduleJsonFoldRegions(editor)
                 // Json 输入实时写入项目存储，重启 IDE 后按方法恢复
                 persistArguments()
             }
         })
+    }
+
+    /**
+     * 按需准备参数 JSON 虚拟 PSI，就绪后热切换到编辑器。
+     *
+     * 创建 PSI 涉及文件解析与文档读取，放到后台读操作里执行；完成后在 EDT 上
+     * 把编辑器从普通文档换成 PSI 文档，迁移当前文本并重建折叠/校验/注释。
+     * 测试环境保留同步创建，让文档/折叠断言可立即使用。
+     */
+    private fun ensureJsonPsiReady() {
+        if (jsonPsiFile != null || !jsonPsiPreparing.compareAndSet(false, true)) {
+            return
+        }
+        val initialText = jsonEditor.document.text
+        if (ApplicationManager.getApplication().isUnitTestMode) {
+            val prepared = runCatching { createMainJsonPsi(initialText) }.getOrNull()
+            jsonPsiPreparing.set(false)
+            if (prepared != null) {
+                jsonPsiFile = prepared.first
+                applyMainJsonPsi(prepared)
+            }
+            return
+        }
+        AppExecutorUtil.getAppExecutorService().execute {
+            if (disposed || project.isDisposed) {
+                jsonPsiPreparing.set(false)
+                return@execute
+            }
+            val prepared = runCatching { createMainJsonPsi(initialText) }.getOrNull()
+            if (prepared == null) {
+                // 创建失败（如项目已关闭）：释放标记，后续切到 JSON 模式时再试
+                jsonPsiPreparing.set(false)
+                return@execute
+            }
+            ApplicationManager.getApplication().invokeLater {
+                jsonPsiPreparing.set(false)
+                if (disposed || project.isDisposed || jsonPsiFile != null) {
+                    return@invokeLater
+                }
+                jsonPsiFile = prepared.first
+                applyMainJsonPsi(prepared)
+            }
+        }
+    }
+
+    /** 读操作里创建参数 JSON 虚拟 PSI 与文档；带字段文档与复制所需 original。 */
+    private fun createMainJsonPsi(text: String): Pair<PsiFile, Document>? =
+        ApplicationManager.getApplication().runReadAction(
+            Computable {
+                val psiFile = PsiFileFactory.getInstance(project)
+                    .createFileFromText(
+                        JSON_EDITOR_FILE_NAME,
+                        JsonFileType.INSTANCE,
+                        text,
+                        System.currentTimeMillis(),
+                        // 3 参重载关闭事件系统：2026.3 起这类 PSI 的 virtualFile 为 null，
+                        // 第三方补全（如 swagger）会 NPE，文档也无法被 PsiDocumentManager 提交
+                        true
+                    )
+                    .also {
+                        DebugJsonDocumentation.attach(it, target.parameters)
+                        // 平台补全复制虚拟文件时要求副本带 original，否则触发平台断言
+                        DebugJsonPsiCopySupport.bindOriginalFile(it)
+                    }
+                psiFile.viewProvider.document?.let { psiFile to it }
+            }
+        )
+
+    /** 编辑器从普通文档热切换到 PSI 文档，迁移当前正文并重建 JSON 能力。 */
+    private fun applyMainJsonPsi(prepared: Pair<PsiFile, Document>) {
+        if (disposed) {
+            return
+        }
+        val text = jsonEditor.document.text
+        suppressJsonDocumentEvents = true
+        try {
+            jsonEditor.setNewDocumentAndFileType(JsonFileType.INSTANCE, prepared.second)
+            // 后台准备期间正文可能已被用户修改，以编辑器当前正文为准补一次迁移
+            if (prepared.second.text != text) {
+                jsonEditor.setText(text)
+            }
+        } finally {
+            suppressJsonDocumentEvents = false
+        }
+        val editor = jsonEditor.getEditor(false)
+        if (editor != null && !editor.isDisposed) {
+            installJsonFoldRegions(editor)
+        } else {
+            jsonActions.refreshComments()
+            jsonActions.update()
+        }
     }
 
     /** 合并连续的折叠重建请求：一次编辑器事件只排队一次更新。 */
@@ -872,9 +948,10 @@ class DebugNavigatorPanel(
             override fun actionPerformed(e: AnActionEvent) = format()
 
             override fun update(e: AnActionEvent) {
-                val available = editor.document.textLength > 0
+                // 虚拟 PSI 就绪后才能走平台格式化；就绪后工具栏刷新自动启用
+                val available = editor.document.textLength > 0 && psiFile() != null
                 e.presentation.isEnabled = available
-                e.presentation.isVisible = available
+                e.presentation.isVisible = editor.document.textLength > 0
             }
         }
 
@@ -1048,12 +1125,18 @@ class DebugNavigatorPanel(
             if (document.textLength == 0) {
                 return
             }
+            var file = psiFile()
+            if (file == null) {
+                ensureJsonPsiReady()
+                file = psiFile()
+            }
+            if (file == null) {
+                return
+            }
             WriteCommandAction.runWriteCommandAction(project) {
                 val psiManager = PsiDocumentManager.getInstance(project)
                 psiManager.commitDocument(document)
-                psiFile()?.let { file ->
-                    CodeStyleManager.getInstance(project).reformatText(file, 0, document.textLength)
-                }
+                CodeStyleManager.getInstance(project).reformatText(file, 0, document.textLength)
                 psiManager.commitDocument(document)
             }
             // 重排会改写偏移，光标回到开头，避免落在错位的位置
@@ -1505,7 +1588,7 @@ class DebugNavigatorPanel(
                         // 骨架错误直接标在代码区域；执行前会再次拦截，避免编译错误进后台
                         showPageError(null)
                         refreshJsonHints(emptyList())
-                        refreshSkeletonHints()
+                        refreshJavaValidation()
                         // 骨架文本变化会改变重置按钮的可用状态
                         javaToolbar.updateActionsIfMounted()
                     }
@@ -1572,14 +1655,105 @@ class DebugNavigatorPanel(
                 DebugParameterValidator.validateJsonValueText(currentText, parameter)
             }
 
+        /** 最近一次完成类型兼容性检查的 Java 源码及其结果。 */
+        private var checkedTypeText: String? = null
+        private var checkedTypeIssue: DebugCodeSkeletonValidator.Issue? = null
+
+        /** 正在后台检查的 Java 源码；同一文本不会重复提交。 */
+        private var pendingTypeText: String? = null
+        private var typeValidationGeneration = 0
+
+        /** 骨架文本校验（纯文本，极快）与类型兼容性检查（PSI/索引）分开刷新。 */
+        private fun refreshJavaValidation() {
+            val text = editors[DebugLabelMode.JAVA]?.text.orEmpty()
+            val skeleton = if (text.isBlank()) {
+                emptyList()
+            } else {
+                DebugCodeSkeletonValidator.argumentIssues(parameter.index, text)
+            }
+            val typeIssue = if (checkedTypeText == text) checkedTypeIssue else null
+            refreshSkeletonHints(skeleton + listOfNotNull(typeIssue))
+            scheduleJavaTypeCheck(text)
+        }
+
+        /** 默认模板必然与参数类型兼容，无需查询索引；用户改动后在后台检查。 */
+        private fun needsJavaTypeCheck(text: String): Boolean =
+            text.isNotBlank() &&
+                text.trim() != DebugCodeArguments.skeleton(parameter).trim() &&
+                parameter.typeName.isNotBlank() &&
+                parameter.typeName != "void"
+
+        private fun scheduleJavaTypeCheck(text: String) {
+            if (!needsJavaTypeCheck(text)) {
+                if (checkedTypeText != text || checkedTypeIssue != null || pendingTypeText != null) {
+                    ++typeValidationGeneration
+                    pendingTypeText = null
+                    checkedTypeText = text
+                    checkedTypeIssue = null
+                }
+                return
+            }
+            if (checkedTypeText == text || pendingTypeText == text) {
+                return
+            }
+            val generation = ++typeValidationGeneration
+            pendingTypeText = text
+            if (ApplicationManager.getApplication().isUnitTestMode) {
+                val issue = DebugScriptResultTypeCheck.incompatibleArgumentIssue(project, text, parameter)
+                applyJavaTypeResult(generation, text, issue)
+                return
+            }
+            // 索引查询不能跑在 EDT：先显示骨架问题，类型问题返回后在当前文本仍一致时补上
+            ReadAction.nonBlocking<DebugCodeSkeletonValidator.Issue?> {
+                DebugScriptResultTypeCheck.incompatibleArgumentIssue(project, text, parameter)
+            }
+                .expireWhen { disposed }
+                .finishOnUiThread(ModalityState.nonModal()) { issue ->
+                    if (!disposed) {
+                        applyJavaTypeResult(generation, text, issue)
+                    }
+                }
+                .submit(AppExecutorUtil.getAppExecutorService())
+                .onError {
+                    if (generation == typeValidationGeneration && pendingTypeText == text) {
+                        pendingTypeText = null
+                    }
+                }
+        }
+
+        private fun applyJavaTypeResult(
+            generation: Int,
+            text: String,
+            issue: DebugCodeSkeletonValidator.Issue?
+        ) {
+            if (generation != typeValidationGeneration || pendingTypeText != text) {
+                return
+            }
+            pendingTypeText = null
+            checkedTypeText = text
+            checkedTypeIssue = issue
+            if (disposed || mode != DebugLabelMode.JAVA) {
+                return
+            }
+            val current = editors[DebugLabelMode.JAVA]?.text.orEmpty()
+            if (current != text) {
+                return
+            }
+            val skeleton = if (text.isBlank()) {
+                emptyList()
+            } else {
+                DebugCodeSkeletonValidator.argumentIssues(parameter.index, text)
+            }
+            refreshSkeletonHints(skeleton + listOfNotNull(issue))
+        }
+
         /**
          * Java 骨架错误直接标在代码区域：出错 token 红色波浪线，行尾红字。
          *
          * 编辑器未创建（回退纯文本）时跳过内嵌提示；外部镜像编辑器
          * （窗口编辑 / 主编辑区）共享同一文档，随最新问题一起刷新。
          */
-        private fun refreshSkeletonHints() {
-            val issues = computeJavaIssues()
+        private fun refreshSkeletonHints(issues: List<DebugCodeSkeletonValidator.Issue>) {
             val editor = editors[DebugLabelMode.JAVA]?.currentEditor(false)
             if (editor == null || editor.isDisposed) {
                 javaSkeletonHints?.clear()
@@ -1601,8 +1775,10 @@ class DebugNavigatorPanel(
             if (text.isBlank()) {
                 return emptyList()
             }
-            return DebugCodeSkeletonValidator.argumentIssues(parameter.index, text) +
-                listOfNotNull(DebugScriptResultTypeCheck.incompatibleArgumentIssue(project, text, parameter))
+            val skeleton = DebugCodeSkeletonValidator.argumentIssues(parameter.index, text)
+            scheduleJavaTypeCheck(text)
+            val typeIssue = if (checkedTypeText == text) checkedTypeIssue else null
+            return skeleton + listOfNotNull(typeIssue)
         }
 
         /** 镜像用：该参数 Java 编辑器的共享文档。 */
@@ -1958,6 +2134,12 @@ class DebugNavigatorPanel(
     /** Script 编辑器内的骨架提示：错误直接标在代码区域（波浪线 + 行尾红字）。 */
     private var scriptSkeletonHints: SkeletonErrorHints? = null
 
+    /** Script 的类型兼容性检查结果与在途状态（按源码文本匹配）。 */
+    private var scriptCheckedTypeText: String? = null
+    private var scriptCheckedTypeIssue: DebugCodeSkeletonValidator.Issue? = null
+    private var scriptPendingTypeText: String? = null
+    private var scriptTypeValidationGeneration = 0
+
     /**
      * 外部编辑器（窗口编辑弹框 / 主编辑区）的骨架提示镜像。
      *
@@ -2248,7 +2430,91 @@ class DebugNavigatorPanel(
         val source = text ?: scriptEditorState?.readText()
             ?: scriptStore.scriptOf(scriptKey)
             ?: return
-        refreshScriptHints(scriptIssuesOf(source))
+        val skeleton = scriptSkeletonIssuesOf(source)
+        val cachedType = if (scriptCheckedTypeText == source) scriptCheckedTypeIssue else null
+        refreshScriptHints(skeleton + listOfNotNull(cachedType))
+        scheduleScriptTypeCheck(source)
+        scriptToolbar.updateActionsIfMounted()
+    }
+
+    /**
+     * 脚本骨架结构问题（纯文本，极快）；默认骨架（未改）或空文本返回空。
+     */
+    private fun scriptSkeletonIssuesOf(source: String): List<DebugCodeSkeletonValidator.Issue> {
+        if (source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()) {
+            return emptyList()
+        }
+        return DebugCodeSkeletonValidator.scriptIssues(source)
+    }
+
+    /** 类型兼容性检查需要走 PSI/索引；默认骨架必然兼容，直接放行。 */
+    private fun needsScriptTypeCheck(source: String): Boolean {
+        if (source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()) {
+            return false
+        }
+        val returnType = target.returnType?.typeName?.takeIf { it.isNotBlank() && it != "void" }
+            ?: return false
+        return true
+    }
+
+    private fun scheduleScriptTypeCheck(source: String) {
+        if (!needsScriptTypeCheck(source)) {
+            if (scriptCheckedTypeText != source || scriptCheckedTypeIssue != null ||
+                scriptPendingTypeText != null
+            ) {
+                ++scriptTypeValidationGeneration
+                scriptPendingTypeText = null
+                scriptCheckedTypeText = source
+                scriptCheckedTypeIssue = null
+            }
+            return
+        }
+        if (scriptCheckedTypeText == source || scriptPendingTypeText == source) {
+            return
+        }
+        val generation = ++scriptTypeValidationGeneration
+        scriptPendingTypeText = source
+        if (ApplicationManager.getApplication().isUnitTestMode) {
+            val issue = DebugScriptResultTypeCheck.incompatibleIssue(project, source, target.returnType)
+            applyScriptTypeResult(generation, source, issue)
+            return
+        }
+        ReadAction.nonBlocking<DebugCodeSkeletonValidator.Issue?> {
+            DebugScriptResultTypeCheck.incompatibleIssue(project, source, target.returnType)
+        }
+            .expireWhen { disposed }
+            .finishOnUiThread(ModalityState.nonModal()) { issue ->
+                if (!disposed) {
+                    applyScriptTypeResult(generation, source, issue)
+                }
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
+            .onError {
+                if (generation == scriptTypeValidationGeneration && scriptPendingTypeText == source) {
+                    scriptPendingTypeText = null
+                }
+            }
+    }
+
+    private fun applyScriptTypeResult(
+        generation: Int,
+        source: String,
+        issue: DebugCodeSkeletonValidator.Issue?
+    ) {
+        if (generation != scriptTypeValidationGeneration || scriptPendingTypeText != source) {
+            return
+        }
+        scriptPendingTypeText = null
+        scriptCheckedTypeText = source
+        scriptCheckedTypeIssue = issue
+        if (disposed) {
+            return
+        }
+        val current = scriptEditorState?.readText() ?: scriptStore.scriptOf(scriptKey).orEmpty()
+        if (current != source) {
+            return
+        }
+        refreshScriptHints(scriptSkeletonIssuesOf(source) + listOfNotNull(issue))
         scriptToolbar.updateActionsIfMounted()
     }
 
@@ -2257,12 +2523,15 @@ class DebugNavigatorPanel(
      * 内嵌编辑器与外部镜像编辑器共用这一入口，保证两处提示一致。
      */
     private fun scriptIssuesOf(source: String): List<DebugCodeSkeletonValidator.Issue> {
-        if (source.isBlank() || source.trim() == DebugResultScript.skeleton(target).trim()) {
+        val skeleton = scriptSkeletonIssuesOf(source)
+        if (skeleton.isEmpty() && (source.isBlank() ||
+                source.trim() == DebugResultScript.skeleton(target).trim())
+        ) {
             return emptyList()
         }
-        // 骨架结构之外再查入口参数类型与返回类型的兼容性，与 launcher accepts() 同语义
-        return DebugCodeSkeletonValidator.scriptIssues(source) +
-            listOfNotNull(DebugScriptResultTypeCheck.incompatibleIssue(project, source, target.returnType))
+        scheduleScriptTypeCheck(source)
+        val typeIssue = if (scriptCheckedTypeText == source) scriptCheckedTypeIssue else null
+        return skeleton + listOfNotNull(typeIssue)
     }
 
     /** 当前脚本的问题集合；供外部编辑器创建时立即拉齐提示。 */
@@ -3310,10 +3579,16 @@ class DebugNavigatorPanel(
     internal fun jsonTemplateForTest(): String = jsonEditor.text
 
     /** JSON 编辑器背后的虚拟 PSI 文件；用于验证悬停文档与折叠。 */
-    internal fun jsonPsiFileForTest(): PsiFile = jsonPsiFile
+    internal fun jsonPsiFileForTest(): PsiFile {
+        ensureJsonPsiReady()
+        return requireNotNull(jsonPsiFile) { "JSON PSI is not ready" }
+    }
 
     /** JSON 编辑器组件；用于验证折叠栏与滚动条设置。 */
-    internal fun jsonEditorForTest(): EditorTextField = jsonEditor
+    internal fun jsonEditorForTest(): EditorTextField {
+        ensureJsonPsiReady()
+        return jsonEditor
+    }
 
     /** JSON 参数编辑器字体族：应与 Logs/Result 的编辑器字体一致。 */
     internal fun jsonEditorFontFamilyForTest(): String? =
@@ -3347,29 +3622,37 @@ class DebugNavigatorPanel(
     internal fun jsonToolbarVisibleForTest(): Boolean = jsonToolbar.component.isVisible
 
     /** JSON 折叠区域数量；为 0 表示编辑器拿不到折叠区域。 */
-    internal fun jsonFoldRegionCountForTest(): Int = ApplicationManager.getApplication().runReadAction(
-        Computable {
-            val document = jsonEditor.document
-            val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document)
-            if (psiFile is JsonFile) {
-                JsonFoldingBuilder().buildFoldRegions(psiFile.node, document).size
-            } else {
-                0
+    internal fun jsonFoldRegionCountForTest(): Int {
+        ensureJsonPsiReady()
+        return ApplicationManager.getApplication().runReadAction(
+            Computable {
+                val document = jsonEditor.document
+                val psiFile = PsiDocumentManager.getInstance(project).getPsiFile(document)
+                if (psiFile is JsonFile) {
+                    JsonFoldingBuilder().buildFoldRegions(psiFile.node, document).size
+                } else {
+                    0
+                }
             }
-        }
-    )
+        )
+    }
 
     /** 编辑器折叠模型中的区域数量；为 0 说明左侧不会出现折叠箭头。 */
-    internal fun jsonEditorFoldRegionCountForTest(): Int =
-        jsonEditor.getEditor(true)?.foldingModel?.allFoldRegions?.size ?: 0
+    internal fun jsonEditorFoldRegionCountForTest(): Int {
+        ensureJsonPsiReady()
+        return jsonEditor.getEditor(true)?.foldingModel?.allFoldRegions?.size ?: 0
+    }
 
     /** 语法错误高亮数量；正常 JSON 为 0，未闭合引号/括号应为正数。 */
-    internal fun jsonSyntaxErrorCountForTest(): Int =
-        jsonEditor.getEditor(true)?.markupModel?.allHighlighters
+    internal fun jsonSyntaxErrorCountForTest(): Int {
+        ensureJsonPsiReady()
+        return jsonEditor.getEditor(true)?.markupModel?.allHighlighters
             ?.count { it.layer == HighlighterLayer.ERROR } ?: 0
+    }
 
     /** 模拟在 JSON 编辑器里粘贴文本。 */
     internal fun setJsonTextForTest(text: String) {
+        ensureJsonPsiReady()
         jsonActions.setText(text)
     }
 
@@ -6544,6 +6827,7 @@ class DebugNavigatorPanel(
         // JSON 工具栏的可用状态跟随当前文本与折叠区域
         jsonActions.update()
         if (mode == ArgumentMode.JSON) {
+            ensureJsonPsiReady()
             // 首次显示时编辑器可能还没创建；延后一拍再校验，
             // 保证模板默认值在每次切到 JSON 模式后都会被检查一遍
             ApplicationManager.getApplication().invokeLater {

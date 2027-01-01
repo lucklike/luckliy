@@ -4,6 +4,7 @@ import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.codeInsight.lookup.LookupManager
 import com.intellij.ide.projectView.ProjectView
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
@@ -15,9 +16,11 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.WindowManager
 import com.intellij.util.Alarm
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.luckyframework.idea.spel.metadata.LuckyComponentMetadata
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import java.awt.Component
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 组件图标状态刷新。
@@ -51,6 +54,9 @@ class LuckyComponentIconRefresher(private val project: Project) {
 
     /** 上一次扫描到的组件清单签名；变化时 gutter 调试图标需要重算。 */
     private var lastComponentSignature: String? = null
+
+    /** 后台扫描正在执行；期间的新刷新请求延迟合并，不并发重复扫描。 */
+    private val scanning = AtomicBoolean(false)
 
     init {
         // 标签页图标按创建时刻的组件清单计算：清单尚未预热（dumb 中或首次扫描
@@ -111,40 +117,60 @@ class LuckyComponentIconRefresher(private val project: Project) {
             alarm.addRequest({ refreshIcons(attempt) }, RETRY_DELAY_MS)
             return
         }
-        // 注解扫描是索引查询：在后台线程丢弃旧快照并重扫，EDT 重绘时直接命中
-        // 新快照；失效与重扫在同一读操作内，避免 EDT 看到未重建的空窗口
-        ApplicationManager.getApplication().executeOnPooledThread {
-            val components = if (project.isDisposed) {
-                null
-            } else {
-                ReadAction.compute<List<LuckyComponentMetadata>, RuntimeException> {
-                    SpelRuntimeSymbols.invalidate(project)
-                    SpelRuntimeSymbols.components(project)
+        if (!scanning.compareAndSet(false, true)) {
+            // 上一轮后台扫描尚未结束：合并到扫描完成后的下一拍，不再并发执行全项目扫描
+            alarm.cancelAllRequests()
+            alarm.addRequest({ refreshIcons(attempt) }, REFRESH_DELAY_MS)
+            return
+        }
+        // 注解扫描是索引查询：在后台线程按需重扫，EDT 重绘时直接命中新快照。
+        // 快照有效且非空时直接复用，不再每次刷新都丢弃缓存强制全项目扫描。
+        // 必须用可取消的非原子读：整项目注解搜索耗时可观，原子读会把 EDT 的
+        // 写意图一起卡住（冻结转储中 UI 曾因此停摆 11 秒）；被写操作打断时
+        // 不丢刷新，按重试路径重扫
+        ReadAction.nonBlocking<List<LuckyComponentMetadata>> {
+            SpelRuntimeSymbols.refreshComponents(project)
+        }
+            .inSmartMode(project)
+            .finishOnUiThread(ModalityState.nonModal()) { components ->
+                scanning.set(false)
+                applyScannedComponents(components, attempt)
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
+            .onError {
+                scanning.set(false)
+                // 写意图打断（PCE）与扫描异常都退化为一次延迟重试，次数有上限
+                if (!project.isDisposed && attempt < MAX_RETRY) {
+                    alarm.addRequest({ refreshIcons(attempt + 1) }, retryDelayMs(attempt))
                 }
             }
-            ApplicationManager.getApplication().invokeLater {
-                if (project.isDisposed) {
-                    return@invokeLater
-                }
-                val signature = components?.let(::componentSignature)
-                val changed = signature != null && signature != lastComponentSignature
-                if (signature != null) {
-                    lastComponentSignature = signature
-                }
-                redraw()
-                // 记录刷新时刻的扫描结果，便于排查“图标未出现”是扫描为空还是刷新未触发
-                logger.info("Component icons refreshed (attempt $attempt): ${components?.size ?: 0} component(s)")
-                if (changed && !ApplicationManager.getApplication().isUnitTestMode) {
-                    // 行标记按组件清单判定调试能力，清单变化后必须重跑 daemon 才能让图标同步；
-                    // 测试的高亮断言禁止在 highlighting 期间重启 daemon，且测试不需要图标链路
-                    DaemonCodeAnalyzer.getInstance(project).restart()
-                }
-                if (components != null && components.isEmpty() && attempt < MAX_RETRY) {
-                    alarm.addRequest({ refreshIcons(attempt + 1) }, RETRY_DELAY_MS)
-                }
-            }
+    }
+
+    /** 扫描结果回到 EDT：重绘图标，空结果说明依赖未就绪，按剩余次数重试。 */
+    private fun applyScannedComponents(components: List<LuckyComponentMetadata>, attempt: Int) {
+        if (project.isDisposed) {
+            return
+        }
+        val signature = componentSignature(components)
+        val changed = signature != lastComponentSignature
+        lastComponentSignature = signature
+        redraw()
+        // 记录刷新时刻的扫描结果，便于排查“图标未出现”是扫描为空还是刷新未触发
+        logger.info("Component icons refreshed (attempt $attempt): ${components.size} component(s)")
+        if (changed && !ApplicationManager.getApplication().isUnitTestMode) {
+            // 行标记按组件清单判定调试能力，清单变化后必须重跑 daemon 才能让图标同步；
+            // 测试的高亮断言禁止在 highlighting 期间重启 daemon，且测试不需要图标链路
+            DaemonCodeAnalyzer.getInstance(project).restart()
+        }
+        if (components.isEmpty() && attempt < MAX_RETRY) {
+            alarm.addRequest({ refreshIcons(attempt + 1) }, retryDelayMs(attempt))
         }
     }
+
+    /** 空结果重试间隔按指数退避并封顶，避免依赖迟迟未就绪时高频重扫争抢 CPU。 */
+    private fun retryDelayMs(attempt: Int): Long =
+        RETRY_DELAY_MS * (1L shl attempt.coerceIn(0, 3))
+
 
     /** 组件清单签名：类名与组件类型决定行标记结果，其余属性不影响。 */
     private fun componentSignature(components: List<LuckyComponentMetadata>): String =
@@ -223,8 +249,8 @@ class LuckyComponentIconRefresher(private val project: Project) {
         /** 标签页刷新的观察上限（500ms × 60，覆盖首次会话恢复的等待）。 */
         private const val MAX_TAB_REFRESH = 60
 
-        /** 扫描为空时的最大重试次数，避免无组件项目反复重扫。 */
-        private const val MAX_RETRY = 8
+        /** 扫描为空时的最大重试次数，配合指数退避覆盖依赖延迟就绪；避免无组件项目无限重扫。 */
+        private const val MAX_RETRY = 5
 
         fun getInstance(project: Project): LuckyComponentIconRefresher = project.service()
     }

@@ -429,15 +429,19 @@ public class CacheAutoConfiguration {
         assertTrue(jar.groups.isEmpty())
         assertEquals(1, jar.componentCount)
 
-        val loaded = builder.loadLibraryJar(project, jar)
-        val group = loaded.groups.single()
+        val container = builder.deriveContainer(jar)
+        val group = container.groups.single()
         assertEquals(LuckyNavigatorModelBuilder.SPRING_FRAMEWORK_GROUP, group.title)
-        val component = group.components.single()
-        assertEquals("cacheAutoConfiguration", component.beanName)
+        // 逐级推导：分组 → 包 → 组件行（纯字符串），补齐类级信息与条目才读 PSI
+        val pkg = builder.derivePackages(group).packages.single()
+        val row = builder.derivePackageRows(pkg).components.single()
+        assertEquals("cacheAutoConfiguration", row.beanName)
+        assertTrue(row.unloaded)
+        val component = builder.loadComponentItems(project, row)
         // 浅层清单：只展示自身声明的 public 实例方法
         assertEquals(listOf("configure"), component.items.map { it.name })
-        // 已加载节点再次调用直接原样返回
-        assertSame(loaded, builder.loadLibraryJar(project, loaded))
+        // 已加载节点再次推导直接原样返回
+        assertSame(container, builder.deriveContainer(container))
     }
 
     /** 懒加载复用：已加载且本轮无框架 Bean 的 jar 直接复用；有 Bean 变化时回到未加载态。 */
@@ -462,7 +466,14 @@ public interface StdClient {
 
         val first = builder.externalLibrariesNode(project, listOf(componentSource))
         val jarName = first.children.single().name
-        val loadedJar = builder.loadLibraryJar(project, first.children.single())
+        // 逐级推导到组件行层，模拟用户展开后的 jar 节点
+        val derivedJar = builder.deriveContainer(first.children.single())
+        val loadedJar = derivedJar.copy(
+            groups = derivedJar.groups.map { group ->
+                val expanded = builder.derivePackages(group)
+                expanded.copy(packages = expanded.packages.map { builder.derivePackageRows(it) })
+            }
+        )
         assertTrue(loadedJar.pending.isEmpty())
         assertTrue(loadedJar.groups.isNotEmpty())
         val previous = LuckyProjectNode(

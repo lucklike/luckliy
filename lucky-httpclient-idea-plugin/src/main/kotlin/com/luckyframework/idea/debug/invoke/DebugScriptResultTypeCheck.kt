@@ -1,11 +1,16 @@
 package com.luckyframework.idea.debug.invoke
 
 import com.intellij.openapi.application.ReadAction
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.psi.JavaPsiFacade
 import com.intellij.psi.search.GlobalSearchScope
 import com.intellij.psi.search.PsiShortNamesCache
 import com.intellij.psi.util.InheritanceUtil
+import com.luckyframework.idea.LuckyModificationTrackers
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 调试源码与目标方法类型的兼容性检查。
@@ -225,28 +230,115 @@ object DebugScriptResultTypeCheck {
 
     private class TypeRef(val component: String, val dimensions: Int)
 
+    /** 同一 PSI 结构版本内的类查询结果；只缓存名称/布尔值，不持有 PSI 引用。 */
+    private class ProbeCache {
+        @Volatile
+        var key: Pair<Long, Long>? = null
+
+        val exists = ConcurrentHashMap<String, Boolean>()
+        val interfaces = ConcurrentHashMap<String, Boolean>()
+        val inheritors = ConcurrentHashMap<InheritanceQuery, Boolean>()
+        val simpleNames = ConcurrentHashMap<String, List<String>>()
+
+        @Synchronized
+        fun ensureCurrent(current: Pair<Long, Long>) {
+            if (key == current) {
+                return
+            }
+            key = current
+            exists.clear()
+            interfaces.clear()
+            inheritors.clear()
+            simpleNames.clear()
+        }
+
+        fun clear() {
+            key = null
+            exists.clear()
+            interfaces.clear()
+            inheritors.clear()
+            simpleNames.clear()
+        }
+    }
+
+    private data class InheritanceQuery(val child: String, val parent: String)
+
+    private val caches = Collections.synchronizedMap(WeakHashMap<Project, ProbeCache>())
+
+    private fun cacheOf(project: Project): ProbeCache =
+        synchronized(caches) { caches.getOrPut(project) { ProbeCache() } }
+
+    /** 声明结构或项目根变化后查询结果可能变化，按两个版本号分组缓存。 */
+    private fun currentCacheKey(project: Project): Pair<Long, Long> =
+        LuckyModificationTrackers.structure(project).modificationCount to
+            LuckyModificationTrackers.roots(project)
+
     /** 基于 PSI 索引的实现；必须在 read action 内使用。 */
     private class PsiProbe(private val project: Project) : Probe {
 
         private val facade = JavaPsiFacade.getInstance(project)
         private val scope = GlobalSearchScope.allScope(project)
+        private val cache = cacheOf(project)
 
-        override fun exists(fqn: String): Boolean = find(fqn) != null
-
-        override fun isInterface(fqn: String): Boolean = find(fqn)?.isInterface == true
-
-        override fun isInheritorOrSelf(childFqn: String, parentFqn: String): Boolean {
-            val child = find(childFqn) ?: return false
-            // 同名类可能多处存在，逐个比对；任一祖先链命中即认为兼容
-            return facade.findClasses(parentFqn, scope).any {
-                InheritanceUtil.isInheritorOrSelf(child, it, true)
+        private fun ensureCache() {
+            val current = currentCacheKey(project)
+            if (cache.key != current) {
+                cache.ensureCurrent(current)
             }
         }
 
-        override fun findBySimpleName(name: String): List<String> =
-            PsiShortNamesCache.getInstance(project)
+        override fun exists(fqn: String): Boolean {
+            ensureCache()
+            cache.exists[fqn]?.let { return it }
+            ProgressManager.checkCanceled()
+            val value = find(fqn) != null
+            cache.exists[fqn] = value
+            return value
+        }
+
+        override fun isInterface(fqn: String): Boolean {
+            ensureCache()
+            cache.interfaces[fqn]?.let { return it }
+            if (!exists(fqn)) {
+                cache.interfaces[fqn] = false
+                return false
+            }
+            ProgressManager.checkCanceled()
+            val value = find(fqn)?.isInterface == true
+            cache.interfaces[fqn] = value
+            return value
+        }
+
+        override fun isInheritorOrSelf(childFqn: String, parentFqn: String): Boolean {
+            ensureCache()
+            val query = InheritanceQuery(childFqn, parentFqn)
+            cache.inheritors[query]?.let { return it }
+            ProgressManager.checkCanceled()
+            val child = find(childFqn)
+            val value = if (child == null) {
+                false
+            } else {
+                // 同名类可能多处存在，逐个比对；任一祖先链命中即认为兼容
+                facade.findClasses(parentFqn, scope).any {
+                    ProgressManager.checkCanceled()
+                    InheritanceUtil.isInheritorOrSelf(child, it, true)
+                }
+            }
+            cache.inheritors[query] = value
+            return value
+        }
+
+        override fun findBySimpleName(name: String): List<String> {
+            ensureCache()
+            cache.simpleNames[name]?.let { return it }
+            ProgressManager.checkCanceled()
+            val value = PsiShortNamesCache.getInstance(project)
                 .getClassesByName(name, scope)
                 .mapNotNull { it.qualifiedName }
+                .toList()
+            cache.simpleNames[name] = value
+            return value
+        }
 
         private fun find(fqn: String) = facade.findClass(fqn, scope)
     }

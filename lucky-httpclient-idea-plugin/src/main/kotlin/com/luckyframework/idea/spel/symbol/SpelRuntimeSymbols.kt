@@ -105,6 +105,48 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
         CACHE.remove(project)
     }
 
+    /**
+     * 仅在快照已过期或上次组件扫描为空时丢弃快照。
+     *
+     * 工具窗显示/退出 dumb 等环境事件不应该清掉仍然有效的非空快照；
+     * 只有依赖未就绪时缓存的空结果（计数可能不变）或真实结构变化才需要重扫。
+     */
+    fun invalidateIfStaleOrEmpty(project: Project) {
+        val cached = CACHE[project] ?: return
+        val stamp = LuckyModificationTrackers.structure(project).modificationCount
+        val rootsStamp = LuckyModificationTrackers.roots(project)
+        if (cached.stamp != stamp || cached.rootsStamp != rootsStamp || cached.isEmptyComponents()) {
+            CACHE.remove(project, cached)
+        }
+    }
+
+    /**
+     * 图标刷新专用的组件重扫：在后台读操作内调用。
+     *
+     * 快照有效且组件非空时直接复用（不丢弃缓存、不触发全项目扫描）；
+     * 快照过期、尚未计算或上次为空时立即按当前版本重扫，覆盖“依赖晚于
+     * 索引就绪导致空结果被缓存”的情况。
+     */
+    fun refreshComponents(project: Project): List<LuckyComponentMetadata> {
+        if (DumbService.isDumb(project)) {
+            return emptyList()
+        }
+        val stamp = LuckyModificationTrackers.structure(project).modificationCount
+        val rootsStamp = LuckyModificationTrackers.roots(project)
+        val cached = CACHE[project]
+        if (cached != null && cached.stamp == stamp && cached.rootsStamp == rootsStamp) {
+            val components = cached.components
+            if (components.isNotEmpty()) {
+                return components
+            }
+            CACHE.remove(project, cached)
+        }
+        val refreshed = Snapshot(stamp, rootsStamp, project)
+        val components = refreshed.components
+        CACHE[project] = refreshed
+        return components
+    }
+
     private fun snapshot(project: Project): Snapshot? {
         if (DumbService.isDumb(project)) {
             return null
@@ -226,6 +268,9 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
         }
 
         val components: List<LuckyComponentMetadata> get() = componentsLazy.value
+
+        fun isEmptyComponents(): Boolean =
+            componentsLazy.isInitialized() && componentsLazy.value.isEmpty()
 
         /**
          * 符号身份签名：名字、种类与组件身份不变时，补全、检查与行标记的
@@ -382,9 +427,11 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
 
         val carriers = ArrayDeque<PsiClass>()
         val visited = HashSet<String>()
+        val classSearchCache = HashMap<String, List<PsiClass>>()
+        val elementSearchCache = HashMap<String, List<PsiModifierListOwner>>()
 
         // 直接标注的类/接口；注解声明作为元注解载体继续向下传播
-        for (psiClass in searchClasses(annotation, project)) {
+        for (psiClass in searchClasses(annotation, project, classSearchCache)) {
             val declared = annotationOf(psiClass, LUCKY_COMPONENT)
             putComponent(
                 result, psiClass, typeOf(declared), "class", true,
@@ -395,7 +442,7 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
             }
         }
         // 方法上直接标注：方法所在类是组件
-        for (method in searchElements(annotation, project, PsiMethod::class.java)) {
+        for (method in searchElements(annotation, project, PsiMethod::class.java, elementSearchCache)) {
             if (method is PsiMethod) {
                 val declared = annotationOf(method, LUCKY_COMPONENT)
                 method.containingClass?.let {
@@ -413,20 +460,20 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
             val type = typeOf(declared)
             val group = groupOf(declared)
             val priority = priorityOf(declared)
-            for (user in searchClasses(carrier, project)) {
+            for (user in searchClasses(carrier, project, classSearchCache)) {
                 putComponent(result, user, type, "annotation", false, group, priority)
                 if (user.isAnnotationType && visited.add(user.qualifiedName ?: user.name ?: "")) {
                     carriers += user
                 }
             }
-            for (method in searchElements(carrier, project, PsiMethod::class.java)) {
+            for (method in searchElements(carrier, project, PsiMethod::class.java, elementSearchCache)) {
                 if (method is PsiMethod) {
                     method.containingClass?.let { putComponent(result, it, type, "annotation", false, group, priority) }
                 }
             }
         }
         // jar 中的组合注解链不保证能被索引向上追溯，按固定注解清单兜底
-        scanComponentRoots(project, result)
+        scanComponentRoots(project, result, classSearchCache, elementSearchCache)
         return result.values.toList()
     }
 
@@ -440,20 +487,22 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
      */
     private fun scanComponentRoots(
         project: Project,
-        result: MutableMap<String, LuckyComponentMetadata>
+        result: MutableMap<String, LuckyComponentMetadata>,
+        classSearchCache: MutableMap<String, List<PsiClass>> = HashMap(),
+        elementSearchCache: MutableMap<String, List<PsiModifierListOwner>> = HashMap()
     ) {
         for (root in COMPONENT_ROOTS) {
             val annotation = findClass(project, root.annotation) ?: continue
             // 根注解声明自身的 group/priority；只有注解链语义与根类型一致时才采用，
             // 避免 legacy AUTO 注解被元注解链上的 API 声明覆盖
             val attributes = componentAttributesOf(annotation)?.takeIf { it.type == root.type }
-            for (psiClass in searchClasses(annotation, project)) {
+            for (psiClass in searchClasses(annotation, project, classSearchCache)) {
                 putComponent(
                     result, psiClass, root.type, "root", false,
                     attributes?.group, attributes?.priority
                 )
             }
-            for (method in searchElements(annotation, project, PsiMethod::class.java)) {
+            for (method in searchElements(annotation, project, PsiMethod::class.java, elementSearchCache)) {
                 if (method is PsiMethod) {
                     method.containingClass?.let {
                         putComponent(
@@ -757,20 +806,47 @@ object SpelRuntimeSymbols : ProjectSpelSymbolSource {
         JavaPsiFacade.getInstance(project).findClass(fqName, GlobalSearchScope.allScope(project))
     }.getOrNull()
 
-    private fun searchClasses(annotation: PsiClass, project: Project): List<PsiClass> = runCatching {
-        AnnotatedElementsSearch.searchPsiClasses(annotation, GlobalSearchScope.allScope(project)).findAll()
-            .toList()
-    }.getOrElse { emptyList() }
+    private fun searchClasses(
+        annotation: PsiClass,
+        project: Project,
+        cache: MutableMap<String, List<PsiClass>>? = null
+    ): List<PsiClass> {
+        val key = cache?.let { annotation.qualifiedName ?: annotation.name }
+        if (cache != null && key != null) {
+            cache[key]?.let { return it }
+        }
+        val found = runCatching {
+            AnnotatedElementsSearch.searchPsiClasses(annotation, GlobalSearchScope.allScope(project)).findAll()
+                .toList()
+        }.getOrElse { emptyList() }
+        if (cache != null && key != null) {
+            cache[key] = found
+        }
+        return found
+    }
 
     private fun searchElements(
         annotation: PsiClass,
         project: Project,
-        elementType: Class<out PsiModifierListOwner>
-    ): List<PsiModifierListOwner> = runCatching {
-        AnnotatedElementsSearch.searchElements(annotation, GlobalSearchScope.allScope(project), elementType)
-            .findAll()
-            .toList()
-    }.getOrElse { emptyList() }
+        elementType: Class<out PsiModifierListOwner>,
+        cache: MutableMap<String, List<PsiModifierListOwner>>? = null
+    ): List<PsiModifierListOwner> {
+        val key = cache?.let {
+            "${annotation.qualifiedName ?: annotation.name}#${elementType.name}"
+        }
+        if (cache != null && key != null) {
+            cache[key]?.let { return it }
+        }
+        val found = runCatching {
+            AnnotatedElementsSearch.searchElements(annotation, GlobalSearchScope.allScope(project), elementType)
+                .findAll()
+                .toList()
+        }.getOrElse { emptyList() }
+        if (cache != null && key != null) {
+            cache[key] = found
+        }
+        return found
+    }
 
     /** 注解按全限定名解析；类尚未解析时按简单名退化匹配。 */
     private fun annotationOf(owner: PsiModifierListOwner, fqName: String): PsiAnnotation? {

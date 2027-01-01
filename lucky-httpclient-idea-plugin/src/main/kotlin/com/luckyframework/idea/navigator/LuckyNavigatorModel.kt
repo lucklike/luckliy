@@ -1,6 +1,8 @@
 package com.luckyframework.idea.navigator
 
+import com.intellij.facet.FacetManager
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.module.Module
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.module.ModuleUtilCore
 import com.intellij.openapi.progress.ProcessCanceledException
@@ -21,6 +23,7 @@ import com.intellij.psi.PsiType
 import com.intellij.psi.PsiWhiteSpace
 import com.intellij.psi.search.GlobalSearchScope
 import com.luckyframework.idea.LuckyApiMethods
+import com.luckyframework.idea.debug.container.RuntimeBeansService
 import com.luckyframework.idea.spel.settings.LuckyHttpClientSettings
 import com.luckyframework.idea.spel.symbol.SpelRuntimeSymbols
 import com.luckyframework.idea.spel.symbol.SpelSymbol
@@ -75,13 +78,29 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
     }
 
     private fun StringBuilder.appendProject(node: LuckyProjectNode) {
-        append('P').append(node.name).append('\u0001').append(node.kind).append('\u0002')
+        append('P').append(node.name).append('\u0001').append(node.kind)
+        // 懒加载容器：未推导的分组层与来源清单参与签名，推导后签名必变
+        if (node.unloaded || node.pending.isNotEmpty()) {
+            append('\u0001').append("S").append(node.pending.size)
+            node.pending.forEach { append('\u0003').append(it.className) }
+        }
+        append('\u0002')
         for (group in node.groups) {
             append('G').append(group.kind).append('\u0001')
                 .append(group.title).append('\u0001')
                 .append(group.priority).append('\u0002')
+            if (group.unloaded) {
+                append('U').append(group.sources.size).append('\u0002')
+                group.sources.forEach { append('\u0003').append(it.className) }
+                continue
+            }
             for (pkg in group.packages) {
                 append('K').append(pkg.name).append('\u0002')
+                if (pkg.unloaded) {
+                    append('U').append(pkg.sources.size).append('\u0002')
+                    pkg.sources.forEach { append('\u0003').append(it.className) }
+                    continue
+                }
                 for (component in pkg.components) {
                     append('C').append(component.qualifiedName).append('\u0001')
                         .append(component.title).append('\u0001')
@@ -89,6 +108,11 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
                         .append(component.baseUrl?.text ?: "\u0000").append('\u0001')
                         .append(component.comment?.text ?: "\u0000").append('\u0001')
                         .append(component.beanName ?: "\u0000").append('\u0002')
+                    // 未展开组件：只签名字段，方法层不参与比较
+                    if (component.unloaded) {
+                        append('U').append('\u0002')
+                        continue
+                    }
                     for (item in component.items) {
                         append('I').append(item.name).append('\u0001')
                             .append(item.subtitle ?: "\u0000").append('\u0001')
@@ -118,22 +142,24 @@ data class LuckyNavigatorModel(val projects: List<LuckyProjectNode>) {
  * 依赖 jar 中的 Lucky 组件（框架内置 API/函数以及三方扩展）先归入
  * 「External Libraries」，再按 jar 分节点，不和当前项目的源码混在一起。
  * [children] 是嵌套的子模块或子依赖库。
- * [pending] 是懒加载 jar 节点尚未构建的组件来源：构建模型时只产出 jar
- * 名称与来源清单，分组/包/组件的重活推迟到用户展开节点时
- * （见 [LuckyNavigatorModelBuilder.loadLibraryJar]）；其余节点恒为空。
+ * [pending] 是尚未推导成组的组件来源：懒加载模式下模块、外部库 jar 与
+ * Spring Beans 容器构建时只挂来源清单，分组/包/组件的分层推导推迟到
+ * 用户展开节点时（见 [LuckyNavigatorModelBuilder.deriveContainer]）。
+ * [unloaded] 标记该容器的分组层尚未构建；推导完成后为 false。
  */
 data class LuckyProjectNode internal constructor(
     val name: String,
     val groups: List<LuckyGroupNode>,
     val kind: LuckyProjectKind = LuckyProjectKind.MODULE,
     val children: List<LuckyProjectNode> = emptyList(),
-    internal val pending: List<LuckyNavigatorModelBuilder.LuckySource> = emptyList()
+    internal val pending: List<LuckyNavigatorModelBuilder.LuckySource> = emptyList(),
+    internal val unloaded: Boolean = false
 ) {
 
-    /** 该节点自身分组下的组件数。 */
-    val ownComponentCount: Int get() = groups.sumOf { it.components.size }
+    /** 该节点自身分组下的组件数（未推导分组按来源清单计数）。 */
+    val ownComponentCount: Int get() = groups.sumOf { it.componentCount }
 
-    /** 该节点及全部子节点下的组件总数（含懒加载 jar 待构建的来源），用于行内计数。 */
+    /** 该节点及全部子节点下的组件总数（含懒加载待推导的来源），用于行内计数。 */
     val componentCount: Int get() = ownComponentCount + pending.size + children.sumOf { it.componentCount }
 }
 
@@ -143,20 +169,41 @@ data class LuckyProjectNode internal constructor(
  * [title] 是文件夹名称，来自组件注解的 `group`；[priority] 越小越靠前，
  * 来自组件注解的 `priority`（同一组取组内最小值）。[kind] 只作为无法读取
  * 注解属性时的兜底类型和组件项渲染依据，不代表显示名称。
+ * [unloaded] 为真时 [sources] 是该分组的组件来源、[packages] 尚未拆分，
+ * 展开分组时才推导包层级（见 [LuckyNavigatorModelBuilder.derivePackages]）。
  */
-data class LuckyGroupNode(
+data class LuckyGroupNode internal constructor(
     val kind: LuckyGroupKind,
     val packages: List<LuckyPackageNode>,
     val title: String = kind.title,
-    val priority: Double = kind.priority
+    val priority: Double = kind.priority,
+    internal val sources: List<LuckyNavigatorModelBuilder.LuckySource> = emptyList(),
+    internal val unloaded: Boolean = false
 ) {
 
     /** 分组下的全部组件；需要平铺列表的调用方直接使用。 */
     val components: List<LuckyComponentNode> get() = packages.flatMap { it.components }
+
+    /** 分组下的组件总数（未推导包层级时按来源清单计数）。 */
+    val componentCount: Int
+        get() = if (unloaded) sources.size else packages.sumOf { it.componentCount }
 }
 
-/** 分组内的包节点：[name] 是完整包名，无包声明的组件统一使用「默认包」。 */
-data class LuckyPackageNode(val name: String, val components: List<LuckyComponentNode>)
+/**
+ * 分组内的包节点：[name] 是完整包名，无包声明的组件统一使用「默认包」。
+ * [unloaded] 为真时 [sources] 是包内组件来源、组件行尚未构建，
+ * 展开包时才产出组件行（见 [LuckyNavigatorModelBuilder.loadPackageRows]）。
+ */
+data class LuckyPackageNode internal constructor(
+    val name: String,
+    val components: List<LuckyComponentNode>,
+    internal val sources: List<LuckyNavigatorModelBuilder.LuckySource> = emptyList(),
+    internal val unloaded: Boolean = false
+) {
+
+    /** 包内组件总数（组件行未构建时按来源清单计数）。 */
+    val componentCount: Int get() = if (unloaded) sources.size else components.size
+}
 
 /**
  * 一个 Lucky 组件或 Spring Bean。
@@ -167,8 +214,11 @@ data class LuckyPackageNode(val name: String, val components: List<LuckyComponen
  * [comment] 是类声明上的注释，与接口方法注释共用折叠展示逻辑。
  * [beanName] 非空时该节点是容器真实单例（invokeMode=bean）；[icon] 是
  * Spring 插件给出的 Bean 图标，社区版为 null 由视图层回退。
+ * [unloaded] 为真时该行只推导到组件层，方法/函数项尚未收集，
+ * 展开组件才补全（见 [LuckyNavigatorModelBuilder.loadComponentItems]）；
+ * [source] 保留构建来源，供补全时复用同一建模口径。
  */
-data class LuckyComponentNode(
+data class LuckyComponentNode internal constructor(
     val title: String,
     val qualifiedName: String,
     val subtitle: String?,
@@ -177,7 +227,9 @@ data class LuckyComponentNode(
     val baseUrl: LuckyPathPresentation? = null,
     val comment: LuckyComment? = null,
     val beanName: String? = null,
-    val icon: javax.swing.Icon? = null
+    val icon: javax.swing.Icon? = null,
+    internal val unloaded: Boolean = false,
+    internal val source: LuckyNavigatorModelBuilder.LuckySource? = null
 )
 
 /**
@@ -274,9 +326,21 @@ class LuckyNavigatorModelBuilder {
     private val springBeanComponents = HashMap<String, List<LuckyComponentNode>>()
 
     /**
+     * 模块名 → 上次扫描出的源码 Bean 来源清单（懒加载骨架复用）：
+     * 有缓存的容器展开时纯推导即可，不再触碰 Spring 模型。
+     */
+    private val springBeanSources = HashMap<String, List<LuckySource>>()
+
+    /** 上次容器扫描发现的框架 Bean：库名 → 来源清单，骨架挂进外部库 jar。 */
+    private val frameworkBeanJars = LinkedHashMap<String, List<LuckySource>>()
+
+    /**
      * 一个 Bean 声明。同一实现类可以注册多个 Bean（`@Bean` 方法、多名字），
      * 所以 Bean 项以 类全限定名+主名 去重，[beanName] 决定运行期 getBean 的目标；
      * 非 Bean 来源该字段为 null。
+     *
+     * [className] 是构建时就读出的全限定名字符串：懒加载骨架的分组/包/组件行
+     * 推导只消费该字符串，在 EDT 上执行也不会触碰 PSI。
      */
     internal class LuckySource(
         val psiClass: PsiClass,
@@ -287,7 +351,8 @@ class LuckyNavigatorModelBuilder {
         val beanName: String? = null,
         val beanIcon: javax.swing.Icon? = null,
         /** 框架 Bean 只展示自身声明的浅层方法清单，跳过 HTTP 探测与注释读取。 */
-        val shallowBeanItems: Boolean = false
+        val shallowBeanItems: Boolean = false,
+        val className: String = psiClass.qualifiedName ?: psiClass.name ?: ""
     )
 
     /**
@@ -348,6 +413,157 @@ class LuckyNavigatorModelBuilder {
             nodes += externalLibrariesNode(project, librarySources, beanJarSources, previousLibrary)
         }
         return LuckyNavigatorModel(nodes)
+    }
+
+    /**
+     * 懒加载骨架：初始只产出模块层级与「哪里可能有内容」。
+     *
+     * 与 [build] 共享三路组件来源与库/源码划分，但只把来源清单挂进
+     * [LuckyProjectNode.pending]：分组/包/组件层一律等视图层按展开事件
+     * 逐层调用 [deriveContainer]、[derivePackages]、[loadPackageRows]、
+     * [loadComponentItems] 推导；Spring Bean 清单整体推迟到容器展开
+     * （[loadSpringBeanSources]），骨架只用廉价探针判断容器节点是否展示。
+     * 未脏模块直接复用 [previous] 的已加载子树；必须在 read action 中调用。
+     */
+    fun buildSkeleton(
+        project: Project,
+        previous: LuckyNavigatorModel? = null,
+        dirtyModules: Set<String>? = null
+    ): LuckyNavigatorModel {
+        if (!LuckyHttpClientSettings.getInstance().isEnabled || DumbService.isDumb(project)) {
+            return LuckyNavigatorModel(emptyList())
+        }
+        val sources = LinkedHashMap<String, LuckySource>()
+        collectComponents(project, sources)
+        collectStdClients(project, sources)
+        collectFunctionClasses(project, sources)
+        val (librarySources, moduleSources) = sources.values
+            .partition { isLibraryClass(project, it.psiClass) }
+        val previousByName = if (previous != null && dirtyModules != null) {
+            projectNodesByName(previous)
+        } else {
+            emptyMap()
+        }
+        val nodes = ArrayList<LuckyProjectNode>()
+        nodes += skeletonModuleNodes(project, moduleSources, previousByName, dirtyModules, sources.keys)
+        // 框架 Bean 的 jar 分组只在容器扫描过之后可见：骨架直接复用上次扫描缓存，
+        // 不再触发 Spring 模型读取；未扫过的外部库 jar 保持纯来源清单
+        if (librarySources.isNotEmpty() || frameworkBeanJars.isNotEmpty()) {
+            val previousLibrary = previous?.projects
+                ?.firstOrNull { it.kind == LuckyProjectKind.LIBRARY }
+            nodes += externalLibrariesNode(
+                project,
+                librarySources,
+                frameworkBeanJars.map { it.key to it.value },
+                previousLibrary
+            )
+        }
+        return LuckyNavigatorModel(nodes)
+    }
+
+    /**
+     * 懒加载骨架的模块树：结构与 [moduleNodes] 一致，节点只挂来源清单。
+     *
+     * 模块自身即使没有 Lucky 组件，只要 Spring 探针为真也要保留（容器
+     * 挂在它下面）；探针只查兜底索引 / Spring facet / 运行期容器，
+     * 不做 Spring 模型扫描。
+     */
+    private fun skeletonModuleNodes(
+        project: Project,
+        sources: List<LuckySource>,
+        previousByName: Map<String, LuckyProjectNode>,
+        dirtyModules: Set<String>?,
+        luckyNames: Set<String>
+    ): List<LuckyProjectNode> {
+        val byModule = sources.groupBy { moduleNameOf(project, it.psiClass) }
+        val modules = ModuleManager.getInstance(project).modules
+        val moduleNames = modules.map { it.name }
+        val locations = modules.mapNotNull { module ->
+            ModuleRootManager.getInstance(module).contentRoots.firstOrNull()
+                ?.let { LuckyModuleLocation(module.name, it.path) }
+        }
+        val parentOf = moduleParentsOf(locations)
+        val childrenOf = parentOf.entries.groupBy({ it.value }, { it.key })
+        val topLevel = LinkedHashSet<String>()
+        topLevel += moduleNames.filter { it !in parentOf }
+        // 没有内容根的源码模块（极少见）无法参与嵌套，作为顶层节点处理
+        topLevel += byModule.keys.filter { name -> locations.none { it.name == name } }
+
+        fun subtreeDirty(name: String, seen: MutableSet<String>): Boolean {
+            if (!seen.add(name)) {
+                return false
+            }
+            if (name in dirtyModules.orEmpty()) {
+                return true
+            }
+            return childrenOf[name].orEmpty().any { subtreeDirty(it, seen) }
+        }
+
+        val probed = HashMap<String, Boolean>()
+        /** 骨架阶段该模块是否可能出现 Bean（决定是否展示容器节点）。 */
+        fun mayHaveBeans(name: String): Boolean = probed.getOrPut(name) {
+            if (springBeanSources[name]?.isNotEmpty() == true) {
+                return@getOrPut true
+            }
+            val module = modules.firstOrNull { it.name == name } ?: return@getOrPut false
+            runCatching {
+                SpringBeanModelBridge.hasIndexBeans(module) ||
+                    FacetManager.getInstance(module).allFacets.any {
+                        it.type.getStringId() == SPRING_FACET_ID
+                    } ||
+                    RuntimeBeansService.getInstance(project).beans(module.name) != null
+            }.getOrDefault(false)
+        }
+
+        val visited = HashSet<String>()
+        fun nodeOf(name: String): LuckyProjectNode? {
+            if (!visited.add(name)) {
+                return null
+            }
+            if (dirtyModules != null && !subtreeDirty(name, HashSet())) {
+                previousByName[name]?.let { return it }
+            }
+            val children = childrenOf[name].orEmpty()
+                .sortedWith(String.CASE_INSENSITIVE_ORDER)
+                .mapNotNull { nodeOf(it) }
+            val pending = byModule[name].orEmpty()
+            val beanContainer = springBeanContainerSkeleton(name, mayHaveBeans(name))
+            val node = LuckyProjectNode(
+                name,
+                emptyList(),
+                LuckyProjectKind.MODULE,
+                children + listOfNotNull(beanContainer),
+                pending,
+                unloaded = true
+            )
+            return node.takeIf { it.componentCount > 0 }
+        }
+
+        return topLevel.sortedWith(String.CASE_INSENSITIVE_ORDER).mapNotNull { nodeOf(it) }
+    }
+
+    /**
+     * Spring Beans 容器的骨架节点：只带缓存来源（推导过）或空清单（待扫描）。
+     *
+     * 扫描结果按模块缓存在构建器里；本轮已扫过则把来源直接挂进
+     * [LuckyProjectNode.pending]，容器展开纯推导；没扫过但探针为真时
+     * 容器仍需展示，展开时调用 [loadSpringBeanSources] 补扫。
+     */
+    private fun springBeanContainerSkeleton(moduleName: String, hasBeans: Boolean): LuckyProjectNode? {
+        val cached = springBeanSources[moduleName]
+        if (cached != null && cached.isNotEmpty()) {
+            return LuckyProjectNode(
+                SPRING_BEANS, emptyList(), LuckyProjectKind.SPRING_BEANS,
+                emptyList(), cached, unloaded = true
+            )
+        }
+        if (!hasBeans) {
+            return null
+        }
+        return LuckyProjectNode(
+            SPRING_BEANS, emptyList(), LuckyProjectKind.SPRING_BEANS,
+            emptyList(), emptyList(), unloaded = true
+        )
     }
 
     /**
@@ -477,7 +693,7 @@ class LuckyNavigatorModelBuilder {
      * 懒加载：jar 节点构建时只把组件来源装进 [LuckyProjectNode.pending]，
      * 不展开分组/包/组件；[previousLibrary] 是上一轮的库节点，其中已加载
      * 完且本轮没有框架 Bean 的 jar 直接复用，其余一律回到未加载状态，
-     * 等视图层调用 [loadLibraryJar] 再构建内容。
+     * 等视图层调用 [deriveContainer] 再构建内容。
      */
     internal fun externalLibrariesNode(
         project: Project,
@@ -514,17 +730,227 @@ class LuckyNavigatorModelBuilder {
     }
 
     /**
-     * 懒加载构建单个外部库 jar 节点的完整内容。
+     * 展开容器：把来源清单推导成分组（纯字符串，可在 EDT 直接调用）。
      *
-     * 必须在 read action 中调用；节点已加载（pending 为空）时原样返回。
-     * 单个组件 PSI 读取失败只跳过该组件（[projectNode] 内按组件兜底）。
+     * 模块/依赖 jar 展开后先呈现分组行，包层等分组展开再拆；Spring Beans
+     * 容器没有分组行（视图层直接渲染包），一次推导到包层。推导只消费
+     * [LuckySource] 的字符串字段，不触碰 PSI。
      */
-    internal fun loadLibraryJar(project: Project, jar: LuckyProjectNode): LuckyProjectNode =
-        if (jar.pending.isEmpty()) {
-            jar
-        } else {
-            projectNode(project, jar.name, jar.pending, LuckyProjectKind.JAR)
+    fun deriveContainer(container: LuckyProjectNode): LuckyProjectNode {
+        if (!container.unloaded && container.pending.isEmpty()) {
+            return container
         }
+        // 未扫描的 Spring Beans 容器没有来源清单，推导无意义，等扫描结果回填
+        if (container.kind == LuckyProjectKind.SPRING_BEANS &&
+            container.pending.isEmpty() && container.groups.isEmpty()
+        ) {
+            return container
+        }
+        val groups = if (container.pending.isEmpty()) {
+            container.groups
+        } else {
+            stubGroups(container.pending, flattenPackages = container.kind == LuckyProjectKind.SPRING_BEANS)
+        }
+        return container.copy(groups = groups, pending = emptyList(), unloaded = false)
+    }
+
+    /** 展开分组：把来源清单拆成未加载的包节点（纯字符串）。 */
+    fun derivePackages(group: LuckyGroupNode): LuckyGroupNode {
+        if (!group.unloaded) {
+            return group
+        }
+        return group.copy(
+            unloaded = false,
+            packages = stubPackages(group.sources, group.kind)
+        )
+    }
+
+    /**
+     * 展开包：为包内来源构建组件行（先纯推导占位，可在 EDT 调用）。
+     *
+     * 行内容只有名称、Bean 名与包名副标题；baseUrl 富文本与类注释需要
+     * 读 PSI，由视图层随后调用 [loadPackageRows] 在后台补齐。
+     */
+    fun derivePackageRows(pkg: LuckyPackageNode): LuckyPackageNode {
+        if (!pkg.unloaded) {
+            return pkg
+        }
+        return pkg.copy(unloaded = false, components = stubComponents(pkg.sources))
+    }
+
+    /**
+     * 后台补齐包内组件行的类级信息（baseUrl、注释、副标题）。
+     *
+     * 必须在 read action 中调用；已带方法项的组件（搜索阶段单独加载过）
+     * 原样保留，不覆盖回未加载状态。
+     */
+    fun loadPackageRows(project: Project, pkg: LuckyPackageNode): LuckyPackageNode {
+        val rows = pkg.sources.mapNotNull { source ->
+            runCatching { componentNode(project, source, withItems = false) }
+                .onFailure {
+                    if (it is ProcessCanceledException) throw it
+                    logger.warn("Cannot build the Lucky component row ${source.className}", it)
+                }
+                .getOrNull()
+        }
+        val loadedByIdentity = pkg.components
+            .filterNot { it.unloaded }
+            .associateBy { componentIdentity(it) }
+        return pkg.copy(
+            unloaded = false,
+            components = rows.map { loadedByIdentity[componentIdentity(it)] ?: it }
+        )
+    }
+
+    /**
+     * 展开组件：补全方法/函数项，产出完整组件节点。
+     *
+     * 必须在 read action 中调用；来源丢失（外部构造的节点）时原样返回。
+     */
+    fun loadComponentItems(project: Project, component: LuckyComponentNode): LuckyComponentNode {
+        val source = component.source ?: return component
+        if (!component.unloaded) {
+            return component
+        }
+        return runCatching { componentNode(project, source) }
+            .onFailure {
+                if (it is ProcessCanceledException) throw it
+                logger.warn("Cannot build the Lucky component items ${source.className}", it)
+            }
+            .getOrNull() ?: component
+    }
+
+    /** 组件行的身份键：同一实现类可能注册多个 Bean，按 类名+Bean 名区分。 */
+    internal fun componentIdentity(component: LuckyComponentNode): String =
+        component.qualifiedName + '#' + component.beanName.orEmpty()
+
+    /**
+     * 容器扫描结果：模块自己的源码 Bean 来源 + 类在依赖 jar 里的框架 Bean
+     * （库名 → 来源清单，需并入外部库 jar 节点）。
+     */
+    internal class SpringBeanScan internal constructor(
+        val moduleSources: List<LuckySource>,
+        val frameworkJars: List<Pair<String, List<LuckySource>>>
+    )
+
+    /**
+     * 展开未扫描过的 Spring Beans 容器：扫描该模块的 Bean 清单。
+     *
+     * 必须在 read action 中调用；这是全导航树最重的一步（Spring 模型 +
+     * 运行期校正），因此整体推迟到用户点开容器。结果按模块缓存，
+     * 供后续骨架构建直接推导；扫描不可用（桥接缺失）时返回 null。
+     */
+    internal fun loadSpringBeanSources(
+        project: Project,
+        moduleName: String,
+        luckyNames: Set<String>
+    ): SpringBeanScan? {
+        val module = ModuleManager.getInstance(project).findModuleByName(moduleName) ?: return null
+        val split = runCatching { beanSourcesOf(project, module, luckyNames) }
+            .onFailure {
+                if (it is ProcessCanceledException) throw it
+                logger.warn("Cannot scan the Spring Beans of module $moduleName", it)
+            }
+            .getOrNull() ?: return null
+        springBeanSources[moduleName] = split.first
+        split.second.forEach { (jar, list) -> frameworkBeanJars[jar] = list }
+        return SpringBeanScan(split.first, split.second)
+    }
+
+    /** 当前构建器已知的 Lucky 组件全限定名（容器扫描时排除重复展示）。 */
+    fun luckyComponentNames(project: Project): Set<String> {
+        val names = HashSet<String>()
+        val sources = LinkedHashMap<String, LuckySource>()
+        collectComponents(project, sources)
+        collectStdClients(project, sources)
+        collectFunctionClasses(project, sources)
+        names += sources.keys
+        return names
+    }
+
+    /** 来源清单 → 分组桩；[flattenPackages] 时一并拆到包层（Spring 容器用）。 */
+    private fun stubGroups(sources: List<LuckySource>, flattenPackages: Boolean): List<LuckyGroupNode> {
+        val groups = sources
+            .groupBy { it.group }
+            .map { (title, list) ->
+                LuckyGroupNode(
+                    kind = list.first().kind,
+                    packages = if (flattenPackages) stubPackages(list, list.first().kind) else emptyList(),
+                    title = title,
+                    priority = list.minOf { it.priority },
+                    sources = list.sortedBy { it.className.substringAfterLast('.') },
+                    unloaded = !flattenPackages
+                )
+            }
+            .sortedWith(compareBy({ it.priority }, { it.title.lowercase() }))
+        return groups
+    }
+
+    /** 来源清单 → 未加载包桩：包名取类全限定名的字符串前缀。 */
+    private fun stubPackages(sources: List<LuckySource>, kind: LuckyGroupKind): List<LuckyPackageNode> =
+        sources
+            .groupBy { sourcePackageOf(it) }
+            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+            .map { (pkg, list) ->
+                LuckyPackageNode(
+                    pkg,
+                    emptyList(),
+                    list.sortedBy { it.className.substringAfterLast('.') },
+                    unloaded = true
+                )
+            }
+
+    /** 来源清单 → 未加载组件行（纯字符串推导，不读 PSI）。 */
+    private fun stubComponents(sources: List<LuckySource>): List<LuckyComponentNode> =
+        sources.map { source ->
+            val className = source.className
+            val pkg = sourcePackageOf(source)
+            LuckyComponentNode(
+                title = className.substringAfterLast('.'),
+                qualifiedName = className,
+                subtitle = if (source.beanName != null) {
+                    listOfNotNull(source.beanName, pkg.takeIf { it != DEFAULT_PACKAGE }).joinToString(" \u00b7 ")
+                } else {
+                    pkg.takeIf { it != DEFAULT_PACKAGE }
+                },
+                psiClass = source.psiClass,
+                items = emptyList(),
+                beanName = source.beanName,
+                icon = source.beanIcon,
+                unloaded = true,
+                source = source
+            )
+        }
+
+    /** 包名（字符串口径，与 [packageOf] 一致）；无包声明回退默认包。 */
+    private fun sourcePackageOf(source: LuckySource): String =
+        source.className.substringBeforeLast('.', "").ifEmpty { DEFAULT_PACKAGE }
+
+    /**
+     * 搜索第一段（即时）：把整个模型纯字符串推导到组件行层。
+     *
+     * 类名/包名/分组名命中的结果立即可见；方法路径与注释需要组件项，
+     * 由视图层第二段后台加载后追加命中。EDT 可调用，不触碰 PSI。
+     */
+    fun deriveForSearch(model: LuckyNavigatorModel): LuckyNavigatorModel {
+        fun derive(node: LuckyProjectNode): LuckyProjectNode {
+            val derived = if (node.kind == LuckyProjectKind.SPRING_BEANS && node.pending.isEmpty()) {
+                // 未扫描的 Bean 容器没有可推导的清单，保持原样等扫描结果
+                node
+            } else {
+                deriveContainer(node)
+            }
+            val groups = derived.groups.map { group ->
+                val packages = derivePackages(group)
+                packages.copy(packages = packages.packages.map { derivePackageRows(it) })
+            }
+            return derived.copy(
+                groups = groups,
+                children = derived.children.map { derive(it) }
+            )
+        }
+        return LuckyNavigatorModel(model.projects.map { derive(it) })
+    }
 
     /** 依赖库名称（如 `Maven: ...`）；拿不到库信息时回退到 jar 文件名。 */
     private fun libraryNameOf(project: Project, psiClass: PsiClass): String {
@@ -665,47 +1091,22 @@ class LuckyNavigatorModelBuilder {
             } else {
                 null
             }
-            val beans = runCatching { SpringBeanModelBridge.beansOfModule(module) }
+            val split = runCatching { beanSourcesOf(project, module, luckyNames) }
                 .onFailure {
                     if (it is ProcessCanceledException) throw it
                 }
                 .getOrNull()
-            if (beans == null) {
+            if (split == null) {
                 // 桥接不可用时保留上次缓存，不丢该模块的源码 Bean 清单
                 cached?.takeIf { it.isNotEmpty() }?.let { moduleBeans[module.name] = it }
                 continue
             }
-            val sourceEntries = ArrayList<LuckySource>()
-            for (bean in beans) {
-                val psiClass = bean.beanClass ?: continue
-                if (psiClass.qualifiedName == null) {
-                    continue
-                }
-                val framework = isLibraryClass(project, psiClass)
-                if (!framework) {
-                    // 源码 Bean 必须属于当前模块；搜索 scope 会看到依赖/被依赖模块的
-                    // @Bean 类，不跳过会导致同一 Bean 出现在多个模块的容器中
-                    val owner = ModuleUtilCore.findModuleForPsiElement(psiClass) ?: continue
-                    if (owner.name != module.name) continue
-                    // Lucky 组件在 std/httpclient 等分组已有展示，容器里排除
-                    if (psiClass.qualifiedName in luckyNames) continue
-                }
-                val source = LuckySource(
-                    psiClass = psiClass,
-                    kind = LuckyGroupKind.SPRING_BEAN,
-                    type = TYPE_BEAN,
-                    group = if (framework) SPRING_FRAMEWORK_GROUP else SPRING_GROUP,
-                    priority = if (framework) PRIORITY_SPRING_FRAMEWORK else LuckyGroupKind.SPRING_BEAN.priority,
-                    beanName = bean.name,
-                    beanIcon = bean.icon,
-                    shallowBeanItems = framework
-                )
-                if (framework) {
-                    libraryBeans.getOrPut(libraryNameOf(project, psiClass)) { ArrayList() } += source
-                } else {
-                    sourceEntries += source
-                }
+            val sourceEntries = split.first
+            split.second.forEach { (jar, list) ->
+                frameworkBeanJars[jar] = list
+                libraryBeans.getOrPut(jar) { ArrayList() } += list
             }
+            springBeanSources[module.name] = sourceEntries
             val components = when {
                 cached != null -> cached
                 sourceEntries.isEmpty() -> emptyList()
@@ -719,6 +1120,55 @@ class LuckyNavigatorModelBuilder {
             }
         }
         return SpringBeanSplit(moduleBeans, libraryBeans.map { it.key to it.value.toList() })
+    }
+
+    /**
+     * 单模块 Bean 清单采集：Spring 模型 + 兜底索引 → 源码/框架 Bean 来源拆分。
+     *
+     * 全量构建（[springBeanNodes]）与懒加载容器扫描共用；返回 null 表示
+     * 桥接不可用、拿不到任何 Bean。源码 Bean 排除 Lucky 组件与跨模块串扰，
+     * 框架 Bean 按所属库名聚合、只走浅层方法清单。
+     */
+    private fun beanSourcesOf(
+        project: Project,
+        module: Module,
+        luckyNames: Set<String>
+    ): Pair<List<LuckySource>, List<Pair<String, List<LuckySource>>>>? {
+        val beans = SpringBeanModelBridge.beansOfModule(module) ?: return null
+        val sourceEntries = ArrayList<LuckySource>()
+        val framework = LinkedHashMap<String, MutableList<LuckySource>>()
+        for (bean in beans) {
+            val psiClass = bean.beanClass ?: continue
+            if (psiClass.qualifiedName == null) {
+                continue
+            }
+            val frameworkBean = isLibraryClass(project, psiClass)
+            if (!frameworkBean) {
+                // 源码 Bean 必须属于当前模块；搜索 scope 会看到依赖/被依赖模块的
+                // @Bean 类，不跳过会导致同一 Bean 出现在多个模块的容器中
+                val owner = ModuleUtilCore.findModuleForPsiElement(psiClass) ?: continue
+                if (owner.name != module.name) continue
+                // Lucky 组件在 std/httpclient 等分组已有展示，容器里排除
+                if (psiClass.qualifiedName in luckyNames) continue
+            }
+            val source = LuckySource(
+                psiClass = psiClass,
+                kind = LuckyGroupKind.SPRING_BEAN,
+                type = TYPE_BEAN,
+                group = if (frameworkBean) SPRING_FRAMEWORK_GROUP else SPRING_GROUP,
+                priority = if (frameworkBean) PRIORITY_SPRING_FRAMEWORK else LuckyGroupKind.SPRING_BEAN.priority,
+                beanName = bean.name,
+                beanIcon = bean.icon,
+                shallowBeanItems = frameworkBean,
+                className = psiClass.qualifiedName.orEmpty()
+            )
+            if (frameworkBean) {
+                framework.getOrPut(libraryNameOf(project, psiClass)) { ArrayList() } += source
+            } else {
+                sourceEntries += source
+            }
+        }
+        return sourceEntries to framework.map { it.key to it.value.toList() }
     }
 
     /**
@@ -786,9 +1236,18 @@ class LuckyNavigatorModelBuilder {
     private fun componentNode(project: Project, psiClass: PsiClass, type: String): LuckyComponentNode =
         componentNode(project, LuckySource(psiClass, LuckyGroupKind.OTHER, type, "", 0.0))
 
-    private fun componentNode(project: Project, source: LuckySource): LuckyComponentNode {
+    /**
+     * 组件建模。[withItems] 为 false 时只读类级信息（baseUrl、注释），
+     * 方法/函数项推迟到组件展开时再收集（懒加载的包层加载）。
+     */
+    private fun componentNode(
+        project: Project,
+        source: LuckySource,
+        withItems: Boolean = true
+    ): LuckyComponentNode {
         val psiClass = source.psiClass
         val items = when {
+            !withItems -> emptyList()
             source.beanName != null && source.shallowBeanItems -> shallowBeanItemsOf(psiClass, source.beanName)
             source.beanName != null -> apiItemsOf(project, psiClass, source.beanName)
             source.type == TYPE_API || source.type == TYPE_DATABASE -> apiItemsOf(project, psiClass, null)
@@ -811,7 +1270,9 @@ class LuckyNavigatorModelBuilder {
             baseUrl = baseUrl,
             comment = componentCommentOf(project, psiClass),
             beanName = source.beanName,
-            icon = source.beanIcon
+            icon = source.beanIcon,
+            unloaded = !withItems,
+            source = source
         )
     }
 
@@ -1156,6 +1617,9 @@ class LuckyNavigatorModelBuilder {
 
         /** 根注解兜底的组件来源；其分组可能来自上层注解，不能覆盖标准客户端约定。 */
         private const val SOURCE_ROOT = "root"
+
+        /** 懒加载骨架判断模块是否可能有 Bean 的 Spring facet 类型 id。 */
+        private const val SPRING_FACET_ID = "spring"
 
         /** 无包声明的组件统一归入该包节点。 */
         const val DEFAULT_PACKAGE = "Default Package"

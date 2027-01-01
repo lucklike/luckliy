@@ -32,6 +32,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
 import com.intellij.openapi.ui.InputValidatorEx
 import com.intellij.openapi.ui.Messages
+import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.JBPopupListener
+import com.intellij.openapi.ui.popup.LightweightWindowEvent
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
@@ -106,6 +109,8 @@ import java.awt.Color
 import java.awt.Component
 import java.awt.Container
 import java.awt.Cursor
+import java.awt.GridBagConstraints
+import java.awt.GridBagLayout
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Graphics
@@ -137,7 +142,6 @@ import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.JTree
 import javax.swing.KeyStroke
-import javax.swing.ScrollPaneConstants
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.Timer
@@ -304,14 +308,14 @@ class LuckyNavigatorPanel(
     private var lastQueries: List<String> = emptyList()
 
     /**
-     * 已发起后台加载、尚未回填的外部库 jar：jar 名 → 调度时间戳。
+     * 已发起加载、尚未回填的懒加载任务：节点 key → 调度时间戳。
      *
-     * 时间戳既作在途任务的归属标记（旧任务的回调不清除新任务的标记），
-     * 又用于超时兜底：任务被 dumb 模式取消时平台不回调，超过
-     * [JAR_LOAD_STALE_MS] 视为丢失，允许重新调度，占位不会永久停在 Loading…；
-     * 刷新开始时整体清空。
+     * key 覆盖容器/分组/包/组件四类（见 [PendingLoad.key]）。时间戳既作
+     * 在途任务的归属标记（旧任务的回调不清除新任务的标记），又用于超时
+     * 兜底：任务被 dumb 模式取消时平台不回调，超过 [NODE_LOAD_STALE_MS]
+     * 视为丢失，允许重新调度，占位不会永久停在 Loading…；刷新开始时整体清空。
      */
-    private val jarLoadsInProgress = HashMap<String, Long>()
+    private val nodeLoadsInProgress = HashMap<String, Long>()
 
     /** 最近一次完整模型；过滤始终基于它，清空搜索框即可还原。 */
     private var lastModel = LuckyNavigatorModel(emptyList())
@@ -355,6 +359,9 @@ class LuckyNavigatorPanel(
     @Volatile
     private var restoringDebugSession = false
 
+    /** 批量关闭标签期间抑制选择变化触发的延迟面板构造，避免为即将关闭的标签建面板。 */
+    private var batchClosingDebugTabs = false
+
     /** 后台解析目标、尚未展示到调试页的打开请求数；大于 0 时在调试页展示打开提示。 */
     private val pendingDebugOpens = AtomicInteger(0)
 
@@ -370,8 +377,20 @@ class LuckyNavigatorPanel(
     /** 最近一次应用到调试页的统一左缩进；-1 表示尚未测量。 */
     private var appliedLeftInset = -1
 
-    /** 一个调试页及其对应标签页。 */
-    private class DebugTab(val panel: DebugNavigatorPanel) {
+    /**
+     * 一个调试页及其对应标签页。
+     *
+     * 会话恢复时先只创建标签与目标信息，把面板构造延迟到首次展示（选中的标签
+     * 在真正切到 Debug 页或用户点击标签时再建造），避免启动时在 EDT 上一次性
+     * 构造所有已保存调试页；其余场景下 [panel] 创建标签时即存在。
+     * 未构造面板前保留恢复时的持久化布局快照，会话保存直接沿用它，不丢布局。
+     */
+    private class DebugTab(
+        var panel: DebugNavigatorPanel?,
+        val target: DebugTarget,
+        val siblings: List<DebugTarget>,
+        var persisted: DebugSessionStore.PersistedDebugTab? = null
+    ) {
         /** 对应标签页；关闭与切换目标时按它定位。 */
         var info: TabInfo? = null
     }
@@ -434,8 +453,14 @@ class LuckyNavigatorPanel(
     /** 容器栏中按模块名索引的条目；状态变化时原地更新，不重建组件。 */
     private val containerChips = LinkedHashMap<String, ContainerChip>()
 
-    /** 容器栏条目容器：多个容器横向排开，放不下时横向滚动。 */
-    private val containerBarContent = JPanel(FlowLayout(FlowLayout.LEFT, 0, 0)).apply {
+    /** 栏位当前展示的容器模块名；跟随调试页模块，无调试页时保留上次选择。 */
+    private var currentContainerModule: String? = null
+
+    /** 容器栏下拉布局：所有容器条目常驻卡片面板，栏位只展示当前容器。 */
+    private val containerBarLayout = CardLayout()
+
+    /** 容器栏条目宿主：卡片式布局，切换当前容器只换可见卡片，不重建组件。 */
+    private val containerBarContent = JPanel(containerBarLayout).apply {
         isOpaque = false
         border = JBUI.Borders.empty(
             CONTAINER_BAR_PADDING_Y,
@@ -445,26 +470,16 @@ class LuckyNavigatorPanel(
         )
     }
 
-    /** 容器栏滚动区：保持单行高度，容器多时横向滚动而不是换行。 */
-    private val containerBarScroll = JBScrollPane(
-        containerBarContent,
-        ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER,
-        ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED
-    ).apply {
-        border = JBUI.Borders.empty()
-        isOpaque = false
-        viewport.isOpaque = false
-    }
-
     /**
-     * 调试页顶部的容器栏：列出所有可运行容器与状态，并直接提供启动/重启/停止。
+     * 调试页顶部的容器栏：栏位展示当前容器，点击条目展开全部容器列表
+     * （每行内嵌电源键与状态）。
      *
      * 没有可运行容器时整栏隐藏，不占用调试页空间。
      */
     private val containerBar = JPanel(BorderLayout()).apply {
         isOpaque = false
         border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
-        add(containerBarScroll, BorderLayout.CENTER)
+        add(containerBarContent, BorderLayout.WEST)
         isVisible = false
     }
 
@@ -489,18 +504,24 @@ class LuckyNavigatorPanel(
         add(LoadingHintLabel("Loading call history…"), HISTORY_LOADING_CARD)
     }
 
-    /** 收藏页：自定义收藏夹与接口收藏。 */
-    private val favoritesPanel = LuckyFavoritesPanel(
-        project,
-        onOpenItem = ::openFavoriteItem,
-        onJumpToSource = ::jumpToFavoriteSource
-    )
+    /**
+     * 收藏页：自定义收藏夹与接口收藏。
+     *
+     * 与调用记录页相同，延迟到首次切到收藏页时创建：构造收藏面板会同步读取
+     * 项目收藏存储并重建整棵树，放在工具窗初始化阶段会拖慢导航页首屏。
+     */
+    private var favoritesPanel: LuckyFavoritesPanel? = null
+
+    /** Favorites 页首次创建前的卡片宿主：先展示加载提示，创建完成后切到真实面板。 */
+    private val favoritesHost = JPanel(CardLayout()).apply {
+        add(LoadingHintLabel("Loading favorites…"), FAVORITES_LOADING_CARD)
+    }
 
     /** 顶层页签的内容卡片：只显示当前选中的导航页、调试页、收藏页或调用记录页。 */
     private val topPages = JPanel(CardLayout()).apply {
         add(navigatorPage, NAVIGATOR_CARD)
         add(debugPage, DEBUG_CARD)
-        add(favoritesPanel.component, FAVORITES_CARD)
+        add(favoritesHost, FAVORITES_CARD)
         add(historyHost, HISTORY_CARD)
     }
 
@@ -586,11 +607,11 @@ class LuckyNavigatorPanel(
         tree.toolTipText = ""
         // 行尾图标可能超出树默认的选中背景，选择变化时整树重绘以补足选区
         tree.addTreeSelectionListener { tree.repaint() }
-        // 外部库 jar 懒加载：模型里的 jar 节点只带来源清单，展开时才后台构建内容
+        // 全懒加载：模型只到容器层，展开哪个节点就只加载哪一层
         tree.addTreeExpansionListener(
             object : TreeExpansionListener {
                 override fun treeExpanded(event: TreeExpansionEvent) {
-                    pendingJarAt(event.path)?.let(::scheduleJarLoad)
+                    pendingNodeAt(event.path)?.let(::scheduleLazyLoad)
                 }
 
                 override fun treeCollapsed(event: TreeExpansionEvent) = Unit
@@ -610,6 +631,11 @@ class LuckyNavigatorPanel(
         debugPageTabs.addListener(
             object : TabsListener {
                 override fun selectionChanged(oldSelection: TabInfo?, newSelection: TabInfo?) {
+                    // 会话恢复时保留轻量占位，等真正展示时再构造面板；只有 Debug 页
+                    // 可见时选中切换才需要立刻构造，避免隐藏状态下后台选择触发重活
+                    if (!restoringDebugSession && !batchClosingDebugTabs && currentTopPage == TopPage.DEBUG) {
+                        newSelection?.let(::debugTabOf)?.let(::ensureDebugTabMaterialized)
+                    }
                     scheduleTabCloseIconRefresh()
                     // 调试页切换后同步容器条目的选中项
                     updateContainerSelection()
@@ -689,15 +715,15 @@ class LuckyNavigatorPanel(
         lastStamp = LuckyModificationTrackers.structure(project).modificationCount
         lastConfigStamp = LuckyModificationTrackers.configFiles(project).modificationCount
         lastRootsStamp = LuckyModificationTrackers.roots(project)
-        invalidateScans()
+        invalidateStaleScans()
         refresh()
         // 先展示已创建容器的状态，再后台探测项目里所有可运行容器
         rebuildContainerBar()
         discoverContainers()
         DumbService.getInstance(project).runWhenSmart {
             if (!disposed) {
-                // 首次索引期间可能缓存了空结果，智能模式后必须丢弃并重扫
-                invalidateScans()
+                // 首次索引期间可能缓存了空结果，智能模式后只丢弃过期/空快照并重扫
+                invalidateStaleScans()
                 refresh()
                 discoverContainers()
                 // 索引就绪后恢复上次打开的调试标签
@@ -725,7 +751,7 @@ class LuckyNavigatorPanel(
     private fun refreshAfterEnvironmentChange() {
         val action = {
             if (!disposed) {
-                invalidateScans()
+                invalidateStaleScans()
                 refresh()
                 updateDebugCards()
             }
@@ -760,8 +786,8 @@ class LuckyNavigatorPanel(
             return
         }
         refreshing = true
-        // 刷新会重建 jar 节点与加载状态，旧的在途结果不再回填（见 [applyJarLoaded]）
-        jarLoadsInProgress.clear()
+        // 刷新会重建容器节点与加载状态，旧的在途结果不再回填（见 applyLoaded）
+        nodeLoadsInProgress.clear()
         // 扫描期间让标题栏刷新图标转起来；完成或失败都会在 ED 线程停掉
         refreshIcon.start()
         // 调试页没有标签时同步展示「扫描中」加载提示
@@ -776,26 +802,49 @@ class LuckyNavigatorPanel(
         lastStamp = LuckyModificationTrackers.structure(project).modificationCount
         lastConfigStamp = LuckyModificationTrackers.configFiles(project).modificationCount
         lastRootsStamp = LuckyModificationTrackers.roots(project)
-        AppExecutorUtil.getAppExecutorService().execute {
-            val model = runCatching {
-                ReadAction.compute<LuckyNavigatorModel, RuntimeException> {
-                    builder.build(project, previous, dirtyModules)
-                }
-            }.onFailure {
-                // 不能静默降级成空模型，否则界面只会停在空提示上，无法定位扫描失败原因
-                LOG.warn("Cannot build the Lucky navigator model", it)
-            }.getOrElse { LuckyNavigatorModel(emptyList()) }
-            ApplicationManager.getApplication().invokeLater {
-                refreshing = false
-                refreshIcon.stop()
-                if (disposed || project.isDisposed) {
-                    return@invokeLater
-                }
-                render(model)
-                updateDebugCards()
-                flushPendingRefresh()
-            }
+        submitBuild(previous, dirtyModules)
+    }
+
+    /**
+     * 用可取消的非原子读在后台构建懒加载骨架。
+     *
+     * 骨架只做索引查询与来源划分，分组/包/组件/Spring Bean 清单全部推迟
+     * 到展开时逐层加载（见 [scheduleLazyLoad]）；构建被打断时由平台透明
+     * 重跑，结果不丢；彻底失败才降级为空模型，否则界面只会停在空提示上，
+     * 无法定位扫描失败原因。
+     */
+    private fun submitBuild(previous: LuckyNavigatorModel?, dirtyModules: Set<String>?) {
+        ReadAction.nonBlocking<LuckyNavigatorModel> {
+            builder.buildSkeleton(project, previous, dirtyModules)
         }
+            .inSmartMode(project)
+            .expireWhen { disposed || project.isDisposed }
+            .finishOnUiThread(ModalityState.nonModal()) { model ->
+                finishBuild(model)
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
+            .onError { error ->
+                if (error is ProcessCanceledException) {
+                    if (!disposed && !project.isDisposed) {
+                        submitBuild(previous, dirtyModules)
+                    }
+                } else {
+                    LOG.warn("Cannot build the Lucky navigator model", error)
+                    finishBuild(LuckyNavigatorModel(emptyList()))
+                }
+            }
+    }
+
+    /** 构建结果回到 EDT：渲染并合并构建期间积累的变化。 */
+    private fun finishBuild(model: LuckyNavigatorModel) {
+        refreshing = false
+        refreshIcon.stop()
+        if (disposed || project.isDisposed) {
+            return
+        }
+        render(model)
+        updateDebugCards()
+        flushPendingRefresh()
     }
 
     /** 当前构建期间积累的变化：结束后合并成一次后续刷新。 */
@@ -821,6 +870,18 @@ class LuckyNavigatorPanel(
         StdHttpClientIndex.getInstance(project).invalidate()
     }
 
+    /**
+     * 环境事件后只丢弃过期或空快照，保留仍然有效的非空扫描结果。
+     *
+     * init/索引就绪/窗口显示会连续触发刷新，每次都清空缓存会让同一轮首屏
+     * 构建反复执行全项目注解扫描；真实结构/根变化已由版本号识别，空结果
+     * （依赖未就绪）仍会被丢弃重扫。
+     */
+    private fun invalidateStaleScans() {
+        SpelRuntimeSymbols.invalidateIfStaleOrEmpty(project)
+        StdHttpClientIndex.getInstance(project).invalidateIfStaleOrEmpty()
+    }
+
     override fun dispose() {
         // projectClosing 会提前释放面板（见 LuckyNavigatorToolWindowFactory）；
         // 平台随后释放 content 时可能再次触发，保证清理只执行一次
@@ -836,7 +897,7 @@ class LuckyNavigatorPanel(
             closeIconTrackingInstalled = false
         }
         LuckyDebugOpener.getInstance(project).detach(this)
-        debugTabs.forEach { Disposer.dispose(it.panel) }
+        debugTabs.forEach { it.panel?.let(Disposer::dispose) }
         debugTabs.clear()
         containerChips.values.forEach { it.dispose() }
         containerChips.clear()
@@ -844,7 +905,8 @@ class LuckyNavigatorPanel(
         logPanel = null
         historyPanel?.let { Disposer.dispose(it) }
         historyPanel = null
-        Disposer.dispose(favoritesPanel)
+        favoritesPanel?.let { Disposer.dispose(it) }
+        favoritesPanel = null
         structureTracker.removeStructureListener(structureListener)
         navigatorRefreshAlarm.cancelAllRequests()
         alarm.cancelAllRequests()
@@ -885,8 +947,8 @@ class LuckyNavigatorPanel(
         // 搜索态必须按新模型重新过滤。
         if (queries.isEmpty() && lastQueries.isEmpty() && signature == lastRenderedSignature && !showingPlaceholder) {
             // 树不重建也要补扫一次：在途加载可能因模型替换被作废，
-            // 展开中的未加载 jar 需要重新调度，不能停在占位上
-            loadExpandedPendingJars()
+            // 展开中的未加载节点需要重新调度，不能停在占位上
+            loadExpandedPendingNodes()
             return
         }
         lastRenderedSignature = signature
@@ -902,18 +964,19 @@ class LuckyNavigatorPanel(
     private fun renderFiltered() {
         val queries = searchField.queries
         val searching = queries.isNotEmpty()
-        // 搜索要能命中 jar 内的组件与方法：未加载的 jar 在过滤树里会被剪掉，
-        // 这里后台全量触发加载，每完成一个重新过滤（见 [applyJarLoaded]）
-        if (searching) {
-            loadAllPendingJars()
-        }
         // 普通渲染先读取用户当前的展开状态；搜索渲染不覆盖它，清空搜索后再还原
         val expanded = if (!searching && lastQueries.isEmpty()) {
             collectExpandedKeys().also { expandedKeys = it }
         } else {
             expandedKeys
         }
-        val visible = if (!searching) lastModel else LuckyNavigatorFilter.filter(lastModel, queries)
+        // 两段式渐进搜索：第一段先把骨架纯推导到组件行（类名/包名/分组
+        // 命中立即可见），第二段后台加载方法级内容后追加命中（见末尾调度）
+        val visible = if (!searching) {
+            lastModel
+        } else {
+            LuckyNavigatorFilter.filter(builder.deriveForSearch(lastModel), queries)
+        }
         val autoExpanded = if (!searching) {
             emptySet()
         } else {
@@ -947,112 +1010,544 @@ class LuckyNavigatorPanel(
         lastQueries = queries
         ensureSpinnerRunning()
         // 重建后保持折叠/展开状态恢复、键盘展开等路径不会触发展开事件，
-        // 补一次扫描：树中已展开且仍待加载的 jar 节点也要加载
+        // 补一次扫描：树中已展开且仍待加载的节点也要加载；
+        // 搜索态则按命中结果调度第二段的深层加载
         if (!searching) {
-            loadExpandedPendingJars()
+            loadExpandedPendingNodes()
+        } else {
+            scheduleSearchDeepLoad(visible)
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // 全懒加载：点击展开时才加载当前层
+    // ---------------------------------------------------------------------------------------------
+
     /**
-     * 懒加载单个外部库 jar 节点。
+     * 一次懒加载任务：展开事件命中的未加载节点。
      *
-     * 模型构建时 jar 节点只带来源清单（pending），展开时才在后台读锁中
-     * 构建分组/包/组件，避免启动与刷新期间扫几十个依赖 jar 和数百个框架
-     * Bean；完成后替换 [lastModel] 里的节点重渲染。同一 jar 名只保留一次
-     * 在途加载；任务被 dumb 模式取消时在途标记由下一次刷新统一清理，
-     * 索引未就绪时登记智能模式结束后重试。
+     * [chain] 是树路径上全部容器节点名（自顶向下，含目标所属容器）；
+     * 回填按名称链在 [lastModel] 中定位，模型被刷新重建后依旧可回填。
      */
-    private fun scheduleJarLoad(jar: LuckyProjectNode) {
-        if (disposed || project.isDisposed || jar.pending.isEmpty()) {
+    private sealed class PendingLoad {
+
+        abstract val key: String
+
+        /** 容器层：模块 / 外部库 jar / Spring Beans 容器，推导分组（容器另可触发扫描）。 */
+        data class Container(val chain: List<String>, val node: LuckyProjectNode) : PendingLoad() {
+            override val key: String get() = "container:" + chain.joinToString("/")
+        }
+
+        /** 分组层：推导包节点。 */
+        data class Group(
+            val chain: List<String>,
+            val group: LuckyGroupNode
+        ) : PendingLoad() {
+            override val key: String get() = "group:" + chain.joinToString("/") + "/" + group.title
+        }
+
+        /** 包层：先纯推导组件行，再后台补齐类级信息。 */
+        data class PackageLoad(
+            val chain: List<String>,
+            val groupTitle: String,
+            val node: LuckyPackageNode
+        ) : PendingLoad() {
+            override val key: String
+                get() = "package:" + chain.joinToString("/") + "/" + groupTitle + "/" + node.name
+        }
+
+        /** 组件层：补全方法/函数项。 */
+        data class ComponentLoad(
+            val chain: List<String>,
+            val node: LuckyComponentNode
+        ) : PendingLoad() {
+            override val key: String
+                get() = "component:" + chain.joinToString("/") + "/" +
+                    node.qualifiedName + '#' + node.beanName.orEmpty()
+        }
+    }
+
+    /** 容器节点是否需要加载：骨架未推导，或还挂着来源清单。 */
+    private fun needsContainerLoad(node: LuckyProjectNode): Boolean =
+        node.kind != LuckyProjectKind.LIBRARY && (node.unloaded || node.pending.isNotEmpty())
+
+    /** 树路径命中的最深层未加载节点；全部已加载时返回 null。 */
+    private fun pendingNodeAt(path: TreePath?): PendingLoad? {
+        if (path == null) {
+            return null
+        }
+        val chain = ArrayList<String>()
+        var container: LuckyProjectNode? = null
+        var groupTitle: String? = null
+        var unloadedGroup: LuckyGroupNode? = null
+        var unloadedPackage: LuckyPackageNode? = null
+        var unloadedComponent: LuckyComponentNode? = null
+        // 根节点（下标 0）不是模型节点；进入新容器时重置分组以下的状态
+        for (index in 1 until path.pathCount) {
+            when (val data = (path.path[index] as? DefaultMutableTreeNode)?.userObject) {
+                is NodeData.Project -> {
+                    chain += data.node.name
+                    container = data.node
+                    groupTitle = null
+                    unloadedGroup = null
+                    unloadedPackage = null
+                    unloadedComponent = null
+                }
+
+                is NodeData.Group -> {
+                    groupTitle = data.group.title
+                    unloadedComponent = null
+                    unloadedPackage = null
+                    unloadedGroup = data.group.takeIf { it.unloaded }
+                }
+
+                is NodeData.Package -> {
+                    groupTitle = data.groupTitle
+                    unloadedGroup = null
+                    unloadedComponent = null
+                    unloadedPackage = data.node.takeIf { it.unloaded }
+                }
+
+                is NodeData.PackageSeg -> {
+                    groupTitle = data.groupTitle
+                    unloadedGroup = null
+                    unloadedComponent = null
+                    unloadedPackage = data.pkg?.takeIf { it.unloaded }
+                }
+
+                is NodeData.Component -> {
+                    unloadedComponent = data.node.takeIf { it.unloaded }
+                }
+
+                else -> Unit
+            }
+        }
+        val chainSnapshot = chain.toList()
+        unloadedComponent?.let { return PendingLoad.ComponentLoad(chainSnapshot, it) }
+        unloadedPackage?.let {
+            val title = groupTitle ?: return@let
+            return PendingLoad.PackageLoad(chainSnapshot, title, it)
+        }
+        unloadedGroup?.let { return PendingLoad.Group(chainSnapshot, it) }
+        container?.takeIf(::needsContainerLoad)?.let {
+            return PendingLoad.Container(chainSnapshot, it)
+        }
+        return null
+    }
+
+    /**
+     * 调度一次逐层加载。
+     *
+     * 分组/包结构的推导是纯字符串操作，直接在 EDT 完成；Bean 容器扫描、
+     * 组件行的类级信息与条目项需要读 PSI，走可取消的非原子读后台执行，
+     * 完成回 EDT 回填。同一节点 key 只保留一次在途任务，超时视为丢失可重发。
+     */
+    private fun scheduleLazyLoad(load: PendingLoad) {
+        if (disposed || project.isDisposed) {
             return
         }
-        val stamp = System.currentTimeMillis()
-        val startedAt = jarLoadsInProgress[jar.name]
-        // 同一 jar 只保留一次在途加载；超时未回的旧任务视为已被取消，允许重发
-        if (startedAt != null && stamp - startedAt < JAR_LOAD_STALE_MS) {
+        val now = System.currentTimeMillis()
+        val startedAt = nodeLoadsInProgress[load.key]
+        if (startedAt != null && now - startedAt < NODE_LOAD_STALE_MS) {
             return
         }
-        jarLoadsInProgress[jar.name] = stamp
-        ReadAction.nonBlocking<LuckyProjectNode?> {
-            runCatching { builder.loadLibraryJar(project, jar) }
+        nodeLoadsInProgress[load.key] = now
+        when (load) {
+            is PendingLoad.Container ->
+                if (load.node.kind == LuckyProjectKind.SPRING_BEANS &&
+                    load.node.pending.isEmpty() && load.node.groups.isEmpty()
+                ) {
+                    scheduleBeanScan(load)
+                } else {
+                    runOnEdt(load.key) { applyLoaded(updateContainer(lastModel, load.chain) { builder.deriveContainer(it) }) }
+                }
+
+            is PendingLoad.Group ->
+                runOnEdt(load.key) {
+                    applyLoaded(
+                        updateContainer(lastModel, load.chain) { container ->
+                            val derived = builder.deriveContainer(container)
+                            derived.copy(
+                                groups = derived.groups.map {
+                                    if (it.title != load.group.title) {
+                                        return@map it
+                                    }
+                                    val withPackages = builder.derivePackages(it)
+                                    // 关闭包名时分组下直接渲染组件行：一并推导到行层
+                                    if (showPackageNames) {
+                                        withPackages
+                                    } else {
+                                        withPackages.copy(
+                                            packages = withPackages.packages.map { pkg ->
+                                                builder.derivePackageRows(pkg)
+                                            }
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    )
+                }
+
+            is PendingLoad.PackageLoad -> {
+                // 第一段：EDT 纯推导组件行，立即有内容
+                runOnEdt(load.key) {
+                    applyLoaded(
+                        updateContainer(lastModel, load.chain) { container ->
+                            derivePackageIn(container, load.groupTitle, load.node.name)
+                        }
+                    )
+                }
+                // 第二段：后台补齐 baseUrl/注释（在途去重）
+                val enrichKey = load.key + ":enrich"
+                val enrichStarted = nodeLoadsInProgress[enrichKey]
+                if (enrichStarted == null || now - enrichStarted >= NODE_LOAD_STALE_MS) {
+                    nodeLoadsInProgress[enrichKey] = now
+                    schedulePackageEnrich(load)
+                }
+            }
+
+            is PendingLoad.ComponentLoad -> scheduleComponentLoad(load)
+        }
+    }
+
+    /** EDT 上完成纯推导回填；[key] 的在途标记随回填结束清除。 */
+    private fun runOnEdt(key: String, block: () -> Unit) {
+        ApplicationManager.getApplication().invokeLater {
+            if (nodeLoadsInProgress[key] != null) {
+                nodeLoadsInProgress.remove(key)
+            }
+            if (!disposed && !project.isDisposed) {
+                block()
+            }
+        }
+    }
+
+    /** 回填模型变化；模型确实更新才重渲染。 */
+    private fun applyLoaded(updated: LuckyNavigatorModel?) {
+        if (updated != null && !disposed && !project.isDisposed) {
+            render(updated)
+        }
+    }
+
+    /** 容器内定位分组与包，把未加载包推导成组件行（幂等，可重复执行）。 */
+    private fun derivePackageIn(container: LuckyProjectNode, groupTitle: String, packageName: String): LuckyProjectNode {
+        val derived = builder.deriveContainer(container)
+        return derived.copy(
+            groups = derived.groups.map { group ->
+                if (group.title != groupTitle) {
+                    return@map group
+                }
+                val packages = builder.derivePackages(group)
+                packages.copy(
+                    packages = packages.packages.map {
+                        if (it.name == packageName) builder.derivePackageRows(it) else it
+                    }
+                )
+            }
+        )
+    }
+
+    /**
+     * Spring Beans 容器的后台扫描：读 Spring 模型 + 运行期校正。
+     *
+     * 这是最重的一层，只在用户点开容器时执行一次；结果回填容器并按库
+     * 并入外部库 jar 的待推导清单（已加载的 jar 不回收）。
+     */
+    private fun scheduleBeanScan(load: PendingLoad.Container) {
+        val moduleName = load.chain.getOrNull(load.chain.lastIndex - 1) ?: return
+        ReadAction.nonBlocking<LuckyNavigatorModelBuilder.SpringBeanScan?> {
+            runCatching {
+                builder.loadSpringBeanSources(project, moduleName, builder.luckyComponentNames(project))
+            }
                 .onFailure {
                     if (it is ProcessCanceledException) throw it
-                    LOG.warn("Cannot load the library jar node ${jar.name}", it)
+                    LOG.warn("Cannot scan the Spring Beans of module $moduleName", it)
                 }
                 .getOrNull()
-        }.finishOnUiThread(ModalityState.nonModal()) { loaded ->
-            if (jarLoadsInProgress[jar.name] == stamp) {
-                jarLoadsInProgress.remove(jar.name)
-            }
-            if (disposed || project.isDisposed) {
-                return@finishOnUiThread
-            }
-            if (loaded == null) {
-                // dumb 模式打断：索引就绪后按当前树里的展开态重试
-                DumbService.getInstance(project).runWhenSmart {
-                    if (!disposed) {
-                        loadExpandedPendingJars()
-                    }
+        }
+            .inSmartMode(project)
+            .expireWhen { disposed || project.isDisposed }
+            .finishOnUiThread(ModalityState.nonModal()) { scan ->
+                clearLoadKey(load.key)
+                if (disposed || project.isDisposed) {
+                    return@finishOnUiThread
                 }
-                return@finishOnUiThread
+                if (scan == null) {
+                    // dumb 模式打断：索引就绪后按当前树里的展开态重试
+                    DumbService.getInstance(project).runWhenSmart {
+                        if (!disposed) {
+                            loadExpandedPendingNodes()
+                        }
+                    }
+                    return@finishOnUiThread
+                }
+                applyBeanScan(load, scan)
             }
-            applyJarLoaded(jar, loaded)
-        }.submit(AppExecutorUtil.getAppExecutorService())
+            .submit(AppExecutorUtil.getAppExecutorService())
     }
 
-    /**
-     * 把加载完的 jar 节点回填进 [lastModel] 并重渲染。
-     *
-     * 按同名且仍未加载（pending 非空）定位：刷新重建过模型时，新节点
-     * 的 pending 是新建列表，照样能被在途结果回填，不会永久停在占位；
-     * 已加载过的 jar（pending 为空）不覆盖。
-     */
-    private fun applyJarLoaded(jar: LuckyProjectNode, loaded: LuckyProjectNode) {
-        var replaced = false
-        val projects = lastModel.projects.map { node ->
+    private fun clearLoadKey(key: String) {
+        if (nodeLoadsInProgress.containsKey(key)) {
+            nodeLoadsInProgress.remove(key)
+        }
+    }
+
+    private fun renderIfChanged(model: LuckyNavigatorModel) {
+        if (disposed || project.isDisposed) {
+            return
+        }
+        if (model !== lastModel) {
+            render(model)
+        }
+    }
+
+    /** 扫描结果回填：容器推导成包/组件行，框架 Bean 来源并入外部库 jar。 */
+    private fun applyBeanScan(
+        load: PendingLoad.Container,
+        scan: LuckyNavigatorModelBuilder.SpringBeanScan
+    ) {
+        val derived = updateContainer(lastModel, load.chain) { container ->
+            val filled = container.copy(pending = scan.moduleSources)
+            if (scan.moduleSources.isEmpty()) {
+                // 扫描确认没有源码 Bean：标记为已加载空容器，渲染时整体隐藏
+                filled.copy(unloaded = false, groups = emptyList())
+            } else {
+                builder.deriveContainer(filled)
+            }
+        } ?: lastModel
+        if (scan.frameworkJars.isEmpty()) {
+            renderIfChanged(derived)
+            return
+        }
+        var jarChanged = false
+        val projects = derived.projects.map { node ->
             if (node.kind != LuckyProjectKind.LIBRARY) {
                 return@map node
             }
-            val children = node.children.map {
-                if (!replaced && it.name == jar.name && it.pending.isNotEmpty()) {
-                    replaced = true
-                    loaded
+            var children = node.children
+            for ((jarName, sources) in scan.frameworkJars) {
+                val existing = children.indexOfFirst { it.name == jarName && it.kind == LuckyProjectKind.JAR }
+                if (existing >= 0) {
+                    val jar = children[existing]
+                    if (jar.pending.isEmpty() && !jar.unloaded && jar.groups.isNotEmpty()) {
+                        // 已加载出内容的 jar 不回收重建，仅追加计数会失真，跳过
+                        continue
+                    }
+                    val updated = jar.copy(pending = jar.pending + sources, unloaded = true)
+                    children = children.toMutableList().also { it[existing] = updated }
                 } else {
-                    it
+                    children = children + LuckyProjectNode(
+                        jarName, emptyList(), LuckyProjectKind.JAR, emptyList(), sources, unloaded = true
+                    )
                 }
+                jarChanged = true
             }
-            if (replaced) node.copy(children = children) else node
+            if (children === node.children) node else node.copy(children = children)
         }
-        if (!replaced) {
-            return
+        if (jarChanged) {
+            render(LuckyNavigatorModel(projects))
+        } else {
+            renderIfChanged(derived)
         }
-        render(LuckyNavigatorModel(projects))
     }
 
-    /** 树路径末节点若是未加载的外部库 jar，返回其模型节点。 */
-    private fun pendingJarAt(path: TreePath?): LuckyProjectNode? {
-        val data = (path?.lastPathComponent as? DefaultMutableTreeNode)?.userObject as? NodeData.Project
-        val node = data?.node ?: return null
-        return node.takeIf { it.kind == LuckyProjectKind.JAR && it.pending.isNotEmpty() }
+    /** 后台补齐包内组件行的类级信息（baseUrl、注释）。 */
+    private fun schedulePackageEnrich(load: PendingLoad.PackageLoad) {
+        val pkg = load.node
+        ReadAction.nonBlocking<LuckyPackageNode> {
+            runCatching { builder.loadPackageRows(project, pkg) }
+                .onFailure {
+                    if (it is ProcessCanceledException) throw it
+                    LOG.warn("Cannot build the Lucky package rows ${pkg.name}", it)
+                }
+                .getOrDefault(pkg)
+        }
+            .inSmartMode(project)
+            .expireWhen { disposed || project.isDisposed }
+            .finishOnUiThread(ModalityState.nonModal()) { enriched ->
+                clearLoadKey(load.key + ":enrich")
+                if (disposed || project.isDisposed || enriched === pkg) {
+                    return@finishOnUiThread
+                }
+                applyLoaded(
+                    updateContainer(lastModel, load.chain) { container ->
+                        replacePackage(container, load.groupTitle, pkg.name, enriched)
+                    }
+                )
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
     }
 
-    /** 扫描树中已展开的未加载 jar：展开恢复、键盘展开等路径不触发展开事件。 */
-    private fun loadExpandedPendingJars() {
+    /** 组件展开：后台补全方法/函数项。 */
+    private fun scheduleComponentLoad(load: PendingLoad.ComponentLoad) {
+        val component = load.node
+        ReadAction.nonBlocking<LuckyComponentNode> {
+            runCatching { builder.loadComponentItems(project, component) }
+                .onFailure {
+                    if (it is ProcessCanceledException) throw it
+                    LOG.warn("Cannot build the Lucky component items ${component.qualifiedName}", it)
+                }
+                .getOrDefault(component)
+        }
+            .inSmartMode(project)
+            .expireWhen { disposed || project.isDisposed }
+            .finishOnUiThread(ModalityState.nonModal()) { loaded ->
+                clearLoadKey(load.key)
+                if (disposed || project.isDisposed || loaded === component) {
+                    return@finishOnUiThread
+                }
+                applyLoaded(
+                    updateContainer(lastModel, load.chain) { container ->
+                        replaceComponent(container, component, loaded)
+                    }
+                )
+            }
+            .submit(AppExecutorUtil.getAppExecutorService())
+    }
+
+    /** 在容器内按 分组名+包名 替换包节点；沿途未加载层先补推导。 */
+    private fun replacePackage(
+        container: LuckyProjectNode,
+        groupTitle: String,
+        packageName: String,
+        loaded: LuckyPackageNode
+    ): LuckyProjectNode {
+        val derived = builder.deriveContainer(container)
+        return derived.copy(
+            groups = derived.groups.map { group ->
+                if (group.title != groupTitle) {
+                    return@map group
+                }
+                val packages = builder.derivePackages(group)
+                packages.copy(
+                    packages = packages.packages.map {
+                        if (it.name == packageName) loaded else it
+                    }
+                )
+            }
+        )
+    }
+
+    /**
+     * 在容器内替换组件行；搜索阶段命中的是纯推导副本，[lastModel] 里
+     * 对应层可能尚未物化，先按名称链补推导再替换。
+     */
+    private fun replaceComponent(
+        container: LuckyProjectNode,
+        component: LuckyComponentNode,
+        loaded: LuckyComponentNode
+    ): LuckyProjectNode {
+        val derived = builder.deriveContainer(container)
+        return derived.copy(
+            groups = derived.groups.map { group ->
+                val packages = builder.derivePackages(group)
+                packages.copy(
+                    packages = packages.packages.map { pkg ->
+                        val rows = builder.derivePackageRows(pkg)
+                        if (rows.components.none { it.qualifiedName == component.qualifiedName && it.beanName == component.beanName }) {
+                            return@map rows
+                        }
+                        rows.copy(
+                            components = rows.components.map {
+                                if (it.qualifiedName == component.qualifiedName &&
+                                    it.beanName == component.beanName
+                                ) loaded else it
+                            }
+                        )
+                    }
+                )
+            }
+        )
+    }
+
+    /**
+     * 按容器名称链（自顶向下）定位并更新模型节点。
+     *
+     * 更新函数返回 null 表示未命中该分支；命中即返回重建后的整树模型。
+     */
+    private fun updateContainer(
+        model: LuckyNavigatorModel,
+        chain: List<String>,
+        update: (LuckyProjectNode) -> LuckyProjectNode?
+    ): LuckyNavigatorModel? {
+        if (chain.isEmpty()) {
+            return null
+        }
+        fun visit(node: LuckyProjectNode, index: Int): LuckyProjectNode? {
+            if (node.name != chain[index]) {
+                return null
+            }
+            if (index == chain.lastIndex) {
+                return update(node)
+            }
+            var changed = false
+            val children = node.children.map { child ->
+                visit(child, index + 1)?.also { changed = true } ?: child
+            }
+            return if (changed) node.copy(children = children) else null
+        }
+        var replaced = false
+        val projects = model.projects.map { node ->
+            visit(node, 0)?.also { replaced = true } ?: node
+        }
+        return if (replaced) LuckyNavigatorModel(projects) else null
+    }
+
+    /** 扫描树中已展开的未加载节点：展开恢复、键盘展开等路径不触发展开事件。 */
+    private fun loadExpandedPendingNodes() {
         for (row in 0 until tree.rowCount) {
             val path = tree.getPathForRow(row) ?: continue
             if (tree.isExpanded(path)) {
-                pendingJarAt(path)?.let(::scheduleJarLoad)
+                pendingNodeAt(path)?.let(::scheduleLazyLoad)
             }
         }
     }
 
-    /** 触发模型里全部未加载 jar 的后台构建，供搜索命中 jar 内组件。 */
-    private fun loadAllPendingJars() {
-        lastModel.projects
-            .filter { it.kind == LuckyProjectKind.LIBRARY }
-            .flatMap { it.children }
-            .filter { it.kind == LuckyProjectKind.JAR && it.pending.isNotEmpty() }
-            .forEach { scheduleJarLoad(it) }
+    /**
+     * 搜索第二段：为当前命中结果调度深层加载。
+     *
+     * 第一段（纯推导）已让类名/包名/分组命中即时可见；方法名、HTTP 路径
+     * 与注释要读 PSI 才能参与过滤，这里对过滤结果里的未加载组件行与
+     * 未扫描 Bean 容器排队后台加载，每完成一批追加命中重渲染。
+     * 组件行数量设上限，避免宽查询把整项目扫穿。
+     */
+    private fun scheduleSearchDeepLoad(visible: LuckyNavigatorModel) {
+        val loads = ArrayList<PendingLoad>()
+        fun walkContainer(node: LuckyProjectNode, chain: List<String>) {
+            val here = chain + node.name
+            if (node.kind == LuckyProjectKind.SPRING_BEANS &&
+                node.unloaded && node.pending.isEmpty() && node.groups.isEmpty()
+            ) {
+                loads += PendingLoad.Container(here, node)
+            }
+            node.children.forEach { walkContainer(it, here) }
+        }
+        fun walkComponent(node: LuckyProjectNode, chain: List<String>) {
+            val here = chain + node.name
+            if (node.kind == LuckyProjectKind.SPRING_BEANS &&
+                node.unloaded && node.pending.isEmpty() && node.groups.isEmpty()
+            ) {
+                loads += PendingLoad.Container(here, node)
+            }
+            node.groups.forEach { group ->
+                group.packages.forEach { pkg ->
+                    pkg.components.forEach { component ->
+                        if (component.unloaded && loads.size < MAX_SEARCH_DEEP_LOAD) {
+                            loads += PendingLoad.ComponentLoad(here, component)
+                        }
+                    }
+                }
+            }
+            node.children.forEach { walkComponent(it, here) }
+        }
+        visible.projects.forEach { walkContainer(it, emptyList()) }
+        visible.projects.forEach { walkComponent(it, emptyList()) }
+        loads.forEach {
+            if (!nodeLoadsInProgress.containsKey(it.key)) {
+                scheduleLazyLoad(it)
+            }
+        }
     }
 
     /** 按 模块/外部库/jar → 分组 → 包 → 组件 → 方法 递归构建树节点。 */
@@ -1063,6 +1558,12 @@ class LuckyNavigatorPanel(
     }
 
     private fun addContainer(container: LuckyProjectNode, parent: DefaultMutableTreeNode) {
+        // 探针为真但扫描后没有 Bean 的容器不再展示（懒加载骨架的假阳性兜底）
+        if (container.kind == LuckyProjectKind.SPRING_BEANS &&
+            !container.unloaded && container.pending.isEmpty() && container.groups.isEmpty()
+        ) {
+            return
+        }
         val containerTreeNode = DefaultMutableTreeNode(NodeData.Project(container))
         // 子模块/子库在前；Spring Beans 容器按分组顺序插到 config 分组之后
         // （即首个优先级高于 config 的分组之前；没有更靠后的分组时排在分组末尾）
@@ -1101,8 +1602,16 @@ class LuckyNavigatorPanel(
                         val packageTreeNode =
                             DefaultMutableTreeNode(NodeData.Package(container.name, group.title, pkg))
                         addComponents(container.name, pkg.components, packageTreeNode)
+                        // 未加载的包放占位行，展开即可触发本层加载
+                        if (pkg.unloaded) {
+                            packageTreeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
+                        }
                         groupTreeNode.add(packageTreeNode)
                     }
+            }
+            // 未推导的分组：占位行提供展开箭头，展开时推导包层级
+            if (group.unloaded && groupTreeNode !== containerTreeNode) {
+                groupTreeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
             }
             if (groupTreeNode !== containerTreeNode) {
                 containerTreeNode.add(groupTreeNode)
@@ -1112,9 +1621,9 @@ class LuckyNavigatorPanel(
         if (!beansInserted) {
             beanContainers.forEach { addContainer(it, containerTreeNode) }
         }
-        // 未加载的 jar 放一个占位行：没有子节点就不会出现展开箭头，
+        // 未加载的容器放一个占位行：没有子节点就不会出现展开箭头，
         // 用户无从触发懒加载；加载完成后重建时占位自然消失
-        if (container.kind == LuckyProjectKind.JAR && container.pending.isNotEmpty()) {
+        if (needsContainerLoad(container)) {
             containerTreeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
         }
         parent.add(containerTreeNode)
@@ -1131,6 +1640,10 @@ class LuckyNavigatorPanel(
                 DefaultMutableTreeNode(NodeData.Component(containerName, component))
             for (item in component.items) {
                 componentTreeNode.add(DefaultMutableTreeNode(NodeData.Item(item)))
+            }
+            // 未加载条目的组件行：占位提供展开箭头，展开时补全方法/函数项
+            if (component.unloaded) {
+                componentTreeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
             }
             parent.add(componentTreeNode)
         }
@@ -1186,7 +1699,12 @@ class LuckyNavigatorPanel(
     ): DefaultMutableTreeNode {
         var tail = node
         var displayName = node.segName
-        while (tail.pkg?.components.isNullOrEmpty() && tail.children.size == 1) {
+        // 合并条件用组件总数而非行数：懒加载的包还没有组件行，但有来源清单，
+        // 不能被视为「无组件」继续向下合并，否则丢失展开入口
+        while (tail.pkg == null || (tail.pkg!!.componentCount == 0 && tail.pkg!!.components.isEmpty())) {
+            if (tail.children.size != 1) {
+                break
+            }
             tail = tail.children.values.first()
             displayName = "$displayName.${tail.segName}"
         }
@@ -1196,11 +1714,16 @@ class LuckyNavigatorPanel(
                 groupTitle,
                 tail.fullPath,
                 displayName,
-                node.totalCount
+                node.totalCount,
+                tail.pkg
             )
         )
         tail.children.values.forEach { treeNode.add(buildPackageSegNode(project, groupTitle, it)) }
         addComponents(project, tail.pkg?.components.orEmpty(), treeNode)
+        // 未推导的包段：占位行提供展开箭头
+        if (tail.pkg?.unloaded == true) {
+            treeNode.add(DefaultMutableTreeNode(NodeData.Message("Loading…")))
+        }
         return treeNode
     }
 
@@ -1210,7 +1733,7 @@ class LuckyNavigatorPanel(
      * 一次算完整棵树，替代渲染时逐节点重算，计数与原递归统计完全一致。
      */
     private fun computeTotalCount(node: PkgTrieNode): Int {
-        var total = node.pkg?.components?.size ?: 0
+        var total = node.pkg?.componentCount ?: 0
         node.children.values.forEach { total += computeTotalCount(it) }
         node.totalCount = total
         return total
@@ -1264,9 +1787,9 @@ class LuckyNavigatorPanel(
             val shouldExpand = when {
                 key == null -> false
                 searching -> isExpandedBySearch(node, autoExpanded)
-                // 首次渲染只展开项目模块，分组与包保持折叠；外部库节点也保持折叠。
-                // Spring Beans 容器与业务 Bean 分组默认展开；框架 Bean 在外部库 jar 下保持折叠
-                firstRender -> isModuleNode(node) || isSpringExpandable(node)
+                // 首次渲染全部折叠：只展示顶层项目名，任何下一层内容
+                // （分组、spring components、包）都等用户点开再加载
+                firstRender -> false
                 else -> key in expanded
             }
             if (shouldExpand) {
@@ -1284,19 +1807,6 @@ class LuckyNavigatorPanel(
         when (val data = node?.userObject) {
             is NodeData.Component -> data.node.qualifiedName in autoExpanded
             else -> (node?.childCount ?: 0) > 0
-        }
-
-    private fun isModuleNode(node: DefaultMutableTreeNode?): Boolean =
-        (node?.userObject as? NodeData.Project)?.node?.kind == LuckyProjectKind.MODULE
-
-    /** Spring Beans 容器节点首次渲染时默认展开；框架分组（jar 内）不展开。 */
-    private fun isSpringExpandable(node: DefaultMutableTreeNode?): Boolean =
-        when (val data = node?.userObject) {
-            is NodeData.Project -> data.node.kind == LuckyProjectKind.SPRING_BEANS
-            is NodeData.Group ->
-                data.group.kind == LuckyGroupKind.SPRING_BEAN &&
-                    data.group.title == LuckyNavigatorModelBuilder.SPRING_GROUP
-            else -> false
         }
 
     private fun keyOf(node: DefaultMutableTreeNode?): String? = when (val data = node?.userObject) {
@@ -2070,6 +2580,8 @@ class LuckyNavigatorPanel(
             }
             discoveredContainers = containers
             rebuildContainerBar()
+            // 行尾播放键按可启动清单绘制，探测结果回来后要重画一次
+            tree.repaint()
         }.submit(AppExecutorUtil.getAppExecutorService())
     }
 
@@ -2095,15 +2607,14 @@ class LuckyNavigatorPanel(
         containerChips.values.forEach { it.dispose() }
         containerBarContent.removeAll()
         containerChips.clear()
-        for ((index, name) in names.withIndex()) {
-            // 条目间距用 strut 提供，容器栏本身不再留白：首个条目的左边缘与调试页其它区块对齐
-            if (index > 0) {
-                containerBarContent.add(Box.createHorizontalStrut(JBUI.scale(CONTAINER_CHIP_GAP)))
-            }
+        for (name in names) {
             val chip = ContainerChip(name)
             containerChips[name] = chip
-            containerBarContent.add(chip)
+            // 卡片名即模块名：切换当前容器用 CardLayout.show，不重建组件
+            containerBarContent.add(chip, name)
         }
+        // 卡片全部重建，可见卡片由随后的 updateContainerSelection 重新定位
+        currentContainerModule = null
         val visible = names.isNotEmpty()
         if (containerBar.isVisible != visible) {
             containerBar.isVisible = visible
@@ -2148,20 +2659,153 @@ class LuckyNavigatorPanel(
         val selectedModule = if (debugTabs.isEmpty() || selectedInfo == null) {
             null
         } else {
-            debugTabOf(selectedInfo)?.panel?.target?.moduleName
+            debugTabOf(selectedInfo)?.target?.moduleName
         }
         for ((name, chip) in containerChips) {
             chip.setSelected(name == selectedModule)
         }
+        // 下拉形态：栏位只展示当前容器。优先跟随调试页模块，其次保留上次
+        // 手动选择的容器，都没有时回退第一个
+        val current = selectedModule?.takeIf { it in containerChips }
+            ?: currentContainerModule?.takeIf { it in containerChips }
+            ?: containerChips.keys.firstOrNull()
+        if (current != null && current != currentContainerModule) {
+            currentContainerModule = current
+            containerBarLayout.show(containerBarContent, current)
+        }
     }
 
-    /** 当前行该展示的容器动作。 */
-    private fun containerActionsOf(projectNode: LuckyProjectNode): List<ContainerAction> =
-        if (projectNode.kind == LuckyProjectKind.MODULE) {
-            containerActionsFor(containerStateOf(projectNode.name))
-        } else {
-            emptyList()
+    /**
+     * 容器下拉列表：每个容器一行，行内嵌电源键（左键启动/停止、右键菜单）
+     * 与按状态内联的动作图标；左键点击行的其余区域把该容器切为栏位当前
+     * 容器并收起。GridBag 单列布局：行高固定、名称靠左、图标靠右，
+     * 不会被弹窗拉伸出行间大间隙。
+     */
+    private fun showContainerPopup(anchor: JComponent) {
+        if (disposed || containerChips.isEmpty()) {
+            return
         }
+        val statuses = containerService.statuses().associateBy { it.moduleName }
+        val content = JPanel(GridBagLayout())
+        content.border = JBUI.Borders.empty(2)
+        val popup = JBPopupFactory.getInstance()
+            .createComponentPopupBuilder(content, content)
+            .setRequestFocus(true)
+            .createPopup()
+        // 弹窗关闭时停掉行内电源键的呼吸动画，避免定时器继续持有按钮
+        val popupPowers = ArrayList<PowerButton>()
+        popup.addListener(object : JBPopupListener {
+            override fun onClosed(event: LightweightWindowEvent) {
+                popupPowers.forEach { it.stopAnimation() }
+            }
+        })
+        var rowY = 0
+        for (name in containerChips.keys) {
+            val status = statuses[name]
+            val left = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.X_AXIS)
+                isOpaque = false
+            }
+            val power = PowerButton(name)
+            power.update(status?.state, status?.debugActive == true)
+            popupPowers += power
+            left.add(power)
+            left.add(Box.createHorizontalStrut(JBUI.scale(CONTAINER_ICON_GAP)))
+            left.add(JLabel(name))
+            val right = JPanel().apply {
+                layout = BoxLayout(this, BoxLayout.X_AXIS)
+                isOpaque = false
+            }
+            // 右键菜单动作直接展示：按容器状态把可用动作内联到行右侧，点击后收起列表
+            for (action in containerContextMenuActions(status?.state, status?.debugActive == true)) {
+                right.add(popupActionButton(iconOf(action), action.tooltip) {
+                    popup.cancel()
+                    performContainerModuleAction(name, action)
+                })
+            }
+            right.add(
+                popupActionButton(
+                    AllIcons.General.GearPlain,
+                    CONTAINER_SETTINGS_MENU_TEXT,
+                    enabled = !containerBusy(status?.state)
+                ) {
+                    popup.cancel()
+                    showContainerSettings(name)
+                }
+            )
+            val row = JPanel(BorderLayout()).apply {
+                isOpaque = false
+                border = JBUI.Borders.empty(2, 6)
+                add(left, BorderLayout.WEST)
+                add(right, BorderLayout.EAST)
+            }
+            row.addMouseListener(
+                object : MouseAdapter() {
+                    override fun mouseReleased(event: MouseEvent) {
+                        if (showContainerContextMenu(name, status?.state, status?.debugActive == true, event)) {
+                            return
+                        }
+                        if (SwingUtilities.isLeftMouseButton(event) && row.contains(event.point)) {
+                            currentContainerModule = name
+                            containerBarLayout.show(containerBarContent, name)
+                            popup.cancel()
+                        }
+                    }
+                }
+            )
+            val constraints = GridBagConstraints().apply {
+                gridx = 0
+                gridy = rowY++
+                weightx = 1.0
+                fill = GridBagConstraints.HORIZONTAL
+            }
+            content.add(row, constraints)
+        }
+        // 钉死最大尺寸：弹窗不会把列表拉成工具窗全宽或撑高行距
+        content.maximumSize = content.preferredSize
+        popup.showUnderneathOf(anchor)
+    }
+
+    /** 下拉行的内联动作按钮：无边框小图标，与右键菜单项同一语义。 */
+    private fun popupActionButton(
+        icon: Icon,
+        tooltip: String,
+        enabled: Boolean = true,
+        onClick: () -> Unit
+    ): JButton = JButton(icon).apply {
+        toolTipText = tooltip
+        isEnabled = enabled
+        isBorderPainted = false
+        isContentAreaFilled = false
+        isFocusPainted = false
+        isOpaque = false
+        margin = java.awt.Insets(0, JBUI.scale(2), 0, JBUI.scale(2))
+        // 钉死按钮尺寸：L&F 默认最小宽度会把纯图标按钮撑得很宽，行内出现大空隙
+        preferredSize = java.awt.Dimension(
+            (if (icon.iconWidth > 0) icon.iconWidth else JBUI.scale(16)) + JBUI.scale(8),
+            (if (icon.iconHeight > 0) icon.iconHeight else JBUI.scale(16)) + JBUI.scale(6)
+        )
+        maximumSize = preferredSize
+        addActionListener { onClick() }
+    }
+
+    /**
+     * 项目行行尾的容器动作。
+     *
+     * 只有可启动模块（探测到主类且有可调试内容）才展示动作：纯 jar 库模块
+     * 没有主类，压根启动不了，不给播放键；已创建过容器的模块即使主类暂时
+     * 探测不到也保留动作，方便停止或重启。
+     */
+    private fun containerActionsOf(projectNode: LuckyProjectNode): List<ContainerAction> {
+        if (projectNode.kind != LuckyProjectKind.MODULE) {
+            return emptyList()
+        }
+        val state = containerStateOf(projectNode.name)
+        if (state == null && discoveredContainers.none { it.moduleName == projectNode.name }) {
+            return emptyList()
+        }
+        return containerActionsFor(state)
+    }
 
     /** 鼠标位置命中的容器动作；非项目行或未命中图标时返回 null。 */
     private fun containerActionAt(event: MouseEvent): ContainerActionHit? {
@@ -2697,28 +3341,33 @@ class LuckyNavigatorPanel(
             enabled = enabled,
             description = CONTAINER_SETTINGS_MENU_HINT
         ) {
-            val store = DebugWebServerStore.getInstance(project)
-            val config = store.configOf(moduleName)
-            val dialog = ContainerSettingsDialog(
-                project,
-                moduleName,
-                initialEnabled = config?.enabled ?: false,
-                initialPort = config?.port ?: 0,
-                initialContextPath = config?.contextPath ?: "",
-                initialJvmArgs = config?.jvmArgs ?: "",
-                initialEnvVars = store.parseEnvVars(config)
-            )
-            if (dialog.showAndGet()) {
-                store.updateConfig(
-                    moduleName,
-                    enabled = dialog.enabled,
-                    port = dialog.port,
-                    contextPath = dialog.contextPath,
-                    jvmArgs = dialog.jvmArgs,
-                    envVars = dialog.envVars
-                )
-            }
+            showContainerSettings(moduleName)
         }
+
+    /** 容器设置对话框：Web 端口/上下文/JVM 参数与环境变量（右键菜单与下拉行齿轮共用）。 */
+    private fun showContainerSettings(moduleName: String) {
+        val store = DebugWebServerStore.getInstance(project)
+        val config = store.configOf(moduleName)
+        val dialog = ContainerSettingsDialog(
+            project,
+            moduleName,
+            initialEnabled = config?.enabled ?: false,
+            initialPort = config?.port ?: 0,
+            initialContextPath = config?.contextPath ?: "",
+            initialJvmArgs = config?.jvmArgs ?: "",
+            initialEnvVars = store.parseEnvVars(config)
+        )
+        if (dialog.showAndGet()) {
+            store.updateConfig(
+                moduleName,
+                enabled = dialog.enabled,
+                port = dialog.port,
+                contextPath = dialog.contextPath,
+                jvmArgs = dialog.jvmArgs,
+                envVars = dialog.envVars
+            )
+        }
+    }
 
     /**
      * 容器栏中的单个容器：电源按钮 + 模块名。
@@ -2766,7 +3415,22 @@ class LuckyNavigatorPanel(
                     }
 
                     override fun mouseReleased(event: MouseEvent) {
-                        showContainerContextMenu(moduleName, state, debugActive, event)
+                        if (showContainerContextMenu(moduleName, state, debugActive, event)) {
+                            return
+                        }
+                        // 左键点击条目：展开容器下拉列表
+                        if (SwingUtilities.isLeftMouseButton(event) && contains(event.point)) {
+                            showContainerPopup(this@ContainerChip)
+                        }
+                    }
+                }
+            )
+            addMouseListener(
+                object : MouseAdapter() {
+                    override fun mouseReleased(event: MouseEvent) {
+                        if (SwingUtilities.isLeftMouseButton(event) && contains(event.point)) {
+                            showContainerPopup(this@ContainerChip)
+                        }
                     }
                 }
             )
@@ -3145,14 +3809,16 @@ class LuckyNavigatorPanel(
         /** 会话恢复的面板布局快照；非 null 时新面板按它重建已开页与分屏树。 */
         persisted: DebugSessionStore.PersistedDebugTab? = null
     ) {
-        val existing = debugTabs.firstOrNull { it.panel.target == target }
+        val existing = debugTabs.firstOrNull { it.target == target }
         val existingInfo = existing?.info
         if (existing != null && existingInfo != null) {
+            // 恢复会话时创建的轻量标签在首次打开时构造真实面板
+            val panel = ensureDebugTabMaterialized(existing) ?: return
             debugPageTabs.select(existingInfo, activate)
             if (activate) selectTopPage(TopPage.DEBUG)
             // 历史记录打开已有的调试页：参数与脚本直接覆盖到当前面板
-            prefill?.let { existing.panel.applyHistoryRecord(it) }
-            if (activate) existing.panel.component.requestFocusInWindow()
+            prefill?.let { panel.applyHistoryRecord(it) }
+            if (activate) panel.component.requestFocusInWindow()
             persistDebugSession()
             return
         }
@@ -3170,7 +3836,7 @@ class LuckyNavigatorPanel(
             // 地址栏方法图标与标签页保持一致：编辑器 gutter 上的同一枚标记
             methodGutterIcon = gutterIconOf(target)
         )
-        val created = DebugTab(panel)
+        val created = DebugTab(panel, target, siblings)
         tab = created
         val info = tabInfo(panel.component, panel.tabTitle, debugTabIcon(target), target.displayName) {
             closeDebugTab(created)
@@ -3187,6 +3853,54 @@ class LuckyNavigatorPanel(
         if (activate) panel.component.requestFocusInWindow()
         persistDebugSession()
     }
+
+    /**
+     * 确保标签对应的调试面板已经构造。
+     *
+     * 会话恢复只建立轻量标签；首次展示（切到 Debug 页、选中标签或重新打开）
+     * 时才在 EDT 构造面板并按原布局快照恢复，其它未访问标签保持占位，避免启动
+     * 时集中构造所有面板。
+     */
+    private fun ensureDebugTabMaterialized(tab: DebugTab): DebugNavigatorPanel? {
+        tab.panel?.let { return it }
+        if (disposed || project.isDisposed) {
+            return null
+        }
+        val info = tab.info ?: return null
+        val panel = DebugNavigatorPanel(
+            project = project,
+            target = tab.target,
+            siblings = tab.siblings,
+            onSwitchTarget = { next -> switchDebugTabTarget(tab, next, tab.siblings) },
+            onClose = { closeDebugTab(tab) },
+            showTitleRow = false,
+            restoredLayout = tab.persisted,
+            onLayoutChanged = ::scheduleLayoutPersist,
+            methodGutterIcon = gutterIconOf(tab.target)
+        )
+        tab.panel = panel
+        tab.persisted = null
+        info.setComponent(panel.component)
+        if (appliedLeftInset >= 0) {
+            panel.alignContentLeftTo(appliedLeftInset)
+        }
+        scheduleTabLayoutUpdate()
+        return panel
+    }
+
+    /** 构造当前选中调试标签的真实面板；选中的是容器日志等非调试页时返回 null。 */
+    private fun materializeSelectedDebugTab(): DebugNavigatorPanel? {
+        val info = debugPageTabs.selectedInfo ?: return null
+        val tab = debugTabOf(info) ?: return null
+        return ensureDebugTabMaterialized(tab)
+    }
+
+    /** 构造会话恢复用的轻量占位标签内容；只有被选中展示前才替换为真实面板。 */
+    private fun debugTabPlaceholder(): JComponent =
+        JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(LoadingHintLabel("Loading debug page…"), BorderLayout.CENTER)
+        }
 
     /**
      * 按标签栏当前顺序返回调试页；容器日志页不纳入调试页列表。
@@ -3236,11 +3950,14 @@ class LuckyNavigatorPanel(
         if (disposed || restoringDebugSession) {
             return
         }
-        val tabs = orderedDebugTabs().map { it.panel.debugLayoutSnapshot() }
+        // 尚未构造面板的恢复标签沿用原布局快照，避免为了保存会话提前构造全部面板
+        val tabs = orderedDebugTabs().mapNotNull { tab ->
+            tab.panel?.debugLayoutSnapshot() ?: tab.persisted
+        }
         val selectedInfo = debugPageTabs.selectedInfo
         val selected = debugTabs.firstOrNull { it.info === selectedInfo }
         // 选中容器日志页时保留上一次选中的调试标签，恢复时仍能回到它
-        val selectedKey = selected?.let { sessionKey(it.panel.target) }
+        val selectedKey = selected?.let { sessionKey(it.target) }
             ?: debugSessionStore.selectedTabKey()
         debugSessionStore.update(tabs, selectedKey)
     }
@@ -3255,8 +3972,10 @@ class LuckyNavigatorPanel(
      * 恢复上次关闭时打开的调试标签与选中项。
      *
      * 必须在索引就绪后调用：先按顺序把保存的标签反查成当前 PSI 目标，
-     * 再在 EDT 上依次重建调试页（Args 与 Script 由各自的项目存储按方法
-     * 恢复）。恢复过程不切换顶层页，用户切到 Debug 时即可看到上次的标签。
+     * 再在 EDT 上建立轻量标签（Args 与 Script 由各自的项目存储按方法
+     * 恢复）。真实面板延迟到切到 Debug 页或用户选择标签时才构造，避免启动
+     * 时在 EDT 上集中重建所有调试页。恢复过程不切换顶层页，用户切到 Debug
+     * 时即可看到上次的标签。
      */
     private fun restoreDebugSession() {
         if (disposed || project.isDisposed || debugTabs.isNotEmpty()) {
@@ -3288,16 +4007,41 @@ class LuckyNavigatorPanel(
                 }
                 return@finishOnUiThread
             }
+            // 恢复时只建立轻量标签，保留目标与布局快照；真实面板等切到 Debug 页
+            // 或用户选择标签时再构造，避免启动阶段在 EDT 上集中创建所有调试页
             requests.forEach { request ->
-                showDebugPanel(request.target, request.siblings, activate = false, persisted = request.persisted)
+                if (debugTabs.any { it.target == request.target }) {
+                    return@forEach
+                }
+                val created = DebugTab(
+                    panel = null,
+                    target = request.target,
+                    siblings = request.siblings,
+                    persisted = request.persisted
+                )
+                val info = tabInfo(
+                    debugTabPlaceholder(),
+                    request.target.methodName,
+                    debugTabIcon(request.target),
+                    request.target.displayName
+                ) {
+                    closeDebugTab(created)
+                }
+                created.info = info
+                debugTabs.add(created)
+                debugPageTabs.addTab(info)
             }
             // 选中上次停在的标签；目标已失效时保留最后打开的一个
-            debugSessionStore.selectedTabKey()?.let { key ->
-                debugTabs.firstOrNull { sessionKey(it.panel.target) == key }
-                    ?.info
-                    ?.let { info -> debugPageTabs.select(info, false) }
-            }
+            val selectedTab = debugSessionStore.selectedTabKey()?.let { key ->
+                debugTabs.firstOrNull { sessionKey(it.target) == key }
+            } ?: debugTabs.lastOrNull()
+            selectedTab?.info?.let { info -> debugPageTabs.select(info, false) }
             restoringDebugSession = false
+            // 恢复期间用户可能已经切到 Debug 页，此时只构造当前选中的这一个面板
+            if (currentTopPage == TopPage.DEBUG) {
+                materializeSelectedDebugTab()
+                scheduleTabLayoutUpdate()
+            }
             refreshDebugCards()
             persistDebugSession()
         }.submit(AppExecutorUtil.getAppExecutorService())
@@ -3348,7 +4092,7 @@ class LuckyNavigatorPanel(
             onLayoutChanged = ::scheduleLayoutPersist,
             methodGutterIcon = gutterIconOf(next)
         )
-        val created = DebugTab(panel)
+        val created = DebugTab(panel, next, siblings)
         replacement = created
         val info = tabInfo(panel.component, panel.tabTitle, debugTabIcon(next), next.displayName) {
             closeDebugTab(created)
@@ -3368,7 +4112,7 @@ class LuckyNavigatorPanel(
         selectTopPage(TopPage.DEBUG)
         scheduleTabLayoutUpdate()
         refreshTabActions()
-        Disposer.dispose(tab.panel)
+        tab.panel?.let(Disposer::dispose)
         panel.component.requestFocusInWindow()
         persistDebugSession()
     }
@@ -3416,7 +4160,7 @@ class LuckyNavigatorPanel(
             return
         }
         debugPageTabs.removeTab(info)
-        Disposer.dispose(tab.panel)
+        tab.panel?.let(Disposer::dispose)
         updateDebugCards()
         scheduleTabLayoutUpdate()
         persistDebugSession()
@@ -3516,19 +4260,64 @@ class LuckyNavigatorPanel(
         when (page) {
             TopPage.NAVIGATOR -> searchField.requestFocusInWindow()
             TopPage.DEBUG -> {
+                // 恢复的轻量标签首次显示前构造选中的真实面板
+                materializeSelectedDebugTab()
                 updateDebugCards()
                 debugPageTabs.selectedInfo?.component?.requestFocusInWindow()
                 // 调试页刚显示时子标签栏才有真实宽度，布局后重新应用左缩进
                 scheduleTabLayoutUpdate()
             }
 
-            TopPage.FAVORITES -> favoritesPanel.onShown()
+            TopPage.FAVORITES -> showFavoritesPage()
             TopPage.HISTORY -> showHistoryPage()
         }
         // 展开/折叠只属于导航页：切页后立即重建标题栏动作，不等 toolbar 周期刷新
         if (changed) {
             refreshTitleActions()
         }
+    }
+
+    /**
+     * 显示 Favorites 页：面板尚未创建时先展示加载提示，并在当前事件结束后再创建。
+     *
+     * 收藏面板构造会读取项目存储并重建整棵收藏树，延迟到首次切页，避免拖慢
+     * 工具窗首屏构建。
+     */
+    private fun showFavoritesPage() {
+        val panel = favoritesPanel
+        if (panel != null) {
+            panel.onShown()
+            return
+        }
+        (favoritesHost.layout as CardLayout).show(favoritesHost, FAVORITES_LOADING_CARD)
+        favoritesHost.revalidate()
+        favoritesHost.repaint()
+        SwingUtilities.invokeLater {
+            if (disposed || currentTopPage != TopPage.FAVORITES) {
+                return@invokeLater
+            }
+            ensureFavoritesPanel()?.onShown()
+            refreshTitleActions()
+        }
+    }
+
+    /** 延迟创建收藏页；已创建时直接返回现有实例。 */
+    private fun ensureFavoritesPanel(): LuckyFavoritesPanel? {
+        if (disposed || project.isDisposed) {
+            return null
+        }
+        favoritesPanel?.let { return it }
+        val created = LuckyFavoritesPanel(
+            project,
+            onOpenItem = ::openFavoriteItem,
+            onJumpToSource = ::jumpToFavoriteSource
+        )
+        favoritesPanel = created
+        favoritesHost.add(created.component, FAVORITES_PANEL_CARD)
+        (favoritesHost.layout as CardLayout).show(favoritesHost, FAVORITES_PANEL_CARD)
+        favoritesHost.revalidate()
+        favoritesHost.repaint()
+        return created
     }
 
     /**
@@ -3627,7 +4416,7 @@ class LuckyNavigatorPanel(
             containerBarContent.repaint()
         }
         // 新建调试页与切换目标后的面板也要同步；面板内对相同缩进直接返回
-        debugTabs.forEach { it.panel.alignContentLeftTo(inset) }
+        debugTabs.forEach { it.panel?.alignContentLeftTo(inset) }
     }
 
     /** 第一个调试标签的左边缘（相对工具窗内容原点）；标签未布局时退回默认缩进。 */
@@ -3741,7 +4530,7 @@ class LuckyNavigatorPanel(
             return group
         }
         val debugTab = debugTabOf(info)
-        val target = debugTab?.panel?.target
+        val target = debugTab?.target
         val infos = (0 until debugPageTabs.tabCount).map { debugPageTabs.getTabAt(it) }
 
         group.add(
@@ -3784,7 +4573,7 @@ class LuckyNavigatorPanel(
                 target?.let(::showMethodCallHistory)
             }
         )
-        val timeoutPanel = debugTab?.panel
+        val timeoutPanel = debugTab?.let(::ensureDebugTabMaterialized)
         val timeoutSeconds = timeoutPanel?.timeoutSeconds()
         group.add(
             platformAction(
@@ -3894,12 +4683,20 @@ class LuckyNavigatorPanel(
 
     /** 按右键时的标签快照成批关闭，避免边遍历边移除导致漏关。 */
     private fun closeDebugPages(infos: List<TabInfo>) {
-        infos.forEach { closeDebugPage(it) }
+        batchClosingDebugTabs = true
+        try {
+            infos.forEach { closeDebugPage(it) }
+        } finally {
+            batchClosingDebugTabs = false
+        }
+        if (currentTopPage == TopPage.DEBUG && !disposed) {
+            materializeSelectedDebugTab()
+        }
     }
 
     /** 复制当前调试页的引用（类#方法）；容器日志页复制模块名。 */
     private fun copyDebugReference(info: TabInfo) {
-        val reference = debugTabOf(info)?.panel?.target?.displayName
+        val reference = debugTabOf(info)?.target?.displayName
             ?: logPanel?.takeIf { logPanelInfo == info }?.moduleName
             ?: return
         CopyPasteManager.getInstance().setContents(StringSelection(reference))
@@ -4542,7 +5339,7 @@ class LuckyNavigatorPanel(
             event.presentation.isEnabled = !DumbService.isDumb(project) && when (currentTopPage) {
                 TopPage.NAVIGATOR -> data is NodeData.Component || data is NodeData.Item
                 TopPage.DEBUG -> selectedDebugTarget() != null
-                TopPage.FAVORITES -> favoritesPanel.selectedFavorite() != null
+                TopPage.FAVORITES -> favoritesPanel?.selectedFavorite() != null
                 TopPage.HISTORY -> historyPanel?.selectedRecord() != null
             }
         }
@@ -4551,7 +5348,7 @@ class LuckyNavigatorPanel(
             when (currentTopPage) {
                 TopPage.NAVIGATOR -> activate(selectedNodeData())
                 TopPage.DEBUG -> selectedDebugTarget()?.let { jumpToSource(it) }
-                TopPage.FAVORITES -> favoritesPanel.jumpToSourceSelected()
+                TopPage.FAVORITES -> favoritesPanel?.jumpToSourceSelected()
                 TopPage.HISTORY -> historyPanel?.selectedRecord()?.let { openHistoryRecord(it) }
             }
         }
@@ -4563,7 +5360,7 @@ class LuckyNavigatorPanel(
 
     /** 调试页当前子标签的目标；选中的是容器日志页或没有调试页时返回 null。 */
     private fun selectedDebugTarget(): DebugTarget? =
-        debugPageTabs.selectedInfo?.let { debugTabOf(it)?.panel?.target }
+        debugPageTabs.selectedInfo?.let { debugTabOf(it)?.target }
 
     private inner class RefreshAction : AnAction(
         "Refresh",
@@ -4580,7 +5377,7 @@ class LuckyNavigatorPanel(
         override fun actionPerformed(event: AnActionEvent) {
             // 收藏页只刷新本地收藏树，不触发导航/容器重扫
             if (currentTopPage == TopPage.FAVORITES) {
-                favoritesPanel.onShown()
+                (favoritesPanel ?: ensureFavoritesPanel())?.onShown()
                 return
             }
             invalidateScans()
@@ -4874,7 +5671,9 @@ class LuckyNavigatorPanel(
             val groupTitle: String,
             val fullPath: String,
             val shortName: String,
-            val componentCount: Int
+            val componentCount: Int,
+            /** 段末完整对应的包节点（懒加载展开时定位待推导的包）；合并段无对应包时为 null。 */
+            val pkg: LuckyPackageNode? = null
         ) : NodeData()
 
         data class Component(val project: String, val node: LuckyComponentNode) : NodeData()
@@ -4929,13 +5728,13 @@ class LuckyNavigatorPanel(
                 is NodeData.Group -> {
                     icon = groupIconFor(data.group.kind)
                     appendHighlighted(data.group.title, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                    append("  ${data.group.components.size}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    append("  ${data.group.componentCount}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                 }
 
                 is NodeData.Package -> {
                     icon = AllIcons.Nodes.Package
                     appendHighlighted(data.node.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                    append("  ${data.node.components.size}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    append("  ${data.node.componentCount}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
                     toolTipText = data.node.name
                 }
 
@@ -5030,7 +5829,10 @@ class LuckyNavigatorPanel(
         private const val STAMP_CHECK_DELAY_MS = 1500
 
         /** 懒加载在途任务超时：超过后视为已被平台取消，允许重新调度。 */
-        private const val JAR_LOAD_STALE_MS = 15_000L
+        private const val NODE_LOAD_STALE_MS = 15_000L
+
+        /** 搜索第二段单次渲染最多调度的深层加载组件数。 */
+        private const val MAX_SEARCH_DEEP_LOAD = 200
 
         /**
          * 声明变化的防抖窗口。
@@ -5060,10 +5862,9 @@ class LuckyNavigatorPanel(
         private const val ACTION_ICON_GAP = 6
         private const val ACTION_CONTENT_GAP = 8
 
-        /** 容器栏：内边距、条目间距、电源按钮尺寸与呼吸动效参数（逻辑像素/毫秒）。 */
+        /** 容器栏：内边距、电源按钮尺寸与呼吸动效参数（逻辑像素/毫秒）。 */
         private const val CONTAINER_BAR_PADDING_X = 6
         private const val CONTAINER_BAR_PADDING_Y = 2
-        private const val CONTAINER_CHIP_GAP = 2
         private const val CONTAINER_ICON_GAP = 4
         private const val CONTAINER_POWER_SIZE = 22
         private const val POWER_ARC_SIZE = 12
@@ -5071,13 +5872,12 @@ class LuckyNavigatorPanel(
         private const val POWER_PULSE_SPEED = 0.35
         private const val CONTAINER_NAME_MAX_CHARS = 22
 
-        /** 容器条目：内边距（逻辑像素）。 */
-        private const val CONTAINER_CHIP_PADDING_X = 8
+        /** 容器条目：内边距（逻辑像素），保持紧凑不撑大背景框。 */
+        private const val CONTAINER_CHIP_PADDING_X = 6
         private const val CONTAINER_CHIP_PADDING_Y = 2
 
-        /** 容器条目未选中时的底色；选中态统一由 [SelectedTabStyle] 提供。 */
-        private val CONTAINER_CHIP_BACKGROUND: Color =
-            JBColor.namedColor("EditorTabs.background", JBColor(0xFFFFFF, 0x1E1F22))
+        /** 容器条目未选中时的深色底色；选中态统一由 [SelectedTabStyle] 提供。 */
+        private val CONTAINER_CHIP_BACKGROUND: Color = JBColor(0xDDE1E8, 0x35373B)
 
         /** 行尾图标与竖直滚动条之间、以及滚动条宽度未知时的默认值（逻辑像素）。 */
         private const val ACTION_SCROLLBAR_GAP = 6
@@ -5134,7 +5934,9 @@ class LuckyNavigatorPanel(
         private const val DEBUG_LOADING_CARD = "loading"
         private const val DEBUG_TABS_CARD = "tabs"
 
-        /** History 页首次创建前的加载提示卡片与真实面板卡片名。 */
+        /** Favorites/History 页首次创建前的加载提示卡片与真实面板卡片名。 */
+        private const val FAVORITES_LOADING_CARD = "favoritesLoading"
+        private const val FAVORITES_PANEL_CARD = "favoritesPanel"
         private const val HISTORY_LOADING_CARD = "historyLoading"
         private const val HISTORY_PANEL_CARD = "historyPanel"
 
