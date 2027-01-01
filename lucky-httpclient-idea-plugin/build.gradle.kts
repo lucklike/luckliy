@@ -69,6 +69,8 @@ dependencies {
     // 仅测试用：验证受控求值对真实 spring-expression 的反射调用。
     // 插件产物不打包 Spring，运行期从用户项目 classpath 加载。
     testImplementation("org.springframework:spring-expression:6.2.7")
+    // 调试容器 Bean 测试需要真实的 Spring Bean 模型 API（同由用户 classpath 提供）
+    testImplementation("org.springframework:spring-context:6.2.7")
 
     // launcher 只需要 @Configuration/@Import 与 ImportSelector，版本取 Java 8 兼容的 5.3.x；
     // 二进制兼容 Spring 6，运行期以用户 classpath 上的版本为准
@@ -170,7 +172,7 @@ tasks.test {
 //
 // 用法：
 //   ./gradlew runIdeFull
-//   ./gradlew runIdeFull -PidePath="D:/.../IntelliJ IDEA 2026.3" -PideProject="D:/Lucklike/ldemo"
+//   ./gradlew runIdeFull -PidePath="/Applications/IntelliJ IDEA.app/Contents" -PideProject="/path/to/demo"
 //
 // 说明：
 //   - 每次启动前会自动编译并同步插件，改完代码只需关掉沙箱 IDE 重新执行 runIdeFull；
@@ -180,6 +182,12 @@ tasks.test {
 val idePath = providers.gradleProperty("idePath")
     .orElse(providers.environmentVariable("IDEA_HOME"))
     .orElse("D:/Application/IDEA-2026.3/IntelliJ IDEA 2026.3")
+// product-info.json 位置随安装形态不同：macOS 在 .app/Contents/Resources 下，Windows/Linux 在 IDE 安装根目录
+val ideProductInfo = providers.provider {
+    val ideHome = File(idePath.get())
+    listOf(File(ideHome, "product-info.json"), File(ideHome, "Resources/product-info.json"))
+        .firstOrNull { it.isFile }
+}
 val ideProject = providers.gradleProperty("ideProject")
 val ultimateSandbox = layout.projectDirectory.dir(".intellijPlatform/sandbox-full")
 val prepareSandboxTask = tasks.named<PrepareSandboxTask>("prepareSandbox")
@@ -192,6 +200,27 @@ val syncUltimateSandbox by tasks.registering(Sync::class) {
         into(prepareSandboxTask.map { it.pluginName.get() })
     }
     into(ultimateSandbox.dir("config/plugins"))
+    doFirst {
+        // 运行中的 IDE 会打开插件 jar；此时覆盖 jar 会让类加载器/图标缓存读到损坏的压缩数据，
+        // 导致图标空白和 ZipException。锁文件里记录着沙箱 IDE 的 PID，启动前先确认它已退出。
+        val lockFile = ultimateSandbox.file("config/.lock").asFile
+        val pid = lockFile.takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull()
+        val running = if (pid != null) {
+            ProcessHandle.of(pid).orElse(null)?.takeIf { it.isAlive }?.let { process ->
+                val command = process.info().command().orElse("")
+                command.contains("idea", ignoreCase = true)
+            } == true
+        } else {
+            false
+        }
+        if (running) {
+            throw GradleException(
+                "检测到完整版 IDEA 沙箱仍在运行（PID $pid），已取消同步插件。\n" +
+                    "运行中覆盖插件 jar 会导致类加载器和图标缓存损坏（图标空白、ZipException）。\n" +
+                    "请先完全退出沙箱 IDE，再重新执行 ./gradlew runIdeFull。"
+            )
+        }
+    }
 }
 
 val prepareUltimateLicense by tasks.registering {
@@ -199,9 +228,10 @@ val prepareUltimateLicense by tasks.registering {
     description = "复用本机 IDEA 的许可证，避免沙箱每次启动都要重新登录"
     outputs.upToDateWhen { false }
     doLast {
-        val ideHome = File(idePath.get())
+        // macOS 的 product-info.json 位于 Contents/Resources 下，路径不固定，统一通过 ideProductInfo 定位
+        val productInfo = ideProductInfo.orNull ?: return@doLast
         val dataDirectoryName = runCatching {
-            (JsonSlurper().parse(File(ideHome, "product-info.json")) as Map<*, *>)["dataDirectoryName"]
+            (JsonSlurper().parse(productInfo) as Map<*, *>)["dataDirectoryName"]
         }.getOrNull() as? String ?: return@doLast
         val source = when {
             Os.isFamily(Os.FAMILY_WINDOWS) ->
@@ -230,11 +260,40 @@ val runIdeFull by tasks.registering(Exec::class) {
     isIgnoreExitValue = true
     doFirst {
         val ideHome = File(idePath.get())
-        val executable = if (Os.isFamily(Os.FAMILY_WINDOWS)) {
-            File(ideHome, "bin/idea64.exe")
-        } else {
-            File(ideHome, "bin/idea.sh")
+        val productInfo = ideProductInfo.orNull
+            ?: throw GradleException(
+                "idePath 不是有效的 IDEA 安装目录（缺少 product-info.json）: ${ideHome.absolutePath}，" +
+                    "macOS 应指向 /Applications/IntelliJ IDEA.app/Contents"
+            )
+        // 启动器、默认 vmoptions 等路径由 product-info.json 的 launch 列表声明，
+        // 且均相对 product-info.json 所在目录解析（macOS 为 Contents/Resources，
+        // 此时 launcherPath=../MacOS/idea；Windows/Linux 为安装根目录）
+        val productDir = productInfo.parentFile
+        val hostOs = when {
+            Os.isFamily(Os.FAMILY_MAC) -> "macOS"
+            Os.isFamily(Os.FAMILY_WINDOWS) -> "Windows"
+            else -> "Linux"
         }
+        val hostArch = when (System.getProperty("os.arch")) {
+            "x86_64", "amd64" -> setOf("amd64", "x86_64")
+            "aarch64", "arm64" -> setOf("aarch64", "arm64")
+            else -> setOf(System.getProperty("os.arch"))
+        }
+        val launch = runCatching {
+            val launches = ((JsonSlurper().parse(productInfo) as Map<*, *>)["launch"] as? List<*>)
+                ?.mapNotNull { it as? Map<*, *> }
+                ?.filter { it["os"] == hostOs }
+                ?: emptyList<Map<*, *>>()
+            launches.firstOrNull { it["arch"] in hostArch } ?: launches.firstOrNull()
+        }.getOrNull()
+        // 2026.3 起 macOS 安装已不再提供 bin/idea.sh，不能按平台写死
+        val executable = (launch?.get("launcherPath") as? String)
+            ?.let { File(productDir, it) }
+            ?: when {
+                Os.isFamily(Os.FAMILY_WINDOWS) -> File(ideHome, "bin/idea64.exe")
+                Os.isFamily(Os.FAMILY_MAC) -> File(ideHome, "MacOS/idea")
+                else -> File(ideHome, "bin/idea.sh")
+            }
         if (!executable.isFile) {
             throw GradleException(
                 "找不到 IDEA 启动器: ${executable.absolutePath}，" +
@@ -257,7 +316,36 @@ val runIdeFull by tasks.registering(Exec::class) {
             // “Cannot update plugin” 通知；开发沙箱不需要插件更新来源功能
             "-Dplatform.enable.plugin.update.source.feature=false"
         )
-        ideProject.orNull?.takeIf { it.isNotBlank() }?.let { args += it }
-        commandLine(listOf(executable.absolutePath) + args)
+        // IDEA_VM_OPTIONS 指定的文件会替代用户级 vmoptions（主 vmoptions 仍由启动器自动加载），
+        // 因此需把真实 IDE 实际生效的 vmoptions 带入沙箱，否则 -javaagent 等参数（如许可代理）
+        // 会丢失，导致沙箱要求重新激活
+        val dataDirectoryName = runCatching {
+            (JsonSlurper().parse(productInfo) as Map<*, *>)["dataDirectoryName"] as? String
+        }.getOrNull().orEmpty()
+        val userVmOptionsDir = when {
+            Os.isFamily(Os.FAMILY_WINDOWS) ->
+                File(System.getenv("APPDATA") ?: System.getProperty("user.home"), "JetBrains/$dataDirectoryName")
+            Os.isFamily(Os.FAMILY_MAC) ->
+                File(System.getProperty("user.home"), "Library/Application Support/JetBrains/$dataDirectoryName")
+            else ->
+                File(System.getProperty("user.home"), ".config/JetBrains/$dataDirectoryName")
+        }
+        // 环境变量 IDEA_VM_OPTIONS 指向真实 IDE 实际生效的那份 vmoptions（常见于许可代理的安装脚本），
+        // 优先复用；找不到时回退到 IDE 配置目录下的用户级 vmoptions
+        val envVmOptions = System.getenv("IDEA_VM_OPTIONS")?.let { File(it) }?.takeIf { it.isFile }
+        val configVmOptions = listOf("idea.vmoptions", "idea64.exe.vmoptions", "idea64.vmoptions")
+            .map { File(userVmOptionsDir, it) }
+            .firstOrNull { it.isFile }
+        val userVmOptions = (envVmOptions ?: configVmOptions)?.readLines().orEmpty()
+        val sandboxVmOptions = ultimateSandbox.file("idea.vmoptions").asFile
+        sandboxVmOptions.parentFile.mkdirs()
+        sandboxVmOptions.writeText(
+            (userVmOptions + args).joinToString(System.lineSeparator()) + System.lineSeparator()
+        )
+        environment("IDEA_VM_OPTIONS", sandboxVmOptions.absolutePath)
+        // 命令行只接收项目路径（若已指定）
+        val commandLineArgs = mutableListOf<String>()
+        ideProject.orNull?.takeIf { it.isNotBlank() }?.let { commandLineArgs += it }
+        commandLine(listOf(executable.absolutePath) + commandLineArgs)
     }
 }
